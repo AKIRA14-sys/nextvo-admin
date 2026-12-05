@@ -5,5 +5,5 @@
 #
 # GitHub reads this file automatically for its blame view.
 #
-# Add the hash of the repository-wide Prettier commit here once it is committed, e.g.
-#   0123456789abcdef0123456789abcdef01234567
+# Repository-wide Prettier pass.
+1118e0004e2d61a3bb04ccde4f950c835baaab9e
