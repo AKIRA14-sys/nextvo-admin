@@ -215,3 +215,22 @@ export function sanitizedSupplierHost(url: URL): string {
   if (isIP(hostname)) return "[IP address omitted]";
   return hostname.slice(0, 253);
 }
+
+/**
+ * Supplier links routinely carry affiliate and session tokens in the query
+ * string. Import history is durable, Admin-readable, cleartext storage, so the
+ * persisted form keeps only what identifies the page: scheme, host and path.
+ * The administrator's own copy of the full URL stays in the browser.
+ */
+export function redactedSourceUrl(url: URL): string {
+  try {
+    const safe = new URL(url.toString());
+    safe.username = "";
+    safe.password = "";
+    safe.search = "";
+    safe.hash = "";
+    return safe.toString();
+  } catch {
+    return "[unavailable supplier URL]";
+  }
+}

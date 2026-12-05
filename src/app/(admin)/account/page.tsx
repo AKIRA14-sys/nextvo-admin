@@ -164,8 +164,10 @@ export default function AccountPage() {
               <b>{session?.expires_at ? new Date(session.expires_at * 1000).toLocaleString() : "—"}</b>
             </div>
             <p className="helper" style={{ marginTop: 12 }}>
-              Supabase refreshes valid sessions through secure HTTP-only cookies. Admin pages and import requests verify
-              the user on the server.
+              Supabase stores the session in cookies that are readable by this browser app, because the browser client
+              has to refresh tokens itself; the cookies are not HTTP-only. Admin pages and import requests still verify
+              the user on the server, and every privileged read or write is enforced again by database RLS, so a
+              tampered cookie cannot grant access.
             </p>
             <button
               className="button danger"

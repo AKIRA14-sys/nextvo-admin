@@ -3,7 +3,9 @@
 import { type ChangeEvent, type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { FolderTree, ImagePlus, LoaderCircle, Plus, RefreshCw, Save, Tag } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
-import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
+import { SUPABASE_CONFIGURED, SUPABASE_URL } from "@/lib/supabase/config";
+import { storageObjectPath } from "@/lib/product-storage-paths";
+import { uniqueTaxonomySlug } from "@/lib/taxonomy-slug";
 import { safeError, slugify } from "@/lib/format";
 import { createStableProductImage } from "@/lib/product-image-file";
 import { MAX_PRODUCT_IMAGE_BYTES } from "@/lib/image-validation";
@@ -155,7 +157,19 @@ export default function CategoriesPage() {
         current.map((row) => (row.id === category.id ? { ...row, image_url: data.image_url } : row)),
       );
       replaceLogoDraft(category.id);
-      setSuccess(`${category.name} image updated. The department and subcategory IDs were not changed.`);
+
+      // Replacing a logo used to leave the previous object permanently public.
+      // Only a managed Storage URL is removed, and only after the new one is live.
+      const previousPath = storageObjectPath(category.image_url, SUPABASE_URL);
+      let cleanupWarning = "";
+      if (previousPath && previousPath !== uploadedPath) {
+        const { error: cleanupError } = await storage.remove([previousPath]);
+        if (cleanupError)
+          cleanupWarning = ` The previous image could not be removed from Storage. ${safeError(cleanupError)}`;
+      }
+      setSuccess(
+        `${category.name} image updated. The department and subcategory IDs were not changed.${cleanupWarning}`,
+      );
     } catch (caught) {
       const uncertainUpload =
         uploadedPath && stage !== "checking administrator access"
@@ -194,7 +208,11 @@ export default function CategoriesPage() {
     if (!newCategory.name.trim()) return;
     setBusy("new-category");
     try {
-      const slug = slugify(newCategory.name);
+      const takenSlugs = [
+        ...rows.map((row) => row.slug),
+        ...rows.flatMap((row) => (row.subcategories || []).map((subcategory) => subcategory.slug)),
+      ];
+      const slug = uniqueTaxonomySlug(newCategory.name, takenSlugs);
       const { error: insertError } = await getSupabaseBrowserClient()
         .from("categories")
         .insert({
@@ -229,7 +247,10 @@ export default function CategoriesPage() {
         .insert({
           category_id: id,
           name,
-          slug: slugify(name),
+          slug: uniqueTaxonomySlug(name, [
+            ...(parent?.subcategories || []).map((subcategory) => subcategory.slug),
+            ...rows.map((row) => row.slug),
+          ]),
           display_order: (parent?.subcategories?.length || 0) + 1,
           active: true,
         });

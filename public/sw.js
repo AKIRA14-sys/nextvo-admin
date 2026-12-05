@@ -12,8 +12,13 @@ self.addEventListener("message", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE).map((key) => caches.delete(key))))
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE).map((key) => caches.delete(key)),
+        ),
+      )
       .then(() => self.clients.claim()),
   );
 });
@@ -24,10 +29,15 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
 
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/")) {
-    event.respondWith(fetch(request).catch(() => new Response(JSON.stringify({ error: "A network connection is required for this request." }), {
-      status: 503,
-      headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store, max-age=0" },
-    })));
+    event.respondWith(
+      fetch(request).catch(
+        () =>
+          new Response(JSON.stringify({ error: "A network connection is required for this request." }), {
+            status: 503,
+            headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store, max-age=0" },
+          }),
+      ),
+    );
     return;
   }
 
@@ -37,14 +47,24 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (url.pathname === "/offline.html" || url.pathname.startsWith("/icon-")) {
-    event.respondWith(caches.open(CACHE).then((cache) => cache.match(request).then((cached) => cached || fetch(request))));
+    event.respondWith(
+      caches.open(CACHE).then((cache) => cache.match(request).then((cached) => cached || fetch(request))),
+    );
     return;
   }
 
   if (url.pathname.startsWith("/_next/static/")) {
-    event.respondWith(caches.open(CACHE).then((cache) => cache.match(request).then((cached) => cached || fetch(request).then((response) => {
-      if (response.ok) void cache.put(request, response.clone());
-      return response;
-    }))));
+    event.respondWith(
+      caches.open(CACHE).then((cache) =>
+        cache.match(request).then(
+          (cached) =>
+            cached ||
+            fetch(request).then((response) => {
+              if (response.ok) void cache.put(request, response.clone());
+              return response;
+            }),
+        ),
+      ),
+    );
   }
 });

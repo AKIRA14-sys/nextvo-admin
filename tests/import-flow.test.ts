@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { NextRequest } from "next/server";
 import ts from "typescript";
+
+// Used only by the CommonJS harness in `loadRoute` for pass-through modules.
+const REQUIRE = createRequire(import.meta.url);
 
 type History = {
   id: string;
@@ -41,6 +45,42 @@ const confirmedHistory: History = {
   created_at: "2026-01-02T03:04:05.000Z",
 };
 
+const ROUTE_COMPILER_OPTIONS = {
+  module: ts.ModuleKind.CommonJS,
+  target: ts.ScriptTarget.ES2022,
+  jsx: ts.JsxEmit.ReactJSX,
+  esModuleInterop: true,
+} as const;
+
+const aliasCache = new Map<string, Record<string, unknown>>();
+
+function loadAliasModule(id: string): Record<string, unknown> {
+  const cached = aliasCache.get(id);
+  if (cached) return cached;
+  const filename = join(root, "src", id.slice(2)) + ".ts";
+  const output = ts.transpileModule(readFileSync(filename, "utf8"), {
+    compilerOptions: ROUTE_COMPILER_OPTIONS,
+    fileName: filename,
+  }).outputText;
+  const loaded = { exports: {} as Record<string, unknown> };
+  new Function("require", "module", "exports", output)(
+    (nested: string) => (nested.startsWith("@/") ? loadAliasModule(nested) : REQUIRE(nested)),
+    loaded,
+    loaded.exports,
+  );
+  aliasCache.set(id, loaded.exports);
+  return loaded.exports;
+}
+
+// Route handlers are tested without a Next.js server by transpiling the real
+// `route.ts` to CommonJS inside this process and running it with a hand-built
+// module resolver. That keeps the assertions on production source (not a copy)
+// and needs no bundler, but it constrains how the routes may be written:
+//   * no `import.meta`, top-level `await`, or JSX in route.ts;
+//   * every `@/...` import used by the route must appear in the mock map below;
+//   * a new alias or a new runtime dependency means updating `mocks`.
+// If a route outgrows these limits, move the case to Vitest `vi.mock` rather
+// than weakening the harness.
 function loadRoute(path: string, deps: RouteDependencies) {
   const filename = join(root, path);
   const source = readFileSync(filename, "utf8");
@@ -105,6 +145,8 @@ function loadRoute(path: string, deps: RouteDependencies) {
       hasPublicProductMetadata: () => true,
     },
     "@/lib/server/import-diagnostics": {
+      // Real redact/parse helpers, stubbed logging and classification.
+      ...loadAliasModule("@/lib/server/import-diagnostics"),
       ImportDiagnosticError: class ImportDiagnosticError extends Error {
         code: string;
         constructor(code: string, cause?: unknown) {
@@ -124,10 +166,13 @@ function loadRoute(path: string, deps: RouteDependencies) {
     "@/lib/supabase/server": { getSupabaseServerClient: async () => supabase },
     "@/lib/image-validation": { validateProductImage: () => "image/png" },
   };
-  const module = { exports: {} as Record<string, unknown> };
-  const localRequire = (id: string) => mocks[id] ?? require(id);
-  new Function("require", "module", "exports", output)(localRequire, module, module.exports);
-  return module.exports as { POST: (request: NextRequest) => Promise<Response> };
+  const routeModule = { exports: {} as Record<string, unknown> };
+  // Only the mocks are explicit. Every other "@/..." import resolves to the real
+  // module on disk, so a route can add a helper import without touching the
+  // harness (it does need to be plain TypeScript: no JSX, no import.meta).
+  const localRequire = (id: string) => mocks[id] ?? (id.startsWith("@/") ? loadAliasModule(id) : REQUIRE(id));
+  new Function("require", "module", "exports", output)(localRequire, routeModule, routeModule.exports);
+  return routeModule.exports as { POST: (request: NextRequest) => Promise<Response> };
 }
 
 function request(path = "/api/import") {
@@ -186,9 +231,11 @@ test("metadata route records the final supplier URL and host after a public redi
   const response = await POST(request());
   const body = await response.json();
   assert.equal(response.status, 200);
-  assert.equal(deps.historyInput?.source_url, finalUrl);
+  // Supplier query strings carry affiliate/session tokens, so history stores the
+  // redacted page address instead of the full URL.
+  assert.equal(deps.historyInput?.source_url, "https://www.temu.com/goods.html");
   assert.equal(deps.historyInput?.supplier_host, "www.temu.com");
-  assert.equal(body.history.source_url, finalUrl);
+  assert.equal(body.history.source_url, "https://www.temu.com/goods.html");
 });
 
 test("metadata route keeps the resolved URL in failed history when the final page is restricted", async () => {
@@ -198,7 +245,7 @@ test("metadata route keeps the resolved URL in failed history when the final pag
   const response = await POST(request());
   const body = await response.json();
   assert.equal(response.status, 422);
-  assert.equal(deps.historyInput?.source_url, finalUrl);
+  assert.equal(deps.historyInput?.source_url, "https://www.temu.com/goods.html");
   assert.equal(deps.historyInput?.supplier_host, "www.temu.com");
   assert.equal(body.history.status, "failed");
 });

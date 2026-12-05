@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   buildPublicProductAttributes,
   buildSpecificationAttributes,
+  mergePreservedProductAttributes,
   readSpecificationDraft,
 } from "../src/lib/product-editor-data";
 import { templateForSubcategory } from "../src/lib/product-specifications";
@@ -70,4 +71,46 @@ test("custom specifications are validated and private data is not copied to publ
       ),
     /valid measurement/i,
   );
+});
+
+test("a save preserves attribute keys the editor never rendered", () => {
+  // Regression: the save RPC replaces products.attributes wholesale, so a price-only
+  // edit used to delete storefront-curated keys and stringify typed values.
+  const existing = {
+    specifications: { Colour: "Blue" },
+    sizes_available: ["S", 12 as unknown as string, "L"],
+    care: { machine: true, temp: 30 },
+    badge: "Best seller",
+    key_features: ["Soft"],
+  };
+  const merged = mergePreservedProductAttributes(
+    existing,
+    buildPublicProductAttributes("", ["Soft", "Warm"], { Colour: "Red" }),
+  );
+
+  assert.equal(merged.badge, "Best seller");
+  assert.deepEqual(merged.sizes_available, ["S", 12, "L"]);
+  assert.deepEqual(merged.care, { machine: true, temp: 30 });
+  assert.deepEqual(merged.key_features, ["Soft", "Warm"]);
+  // Non-destructive specification merge keeps untouched entries.
+  assert.deepEqual(merged.specifications, { Colour: "Red" });
+});
+
+test("a save can still clear fields the editor fully owns", () => {
+  const merged = mergePreservedProductAttributes(
+    { short_description: "Old summary", key_features: ["Old"], specifications: { A: "1" }, keep: "yes" },
+    {},
+  );
+
+  assert.equal(merged.short_description, undefined);
+  assert.equal(merged.key_features, undefined);
+  assert.equal(merged.specifications, undefined);
+  assert.equal(merged.keep, "yes");
+});
+
+test("merging tolerates missing or malformed stored attributes", () => {
+  for (const existing of [undefined, null, [], "text", 7]) {
+    const merged = mergePreservedProductAttributes(existing, { specifications: { Colour: "Blue" } });
+    assert.deepEqual(merged, { specifications: { Colour: "Blue" } });
+  }
 });

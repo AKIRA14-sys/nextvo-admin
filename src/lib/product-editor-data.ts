@@ -131,3 +131,57 @@ export function buildPublicProductAttributes(
   if (Object.keys(specifications).length) result.specifications = specifications;
   return result;
 }
+
+// Keys the editor owns end to end: it renders every one of them, so a save may
+// replace or clear them. Everything else in products.attributes belongs to other
+// writers (storefront curation, importers, future fields) and must survive an edit
+// that never touched it.
+export const EDITOR_OWNED_ATTRIBUTE_KEYS = ["short_description", "key_features", "specifications"] as const;
+
+const editorOwned = new Set<string>(EDITOR_OWNED_ATTRIBUTE_KEYS);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+/**
+ * Merge the editor's attributes over the ones already stored.
+ *
+ * The save RPC replaces products.attributes wholesale, so submitting only the
+ * editor-rendered fields silently deleted storefront-curated keys and degraded
+ * typed values (arrays, measurements, numbers) into strings. Preserving the
+ * untouched keys here keeps the public/private boundary the editor promises.
+ */
+export function mergePreservedProductAttributes(
+  existing: unknown,
+  next: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = isPlainObject(existing) ? { ...existing } : {};
+  const nextSpecifications = isPlainObject(next.specifications) ? next.specifications : null;
+
+  for (const key of Object.keys(merged)) {
+    if (!editorOwned.has(key)) continue;
+    const value = next[key];
+    if (value === undefined || value === "" || (Array.isArray(value) && value.length === 0)) {
+      // The operator removed a key the editor fully controls.
+      delete merged[key];
+    }
+  }
+
+  for (const [key, value] of Object.entries(next)) {
+    if (key === "specifications") continue;
+    if (value === undefined || value === "" || (Array.isArray(value) && value.length === 0)) continue;
+    merged[key] = value;
+  }
+
+  if (nextSpecifications) {
+    const existingSpecifications = isPlainObject(merged.specifications) ? merged.specifications : {};
+    const mergedSpecifications = { ...existingSpecifications, ...nextSpecifications };
+    if (Object.keys(mergedSpecifications).length) merged.specifications = mergedSpecifications;
+    else delete merged.specifications;
+  } else {
+    delete merged.specifications;
+  }
+
+  return merged;
+}

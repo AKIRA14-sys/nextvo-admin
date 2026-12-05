@@ -1,0 +1,9 @@
+# Formatting-only commits, ignored by `git blame` so real authorship stays visible.
+#
+# Enable locally:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# GitHub reads this file automatically for its blame view.
+#
+# Add the hash of the repository-wide Prettier commit here once it is committed, e.g.
+#   0123456789abcdef0123456789abcdef01234567

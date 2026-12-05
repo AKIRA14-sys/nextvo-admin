@@ -40,8 +40,19 @@ import {
 import { formatMoney, safeError, slugify } from "@/lib/format";
 import { normalizeFeatures, templateForSubcategory } from "@/lib/product-specifications";
 import {
+  GUIDE_LABELS,
+  GUIDE_PLACEHOLDERS,
+  formatGuideList,
+  mergeGuides,
+  parseGuideList,
+  readGuides,
+  validateGuides,
+  type GuideKey,
+} from "@/lib/product-guides";
+import {
   buildPublicProductAttributes,
   buildSpecificationAttributes,
+  mergePreservedProductAttributes,
   readSpecificationDraft,
   type CustomSpecificationDraft,
 } from "@/lib/product-editor-data";
@@ -279,6 +290,9 @@ export default function ProductEditorPage() {
   const [specificationUnits, setSpecificationUnits] = useState<Record<string, string>>({});
   const [customSpecifications, setCustomSpecifications] = useState<CustomSpecificationDraft[]>([]);
   const [keyFeatures, setKeyFeatures] = useState<string[]>([]);
+  // Stored as textarea text rather than arrays: a half-typed line would otherwise be
+  // trimmed away on every keystroke.
+  const [guideText, setGuideText] = useState<Record<GuideKey, string>>({ whats_in_the_box: "", how_to_use: "" });
   const [featureInput, setFeatureInput] = useState("");
   const [variationHints, setVariationHints] = useState<HandoffVariation[]>([]);
   const [variantList, setVariantList] = useState<Variant[]>([]);
@@ -286,6 +300,7 @@ export default function ProductEditorPage() {
   const [form, setForm] = useState<ProductForm>(initialForm);
   const [originalSourceData, setOriginalSourceData] = useState<Record<string, unknown>>({});
   const [originalSearchTerms, setOriginalSearchTerms] = useState<string[]>([]);
+  const [originalAttributes, setOriginalAttributes] = useState<Record<string, unknown>>({});
   const [externalImagesConfirmed, setExternalImagesConfirmed] = useState(false);
   const [copyingSupplierImages, setCopyingSupplierImages] = useState(false);
   const [uploadProgress, setUploadProgress] = useState({ complete: 0, total: 0, current: "" });
@@ -605,6 +620,7 @@ export default function ProductEditorPage() {
           : readSourceRecords(sourceData.sources).flatMap((source) => readVariationHints(source.variations)),
       );
       setOriginalSearchTerms(Array.isArray(product.search_terms) ? product.search_terms.map(String) : []);
+      setOriginalAttributes(attrs);
       setExternalImagesConfirmed(false);
       setForm({
         name: product.name || "",
@@ -627,6 +643,11 @@ export default function ProductEditorPage() {
         new_arrival: product.is_new_arrival === true,
       });
       setKeyFeatures(normalizeFeatures(attrs.key_features));
+      const guides = readGuides(attrs);
+      setGuideText({
+        whats_in_the_box: formatGuideList(guides.whats_in_the_box),
+        how_to_use: formatGuideList(guides.how_to_use),
+      });
       setSpecificationValues(specificationDraft.values);
       setSpecificationUnits(specificationDraft.units);
       setCustomSpecifications(specificationDraft.custom);
@@ -1357,7 +1378,22 @@ export default function ProductEditorPage() {
         specificationUnits,
         customSpecifications,
       );
-      publicAttributes = buildPublicProductAttributes(form.short_description, keyFeatures, structuredSpecifications);
+      // The save RPC replaces products.attributes wholesale, so merged output is
+      // what protects storefront-curated keys and typed values the editor does
+      // not render. Without this, editing only the price silently rewrote them.
+      const guides = {
+        whats_in_the_box: parseGuideList(guideText.whats_in_the_box),
+        how_to_use: parseGuideList(guideText.how_to_use),
+      };
+      const guideIssue = validateGuides(guides);
+      if (guideIssue) throw new Error(guideIssue);
+      publicAttributes = mergeGuides(
+        mergePreservedProductAttributes(
+          originalAttributes,
+          buildPublicProductAttributes(form.short_description, keyFeatures, structuredSpecifications),
+        ),
+        guides,
+      );
     } catch (caught) {
       setError(safeError(caught));
       return;
@@ -2644,6 +2680,35 @@ export default function ProductEditorPage() {
                   No features added. Only enter details supported by the product information.
                 </p>
               )}
+            </section>
+
+            <section className="card">
+              <div className="section-title">
+                <h2>Practical guides</h2>
+                <span className="tag">Public · one item per line</span>
+              </div>
+              <p className="field-note" style={{ marginBottom: 10 }}>
+                Saved into the product&apos;s attributes and shown on the product page. Existing attribute values are
+                preserved; only these two lists are replaced.
+              </p>
+              {(["whats_in_the_box", "how_to_use"] as GuideKey[]).map((key) => (
+                <div className="field" key={key}>
+                  <label htmlFor={`guide-${key}`}>{GUIDE_LABELS[key]}</label>
+                  <textarea
+                    id={`guide-${key}`}
+                    className="input"
+                    rows={key === "whats_in_the_box" ? 4 : 5}
+                    placeholder={GUIDE_PLACEHOLDERS[key]}
+                    value={guideText[key]}
+                    onChange={(event) => setGuideText((current) => ({ ...current, [key]: event.target.value }))}
+                  />
+                  <p className="field-note">
+                    {parseGuideList(guideText[key]).length} line
+                    {parseGuideList(guideText[key]).length === 1 ? "" : "s"}
+                    {key === "how_to_use" ? " · simple English steps" : " · each line becomes one bullet"}
+                  </p>
+                </div>
+              ))}
             </section>
 
             <section className="card">

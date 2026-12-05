@@ -11,3 +11,6 @@ Thumbs.db
 .env*
 !.env.example
 .vercel/
+
+# Supabase CLI scratch
+supabase/.temp/

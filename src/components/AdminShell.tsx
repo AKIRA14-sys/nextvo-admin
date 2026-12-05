@@ -20,6 +20,10 @@ import {
   Plus,
   Settings,
   ShieldCheck,
+  Star,
+  ToggleRight,
+  TrendingDown,
+  Truck,
   Users,
   X,
 } from "lucide-react";
@@ -36,7 +40,11 @@ const nav = [
   { label: "Payments", href: "/payments", icon: CreditCard, group: "OPERATIONS" },
   { label: "Customers", href: "/customers", icon: Users, group: "OPERATIONS" },
   { label: "Profit Calculator", href: "/profit", icon: CircleDollarSign, group: "INSIGHTS" },
+  { label: "Margin Watch", href: "/margin", icon: TrendingDown, group: "INSIGHTS" },
   { label: "Analytics", href: "/analytics", icon: BarChart3, group: "INSIGHTS" },
+  { label: "Storefront Control", href: "/storefront-settings", icon: ToggleRight, group: "MANAGE" },
+  { label: "Delivery Zones", href: "/shipping-zones", icon: Truck, group: "MANAGE" },
+  { label: "Customer Reviews", href: "/reviews", icon: Star, group: "MANAGE" },
   { label: "Store Settings", href: "/settings", icon: Settings, group: "MANAGE" },
   { label: "Admin Account", href: "/account", icon: ShieldCheck, group: "MANAGE" },
 ];

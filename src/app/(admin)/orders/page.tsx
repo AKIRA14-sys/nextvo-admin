@@ -1,27 +1,21 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ClipboardList, RefreshCw, Search } from "lucide-react";
+import { BellRing, ClipboardList, MessageCircle, RefreshCw, Search } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { formatMoney, safeError, titleCase } from "@/lib/format";
+import { describeFollowUp, followUpState, normalizeNote, parseLocalDateTime, toLocalInputValue } from "@/lib/crm";
+import { maskPhone, normalizePhone } from "@/lib/phone";
+import { paymentBadge } from "@/lib/orders-dispatch";
+import { templateForStatus, WHATSAPP_LOG_SKIPPED_WITHOUT_SECRETS } from "@/lib/server/whatsapp";
+import type { OrderRow } from "@/types/database";
 
-type Order = {
-  id: string;
-  tracking_code: string;
-  customer_name: string;
-  customer_email: string;
-  customer_phone: string;
-  delivery_address: string;
-  city: string;
-  state_region: string;
-  delivery_note: string;
-  status: string;
-  payment_status: string;
-  total_amount_ngn: number;
-  created_at: string;
-  order_items: { id: string; product_name: string; quantity: number; unit_price_ngn: number; line_total_ngn: number }[];
-};
+// Shared row shape from src/types/database.ts; this page previously declared its own
+// copy and had already drifted from the dashboard and payments views.
+type Order = OrderRow;
+
 const statuses = ["awaiting_payment", "confirmed", "processing", "shipped", "delivered", "cancelled"];
 export default function OrdersPage() {
   const [rows, setRows] = useState<Order[]>([]);
@@ -30,9 +24,17 @@ export default function OrdersPage() {
   const [busy, setBusy] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("All");
+  // Follow-ups are the reason to open Orders on a Monday morning; surfaced as a filter
+  // rather than a separate page so the note and the order are never out of sync.
+  const [followUpsOnly, setFollowUpsOnly] = useState(false);
   const [selected, setSelected] = useState<Order | null>(null);
   const [page, setPage] = useState(0);
   const [hasMore, setHasMore] = useState(false);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [followUpDraft, setFollowUpDraft] = useState("");
+  const [crmBusy, setCrmBusy] = useState(false);
+  const [crmNotice, setCrmNotice] = useState("");
+  const [nudgeBusy, setNudgeBusy] = useState(false);
   const request = useRef(0);
   const load = useCallback(async () => {
     const current = ++request.current;
@@ -46,12 +48,15 @@ export default function OrdersPage() {
       let q = getSupabaseBrowserClient()
         .from("orders")
         .select(
-          "id,tracking_code,customer_name,customer_email,customer_phone,delivery_address,city,state_region,delivery_note,status,payment_status,total_amount_ngn,created_at,order_items(id,product_name,quantity,unit_price_ngn,line_total_ngn)",
+          "id,tracking_code,customer_name,customer_email,customer_phone,delivery_address,delivery_city,delivery_state,delivery_note,status,payment_status,payment_plan,total_amount_ngn,balance_due_ngn,request_test_video,promo_gift_label,promo_free_delivery_applied,delivery_pin,rider_name,rider_phone,created_at,admin_note,follow_up_at,order_items(id,product_name,quantity,unit_price_ngn,line_total_ngn)",
         );
       if (filter !== "All") q = q.eq("status", filter);
       const { data, error } = await q.order("created_at", { ascending: false }).range(page * 50, page * 50 + 50);
       if (current !== request.current) return;
-      if (error) setError(`${safeError(error)} Customer/order read policies may not be enabled yet.`);
+      if (error)
+        setError(
+          `${safeError(error)} Apply supabase/migrations/20261205100000_nextvo_control_center_settings_orders.sql to grant the admin read access.`,
+        );
       else {
         const result = (data || []) as Order[];
         setHasMore(result.length > 50);
@@ -71,6 +76,20 @@ export default function OrdersPage() {
       guard.current++;
     };
   }, [load]);
+  // Re-hydrate the CRM drafts only when the selection changes, so a live refresh does
+  // not wipe a note the operator is halfway through typing.
+  useEffect(() => {
+    if (!selected) {
+      setNoteDraft("");
+      setFollowUpDraft("");
+      return;
+    }
+    setNoteDraft(selected.admin_note ?? "");
+    setFollowUpDraft(toLocalInputValue(selected.follow_up_at ? new Date(selected.follow_up_at) : null));
+    setCrmNotice("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on id only
+  }, [selected?.id]);
+
   const shown = useMemo(
     () =>
       rows.filter(
@@ -82,6 +101,76 @@ export default function OrdersPage() {
       ),
     [rows, query],
   );
+
+  const visible = useMemo(() => {
+    if (!followUpsOnly) return shown;
+    return shown.filter((order) => followUpState(order.follow_up_at) !== "none");
+  }, [shown, followUpsOnly]);
+
+  const dueCount = useMemo(
+    () => rows.filter((order) => ["overdue", "today"].includes(followUpState(order.follow_up_at))).length,
+    [rows],
+  );
+  /**
+   * Saves the note and snooze on the order row itself. Both are optional and independent:
+   * clearing the note must not silently clear the reminder, and vice versa.
+   */
+  async function saveCrm(order: Order) {
+    setCrmBusy(true);
+    setCrmNotice("");
+    setError("");
+    try {
+      const followUp = parseLocalDateTime(followUpDraft);
+      const note = normalizeNote(noteDraft);
+      if (!followUp && followUpDraft.trim()) {
+        throw new Error("That follow-up time is in the past. Choose a future time or clear it.");
+      }
+      const { data, error } = await getSupabaseBrowserClient()
+        .from("orders")
+        .update({ admin_note: note, follow_up_at: followUp ? followUp.toISOString() : null })
+        .eq("id", order.id)
+        .select(
+          "id,tracking_code,customer_name,customer_email,customer_phone,delivery_address,delivery_city,delivery_state,delivery_note,status,payment_status,payment_plan,total_amount_ngn,balance_due_ngn,request_test_video,promo_gift_label,promo_free_delivery_applied,delivery_pin,rider_name,rider_phone,created_at,admin_note,follow_up_at,order_items(id,product_name,quantity,unit_price_ngn,line_total_ngn)",
+        )
+        .single();
+      if (error) throw error;
+      const saved = data as Order;
+      setRows((current) => current.map((row) => (row.id === saved.id ? saved : row)));
+      setSelected(saved);
+      setCrmNotice(followUp ? "Note saved and follow-up scheduled." : "Note saved.");
+    } catch (caught) {
+      setError(`Could not save the note: ${safeError(caught)}`);
+    } finally {
+      setCrmBusy(false);
+    }
+  }
+
+  /**
+   * The message is composed on the server from the order row, never sent from here:
+   * a client-supplied recipient or body would turn this into an open messaging relay.
+   */
+  async function sendNudge(order: Order) {
+    const template = templateForStatus(order.status);
+    if (!template) return;
+    setNudgeBusy(true);
+    setError("");
+    setCrmNotice("");
+    try {
+      const response = await fetch("/api/notify/order", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orderId: order.id, template }),
+      });
+      const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string; message?: string };
+      if (!response.ok || !body.ok) throw new Error(body.error || `Notification failed (HTTP ${response.status}).`);
+      setCrmNotice(body.message || `WhatsApp update sent to ${maskPhone(normalizePhone(order.customer_phone) || "")}.`);
+    } catch (caught) {
+      setError(`Could not send the WhatsApp update: ${safeError(caught)}`);
+    } finally {
+      setNudgeBusy(false);
+    }
+  }
+
   async function updateStatus(order: Order, status: string) {
     setBusy(order.id);
     setError("");
@@ -91,13 +180,17 @@ export default function OrdersPage() {
         .update({ status })
         .eq("id", order.id)
         .select(
-          "id,tracking_code,customer_name,customer_email,customer_phone,delivery_address,city,state_region,delivery_note,status,payment_status,total_amount_ngn,created_at,order_items(id,product_name,quantity,unit_price_ngn,line_total_ngn)",
+          "id,tracking_code,customer_name,customer_email,customer_phone,delivery_address,delivery_city,delivery_state,delivery_note,status,payment_status,payment_plan,total_amount_ngn,balance_due_ngn,request_test_video,promo_gift_label,promo_free_delivery_applied,delivery_pin,rider_name,rider_phone,created_at,admin_note,follow_up_at,order_items(id,product_name,quantity,unit_price_ngn,line_total_ngn)",
         )
         .single();
       if (error) throw error;
       const confirmed = data as Order;
       setRows((r) => r.map((o) => (o.id === confirmed.id ? confirmed : o)));
       setSelected((s) => (s?.id === confirmed.id ? confirmed : s));
+      // Status changes are the moment the customer needs to hear from us, so the
+      // follow-up prompt replaces the manual copy-paste-into-WhatsApp step.
+      const template = templateForStatus(confirmed.status);
+      if (template) setCrmNotice(`Status saved. You can now send the WhatsApp update for this order.`);
     } catch (caught) {
       setError(`Fulfilment status was not confirmed: ${safeError(caught)}`);
     } finally {
@@ -140,6 +233,13 @@ export default function OrdersPage() {
           />
         </div>
         <div className="pill-row">
+          <button
+            className={`pill${followUpsOnly ? " active" : ""}`}
+            onClick={() => setFollowUpsOnly((value) => !value)}
+            title="Show only orders with a follow-up set"
+          >
+            <BellRing size={13} /> Due{dueCount ? ` (${dueCount})` : ""}
+          </button>
           {["All", ...statuses].map((s) => (
             <button
               className={`pill${filter === s ? " active" : ""}`}
@@ -167,25 +267,48 @@ export default function OrdersPage() {
                   <tr>
                     <th>Order / customer</th>
                     <th>Total</th>
-                    <th>Stored payment field</th>
+                    <th>Payment</th>
                     <th>Fulfilment</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {shown.map((o) => (
+                  {visible.map((o) => (
                     <tr key={o.id} className="table-row-link" onClick={() => setSelected(o)}>
                       <td data-label="Order">
-                        <b>{o.tracking_code}</b>
+                        <Link href={`/orders/${o.id}`} onClick={(event) => event.stopPropagation()}>
+                          <b>{o.tracking_code}</b>
+                        </Link>
                         <div className="tag">
                           {o.customer_name} · {new Date(o.created_at).toLocaleDateString()}
                         </div>
                       </td>
                       <td data-label="Total">{formatMoney(o.total_amount_ngn)}</td>
                       <td data-label="Payment">
-                        <span className="status-badge amber">{titleCase(o.payment_status)} · unverified</span>
+                        <span className={`status-badge ${paymentBadge(o.payment_status).tone}`}>
+                          {paymentBadge(o.payment_status).label}
+                        </span>
+                        {o.request_test_video && (
+                          <span className="status-badge amber" title="Buyer requested a pre-dispatch test video">
+                            📹 Test video
+                          </span>
+                        )}
+                        {o.promo_gift_label ? (
+                          <span className="status-badge green" title={o.promo_gift_label}>
+                            🎁 Gift
+                          </span>
+                        ) : null}
                       </td>
                       <td data-label="Fulfilment">
                         <span className="status-badge">{titleCase(o.status)}</span>
+                        {o.follow_up_at &&
+                          (() => {
+                            const state = followUpState(o.follow_up_at);
+                            return (
+                              <span className={`status-badge ${state === "overdue" ? "danger" : "amber"}`}>
+                                {describeFollowUp(state, o.follow_up_at)}
+                              </span>
+                            );
+                          })()}
                       </td>
                     </tr>
                   ))}
@@ -242,13 +365,14 @@ export default function OrdersPage() {
               <div className="stat-line">
                 <span>Delivery</span>
                 <b>
-                  {[selected.delivery_address, selected.city, selected.state_region].filter(Boolean).join(", ") ||
-                    "Not recorded"}
+                  {[selected.delivery_address, selected.delivery_city, selected.delivery_state]
+                    .filter(Boolean)
+                    .join(", ") || "Not recorded"}
                 </b>
               </div>
               <div className="stat-line">
                 <span>Stored payment field</span>
-                <b>{titleCase(selected.payment_status)} · unverified</b>
+                <b>{paymentBadge(selected.payment_status).label}</b>
               </div>
               <div className="subtle-divider" style={{ margin: "15px 0" }} />
               <b>Order items</b>
@@ -287,6 +411,61 @@ export default function OrdersPage() {
                   trusted provider backend and appears under Payments.
                 </span>
               </div>
+              <div className="subtle-divider" style={{ margin: "15px 0" }} />
+              <b>Customer follow-up</b>
+              <div className="field" style={{ marginTop: 10 }}>
+                <label>Internal note</label>
+                <textarea
+                  className="input"
+                  rows={3}
+                  maxLength={500}
+                  value={noteDraft}
+                  placeholder="Called about delivery address; prefers evening drop-off."
+                  onChange={(event) => setNoteDraft(event.target.value)}
+                />
+                <span className="field-note">Visible to admins only, stored on the order.</span>
+              </div>
+              <div className="field">
+                <label>Follow up by</label>
+                <input
+                  className="input"
+                  type="datetime-local"
+                  value={followUpDraft}
+                  onChange={(event) => setFollowUpDraft(event.target.value)}
+                />
+                <span className="field-note">
+                  {selected.follow_up_at
+                    ? describeFollowUp(followUpState(selected.follow_up_at), selected.follow_up_at)
+                    : "No reminder set."}
+                </span>
+              </div>
+              <div className="actions" style={{ marginTop: 10 }}>
+                <button className="button small" disabled={crmBusy} onClick={() => void saveCrm(selected)}>
+                  {crmBusy ? "Saving…" : "Save note"}
+                </button>
+                {templateForStatus(selected.status) && (
+                  <button
+                    className="button small ghost"
+                    disabled={nudgeBusy}
+                    onClick={() => void sendNudge(selected)}
+                    title="Sends a WhatsApp message built from this order"
+                  >
+                    <MessageCircle size={14} /> {nudgeBusy ? "Sending…" : "WhatsApp update"}
+                  </button>
+                )}
+              </div>
+              <p className="field-note" style={{ marginTop: 8 }}>
+                {WHATSAPP_LOG_SKIPPED_WITHOUT_SECRETS.replace(
+                  "WHATSAPP_TOKEN / WHATSAPP_PHONE_NUMBER_ID",
+                  "WhatsApp keys",
+                )}
+              </p>
+              {crmNotice && (
+                <div className="notice" style={{ marginTop: 10 }}>
+                  <BellRing size={15} />
+                  <div>{crmNotice}</div>
+                </div>
+              )}
               {selected.delivery_note && <p className="helper">Delivery note: {selected.delivery_note}</p>}
             </>
           ) : (

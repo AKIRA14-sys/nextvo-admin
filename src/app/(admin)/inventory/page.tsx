@@ -5,6 +5,7 @@ import { Boxes, History, RefreshCw, TrendingDown, TrendingUp } from "lucide-reac
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { formatMoney, safeError } from "@/lib/format";
+import { DEFAULT_LOW_STOCK_THRESHOLD, readLowStockThreshold } from "@/lib/store-settings";
 
 type Product = {
   id: string;
@@ -33,7 +34,10 @@ export default function InventoryPage() {
   const [delta, setDelta] = useState("1");
   const [reason, setReason] = useState("");
   const [filter, setFilter] = useState("All");
-  const [threshold, setThreshold] = useState(5);
+  const [threshold, setThreshold] = useState(DEFAULT_LOW_STOCK_THRESHOLD);
+  // Gate the first catalogue query until the saved threshold arrives, otherwise
+  // a "Low stock" filter could briefly run against the default value.
+  const [thresholdLoaded, setThresholdLoaded] = useState(!SUPABASE_CONFIGURED);
   const [page, setPage] = useState(0);
   const [historyReload, setHistoryReload] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -67,9 +71,26 @@ export default function InventoryPage() {
       setLoading(false);
     }
   }, [filter, page, threshold]);
+  // Start from the saved Admin setting, then let the operator override it for
+  // this session. The local control stays, but it no longer contradicts the
+  // value stored under Settings.
   useEffect(() => {
+    if (!SUPABASE_CONFIGURED) return;
+    let active = true;
+    void readLowStockThreshold(getSupabaseBrowserClient()).then((saved) => {
+      if (!active) return;
+      setThreshold(saved);
+      setThresholdLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!thresholdLoaded) return;
     void loadProducts();
-  }, [loadProducts]);
+  }, [loadProducts, thresholdLoaded]);
   useEffect(() => {
     const request = ++historyRequest.current;
     if (!selected || !SUPABASE_CONFIGURED) {

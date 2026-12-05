@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { once } from "node:events";
 import { Agent, fetch as undiciFetch } from "undici";
 import { fetchPublicResource } from "../src/lib/server/safe-remote-fetch";
 import { ImportDiagnosticError } from "../src/lib/server/import-diagnostics";

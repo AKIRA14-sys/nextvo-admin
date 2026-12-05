@@ -1633,3 +1633,171 @@ textarea:focus-visible {
     flex: 1;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Control Center components: toggle switches, toasts, promo meter, rider slip.
+   Added here rather than as CSS modules to match how the rest of the app styles.
+   --------------------------------------------------------------------------- */
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+.toggle-row:last-child {
+  border-bottom: 0;
+}
+.toggle-text label {
+  font-weight: 600;
+  cursor: pointer;
+}
+.toggle-text .field-note {
+  margin: 4px 0 0;
+}
+
+.toggle-input {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 46px;
+  height: 26px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  position: relative;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+.toggle-input::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 140ms ease;
+}
+.toggle-input:checked {
+  background: #2b8a3e;
+  border-color: #2b8a3e;
+}
+.toggle-input:checked::after {
+  transform: translateX(20px);
+}
+.toggle-input:focus-visible {
+  outline: 2px solid #76a2ff;
+  outline-offset: 2px;
+}
+.toggle-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 88px;
+  transform: translateX(-50%);
+  z-index: 60;
+  padding: 12px 18px;
+  border-radius: 10px;
+  font-weight: 600;
+  max-width: min(92vw, 520px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+.toast-success {
+  background: #124a24;
+  color: #d3f9d8;
+  border: 1px solid #2b8a3e;
+}
+.toast-error {
+  background: #4a1414;
+  color: #ffd8d8;
+  border: 1px solid #c92a2a;
+}
+
+.promo-meter {
+  margin-bottom: 14px;
+}
+.promo-meter-bar {
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+.promo-meter-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #76a2ff, #4c7dff);
+  transition: width 220ms ease;
+}
+.promo-meter-fill.done {
+  background: linear-gradient(90deg, #2b8a3e, #40c057);
+}
+
+.rider-qr {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 10px 0;
+  flex-wrap: wrap;
+}
+.rider-qr img {
+  border-radius: 10px;
+  background: #fff;
+  padding: 8px;
+}
+
+/* The printable rider slip is invisible on screen and is the only thing that prints. */
+.rider-slip {
+  display: none;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .rider-slip,
+  .rider-slip * {
+    visibility: visible;
+  }
+  .rider-slip {
+    display: block;
+    position: absolute;
+    inset: 0;
+    padding: 24px;
+    color: #000;
+    background: #fff;
+    font-size: 14px;
+  }
+  .rider-slip h2 {
+    margin: 0 0 4px;
+    font-size: 18px;
+  }
+  .slip-tracking {
+    font-size: 16px;
+    font-weight: 700;
+    margin: 0 0 14px;
+  }
+  .slip-pin,
+  .slip-balance {
+    font-size: 20px;
+    margin: 12px 0;
+  }
+  .slip-url {
+    font-size: 10px;
+    word-break: break-all;
+  }
+  .slip-note {
+    margin-top: 16px;
+    font-style: italic;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

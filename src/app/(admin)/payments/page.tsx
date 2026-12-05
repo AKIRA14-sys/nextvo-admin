@@ -5,19 +5,10 @@ import { AlertTriangle, CreditCard, RefreshCw, Search, ShieldCheck } from "lucid
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { formatMoney, safeError } from "@/lib/format";
+import type { VerifiedPaymentRow } from "@/types/database";
 
-type Payment = {
-  id: string;
-  provider: string;
-  payment_reference: string;
-  order_id: string;
-  amount: number;
-  currency_code: string;
-  payment_method: string;
-  status: "pending" | "verified" | "failed" | "refunded";
-  created_at: string;
-  verified_at: string | null;
-};
+type Payment = VerifiedPaymentRow;
+
 export default function PaymentsPage() {
   const [rows, setRows] = useState<Payment[]>([]);
   const [status, setStatus] = useState("all");
@@ -34,7 +25,7 @@ export default function PaymentsPage() {
     const { data, error } = await getSupabaseBrowserClient()
       .from("nextvo_verified_payments")
       .select(
-        "id,provider,payment_reference,order_id,amount,currency_code,payment_method,status,created_at,verified_at",
+        "id,provider,payment_reference,order_id,amount,currency_code,payment_method,status,created_at,verified_at,admin_note",
       )
       .order("created_at", { ascending: false })
       .limit(200);
@@ -66,7 +57,10 @@ export default function PaymentsPage() {
         <div>
           <div className="eyebrow">PAYMENT RECORDS</div>
           <h1>Payments</h1>
-          <p>Read-only verified ledger. A legacy order payment status does not confirm a payment.</p>
+          <p>
+            Written only by signature-verified provider webhooks. A legacy order payment status does not confirm a
+            payment.
+          </p>
         </div>
         <button className="button ghost" onClick={() => void load()} disabled={loading}>
           <RefreshCw size={15} />
@@ -153,6 +147,7 @@ export default function PaymentsPage() {
                     <td data-label="Status">
                       <span
                         className={`status-badge ${p.status === "verified" ? "green" : p.status === "failed" || p.status === "refunded" ? "red" : "amber"}`}
+                        title={p.admin_note || undefined}
                       >
                         {p.status}
                       </span>

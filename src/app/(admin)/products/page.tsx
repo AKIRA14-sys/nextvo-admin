@@ -4,9 +4,25 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Copy, ExternalLink, Eye, MessageCircle, Package, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
-import { STOREFRONT_URL, SUPABASE_CONFIGURED } from "@/lib/supabase/config";
+import { STOREFRONT_URL, SUPABASE_CONFIGURED, SUPABASE_URL } from "@/lib/supabase/config";
 import { formatMoney, safeError } from "@/lib/format";
 import { createRefreshQueue } from "@/lib/refresh-queue";
+import { PRODUCT_IMAGE_BUCKET, collectProductStoragePaths } from "@/lib/product-storage-paths";
+import { applyPercentChange, validateBulkPrice, validateBulkStock } from "@/lib/margin";
+
+// The private source metadata is deleted by the RPC cascade, so it is read
+// before the delete (and tolerated as absent if the Admin SQL is not applied).
+async function readPrivateImageSource(
+  db: ReturnType<typeof getSupabaseBrowserClient>,
+  productId: string,
+): Promise<unknown> {
+  const { data, error } = await db
+    .from("nextvo_admin_product_details")
+    .select("source_image_urls")
+    .eq("product_id", productId)
+    .maybeSingle();
+  return error ? [] : (data?.source_image_urls ?? []);
+}
 
 type Product = {
   id: string;
@@ -35,6 +51,11 @@ export default function ProductsPage() {
   const [missingSetup, setMissingSetup] = useState(false);
   const [page, setPage] = useState(0);
   const [hasMore, setHasMore] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkPercent, setBulkPercent] = useState("10");
+  const [bulkStock, setBulkStock] = useState("0");
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkNotice, setBulkNotice] = useState("");
   const loadId = useRef(0);
   const load = useCallback(async () => {
     if (!SUPABASE_CONFIGURED) {
@@ -149,14 +170,40 @@ export default function ProductsPage() {
   async function remove(p: Product) {
     if (
       !window.confirm(
-        `Permanently delete “${p.name}”? This also removes its variants and image records. This cannot be undone.`,
+        `Permanently delete “${p.name}”? This also removes its variants, image records and stored image files. This cannot be undone.`,
       )
     )
       return;
     setBusy(p.id);
+    setError("");
+    const db = getSupabaseBrowserClient();
     try {
-      const { error } = await getSupabaseBrowserClient().from("products").delete().eq("id", p.id);
+      // Private metadata is read BEFORE the delete: the RPC cascade removes the
+      // row, and its background renditions are only discoverable from it.
+      const privateSource = await readPrivateImageSource(db, p.id);
+
+      // Row deletion and cascade go through an Admin RPC: DELETE is deliberately
+      // not granted on catalogue tables to any authenticated user, and the RPC
+      // returns the image URLs that were attached to the product.
+      const { data: deletedPaths, error } = await db.rpc("nextvo_admin_delete_product", { p_product_id: p.id });
       if (error) throw error;
+
+      const paths = collectProductStoragePaths(
+        [...((deletedPaths || []) as unknown[]), p.image_url],
+        privateSource,
+        SUPABASE_URL,
+        PRODUCT_IMAGE_BUCKET,
+      );
+
+      if (paths.length) {
+        const { error: storageError } = await db.storage.from(PRODUCT_IMAGE_BUCKET).remove(paths);
+        if (storageError) {
+          setError(
+            `The product row was deleted, but ${paths.length} stored image(s) could not be removed. ` +
+              `They are no longer referenced and can be cleaned up in Supabase Storage. ${safeError(storageError)}`,
+          );
+        }
+      }
       await load();
     } catch (e) {
       setError(safeError(e));
@@ -176,6 +223,57 @@ export default function ProductsPage() {
       setError("Could not access clipboard. Copy the product URL from the edit screen instead.");
     }
   }
+  /**
+   * Bulk actions are one RPC each instead of N updates: 200 products over a phone
+   * connection is 200 round trips otherwise. Selection is cleared afterwards so a
+   * second click cannot re-apply the change to the same rows.
+   */
+  async function runBulk(kind: "price" | "publish" | "unpublish" | "stock") {
+    const ids = [...selected];
+    if (!ids.length) return;
+    setError("");
+    setBulkNotice("");
+    const confirmText =
+      kind === "price"
+        ? `Change the price of ${ids.length} product(s) by ${bulkPercent}%?`
+        : kind === "stock"
+          ? `Set stock of ${ids.length} product(s) to ${bulkStock}?`
+          : `${kind === "publish" ? "Publish" : "Unpublish"} ${ids.length} product(s)?`;
+    if (!window.confirm(confirmText)) return;
+
+    setBulkBusy(true);
+    try {
+      const db = getSupabaseBrowserClient();
+      const { data, error: rpcError } =
+        kind === "price"
+          ? await (() => {
+              const percent = Number(bulkPercent);
+              const invalid = validateBulkPrice(percent);
+              if (invalid) throw new Error(invalid);
+              return db.rpc("nextvo_admin_bulk_price", { p_ids: ids, p_percent: percent, p_round_to: 50 });
+            })()
+          : kind === "stock"
+            ? await (() => {
+                const quantity = Number(bulkStock);
+                const invalid = validateBulkStock(quantity);
+                if (invalid) throw new Error(invalid);
+                return db.rpc("nextvo_admin_bulk_stock", { p_ids: ids, p_quantity: quantity });
+              })()
+            : await db.rpc("nextvo_admin_bulk_publication", {
+                p_ids: ids,
+                p_status: kind === "publish" ? "published" : "draft",
+              });
+      if (rpcError) throw rpcError;
+      setBulkNotice(`${data ?? ids.length} product(s) updated.`);
+      setSelected(new Set());
+      await load();
+    } catch (caught) {
+      setError(`Bulk update failed; nothing was changed. ${safeError(caught)}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
   return (
     <>
       <div className="page-heading">
@@ -218,6 +316,66 @@ export default function ProductsPage() {
           {error}
         </div>
       )}
+      {selected.size > 0 && (
+        <div className="card" style={{ padding: 12, marginBottom: 16 }}>
+          <div className="section-title" style={{ padding: "0 4px 8px" }}>
+            <h2>{selected.size} selected</h2>
+            <button className="button small ghost" onClick={() => setSelected(new Set())}>
+              Clear
+            </button>
+          </div>
+          <div className="form-grid">
+            <div className="field">
+              <label>Price change (%)</label>
+              <input
+                className="input"
+                inputMode="decimal"
+                value={bulkPercent}
+                onChange={(event) => setBulkPercent(event.target.value)}
+              />
+              <p className="field-note">
+                Rounded to ₦50.{" "}
+                {shown[0]
+                  ? `₦${shown[0].price_ngn} → ₦${applyPercentChange(shown[0].price_ngn, Number(bulkPercent) || 0)}`
+                  : ""}
+              </p>
+              <button className="button small" disabled={bulkBusy} onClick={() => void runBulk("price")}>
+                Apply to selected
+              </button>
+            </div>
+            <div className="field">
+              <label>Set stock to</label>
+              <input
+                className="input"
+                inputMode="numeric"
+                value={bulkStock}
+                onChange={(event) => setBulkStock(event.target.value)}
+              />
+              <p className="field-note">Recorded in stock history per product.</p>
+              <button className="button small" disabled={bulkBusy} onClick={() => void runBulk("stock")}>
+                Apply to selected
+              </button>
+            </div>
+            <div className="field">
+              <label>Publication</label>
+              <div className="actions" style={{ marginTop: 8 }}>
+                <button className="button small" disabled={bulkBusy} onClick={() => void runBulk("publish")}>
+                  Publish
+                </button>
+                <button className="button small ghost" disabled={bulkBusy} onClick={() => void runBulk("unpublish")}>
+                  Unpublish
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {bulkNotice && (
+        <div className="notice" style={{ marginBottom: 16 }}>
+          <Package size={17} />
+          <div>{bulkNotice}</div>
+        </div>
+      )}
       <div className="toolbar">
         <div className="search-box">
           <Search size={16} />
@@ -246,6 +404,16 @@ export default function ProductsPage() {
             <table className="data-table">
               <thead>
                 <tr>
+                  <th style={{ width: 34 }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all products on this page"
+                      checked={shown.length > 0 && shown.every((p) => selected.has(p.id))}
+                      onChange={(event) =>
+                        setSelected(event.target.checked ? new Set(shown.map((p) => p.id)) : new Set())
+                      }
+                    />
+                  </th>
                   <th>Product</th>
                   <th>Price</th>
                   <th>Stock</th>
@@ -260,6 +428,21 @@ export default function ProductsPage() {
                   const href = STOREFRONT_URL ? `${STOREFRONT_URL}/products/${p.slug}` : "";
                   return (
                     <tr key={p.id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${p.name}`}
+                          checked={selected.has(p.id)}
+                          onChange={(event) =>
+                            setSelected((current) => {
+                              const next = new Set(current);
+                              if (event.target.checked) next.add(p.id);
+                              else next.delete(p.id);
+                              return next;
+                            })
+                          }
+                        />
+                      </td>
                       <td data-label="Product">
                         <div className="product-cell">
                           {p.image_url ? (

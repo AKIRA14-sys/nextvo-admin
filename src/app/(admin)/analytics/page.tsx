@@ -19,19 +19,26 @@ import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { formatMoney, safeError, titleCase } from "@/lib/format";
 
 const COLORS = ["#4b7dff", "#8959ed", "#29bc88", "#f0b443", "#fa7189", "#35b6ca"];
+type ProductRow = {
+  id: string;
+  name: string;
+  active: boolean;
+  stock_quantity: number;
+  price_ngn: number;
+  category_id: string;
+};
+type StatusCount = { status: string; count: number };
+
 export default function AnalyticsPage() {
   const [range, setRange] = useState("30 days");
-  const [orders, setOrders] = useState<
-    { id: string; status: string; payment_status: string; total_amount_ngn: number; created_at: string }[]
-  >([]);
-  const [products, setProducts] = useState<
-    { id: string; name: string; active: boolean; stock_quantity: number; price_ngn: number; category_id: string }[]
-  >([]);
-  const [payments, setPayments] = useState<
-    { id: string; amount: number; currency_code: string; status: string; verified_at: string | null }[]
-  >([]);
+  const [orderTotals, setOrderTotals] = useState<StatusCount[]>([]);
+  const [orderTotal, setOrderTotal] = useState<number | null>(null);
+  const [paymentTotal, setPaymentTotal] = useState<number | null>(null);
+  const [revenue, setRevenue] = useState<number | null>(null);
+  const [products, setProducts] = useState<ProductRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+
   const load = useCallback(async () => {
     if (!SUPABASE_CONFIGURED) {
       setLoading(false);
@@ -39,47 +46,52 @@ export default function AnalyticsPage() {
     }
     setLoading(true);
     const db = getSupabaseBrowserClient();
+    const end = new Date();
     const start = new Date();
-    start.setDate(start.getDate() - (range === "7 days" ? 6 : range === "This month" ? new Date().getDate() - 1 : 29));
-    const [o, p, pay] = await Promise.all([
-      db
-        .from("orders")
-        .select("id,status,payment_status,total_amount_ngn,created_at")
-        .gte("created_at", start.toISOString())
-        .order("created_at")
-        .limit(1000),
+    start.setDate(start.getDate() - (range === "7 days" ? 6 : range === "This month" ? end.getDate() - 1 : 29));
+    const bounds = { p_start: start.toISOString(), p_end: end.toISOString() };
+
+    // Aggregates are computed in Postgres. Summing a capped client page used to
+    // undercount revenue as soon as the ledger exceeded 1000 rows.
+    const [totals, payments, verifiedRevenue, productRows] = await Promise.all([
+      db.rpc("nextvo_admin_order_totals", bounds),
+      db.rpc("nextvo_admin_verified_payment_count", bounds),
+      db.rpc("nextvo_admin_verified_revenue", bounds),
       db
         .from("products")
         .select("id,name,active,stock_quantity,price_ngn,category_id")
         .order("created_at", { ascending: false })
         .limit(200),
-      db
-        .from("nextvo_verified_payments")
-        .select("id,amount,currency_code,status,verified_at")
-        .gte("created_at", start.toISOString())
-        .order("created_at", { ascending: false })
-        .limit(1000),
     ]);
-    if (o.error || p.error || pay.error)
-      setError(`${safeError(o.error || p.error || pay.error)} Check admin SQL setup.`);
-    else {
-      setOrders(o.data || []);
-      setProducts(p.data || []);
-      setPayments(pay.data || []);
+
+    const failure = totals.error || payments.error || verifiedRevenue.error || productRows.error;
+    if (failure) {
+      setError(
+        `${safeError(failure)} Check admin SQL setup: the analytics aggregate functions are created by supabase/admin-setup.sql.`,
+      );
+      setOrderTotals([]);
+      setOrderTotal(null);
+      setPaymentTotal(null);
+      setRevenue(null);
+      setProducts([]);
+      setLoading(false);
+      return;
     }
+
+    const rows = (totals.data || []) as { status: string; order_count: number | string }[];
+    setOrderTotals(rows.map((row) => ({ status: row.status, count: Number(row.order_count) })));
+    setOrderTotal(rows.reduce((sum, row) => sum + Number(row.order_count), 0));
+    setPaymentTotal(Number(payments.data || 0));
+    setRevenue(verifiedRevenue.data === null ? null : Number(verifiedRevenue.data));
+    setProducts((productRows.data || []) as ProductRow[]);
     setLoading(false);
   }, [range]);
+
   useEffect(() => {
     void load();
   }, [load]);
-  const verified = payments.filter((p) => p.status === "verified");
-  const revenue = verified.filter((p) => p.currency_code === "NGN").reduce((n, p) => n + Number(p.amount || 0), 0);
-  const statusData = Object.entries(
-    orders.reduce<Record<string, number>>((acc, o) => {
-      acc[o.status] = (acc[o.status] || 0) + 1;
-      return acc;
-    }, {}),
-  ).map(([name, value]) => ({ name: titleCase(name), value }));
+
+  const statusData = orderTotals.map((row) => ({ name: titleCase(row.status), value: row.count }));
   const productPerformance = products
     .filter((p) => p.active)
     .sort((a, b) => Number(b.stock_quantity) - Number(a.stock_quantity))
@@ -88,6 +100,7 @@ export default function AnalyticsPage() {
       name: p.name.length > 17 ? p.name.slice(0, 17) + "…" : p.name,
       stock: Number(p.stock_quantity || 0),
     }));
+
   return (
     <>
       <div className="page-heading">
@@ -119,12 +132,12 @@ export default function AnalyticsPage() {
       <div className="grid metrics">
         <div className="card metric-card">
           <div className="metric-top">Verified revenue</div>
-          <div className="metric-value">{loading ? "…" : formatMoney(revenue)}</div>
+          <div className="metric-value">{loading ? "…" : revenue === null ? "—" : formatMoney(revenue)}</div>
           <div className="metric-note">Trusted webhook ledger · NGN</div>
         </div>
         <div className="card metric-card purple">
           <div className="metric-top">Existing orders</div>
-          <div className="metric-value">{loading ? "…" : orders.length}</div>
+          <div className="metric-value">{loading ? "…" : (orderTotal ?? "—")}</div>
           <div className="metric-note">Status distribution</div>
         </div>
         <div className="card metric-card green">
@@ -134,7 +147,7 @@ export default function AnalyticsPage() {
         </div>
         <div className="card metric-card amber">
           <div className="metric-top">Paid orders</div>
-          <div className="metric-value">{loading ? "…" : verified.length}</div>
+          <div className="metric-value">{loading ? "…" : (paymentTotal ?? "—")}</div>
           <div className="metric-note">Webhook-verified ledger entries</div>
         </div>
       </div>

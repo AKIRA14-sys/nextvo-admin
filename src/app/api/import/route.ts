@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { fetchPublicResource } from "@/lib/server/safe-remote-fetch";
+import { BodyLimitError, readBoundedJson } from "@/lib/server/bounded-body";
 import {
   ImportDiagnosticError,
   logImportFailure,
   publicImportDiagnostic,
+  redactedSourceUrl,
   sanitizedSupplierHost,
 } from "@/lib/server/import-diagnostics";
 import {
@@ -29,40 +31,6 @@ function json(body: unknown, status = 200, extraHeaders: Record<string, string> 
   return NextResponse.json(body, { status, headers: { ...noStore, ...extraHeaders } });
 }
 
-async function readBoundedJson(request: NextRequest): Promise<unknown> {
-  const contentType = request.headers.get("content-type") || "";
-  if (!contentType.toLowerCase().startsWith("application/json")) {
-    throw new Error("Send the product URL as application/json.");
-  }
-  const declaredSize = Number(request.headers.get("content-length") || 0);
-  if (declaredSize > maxBodyBytes) throw new Error("Request body is too large.");
-  const reader = request.body?.getReader();
-  if (!reader) throw new Error("Provide a valid product URL.");
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBodyBytes) {
-      await reader.cancel();
-      throw new Error("Request body is too large.");
-    }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return JSON.parse(new TextDecoder().decode(bytes));
-  } catch {
-    throw new Error("Provide valid JSON containing a product URL.");
-  }
-}
-
 async function recordImport(
   supabase: NonNullable<Awaited<ReturnType<typeof getSupabaseServerClient>>>,
   userId: string,
@@ -71,13 +39,10 @@ async function recordImport(
   title: string,
   errorSummary: string,
 ) {
-  const source = new URL(url);
-  source.username = "";
-  source.password = "";
   const { data, error } = await supabase
     .from("nextvo_import_history")
     .insert({
-      source_url: source.toString(),
+      source_url: redactedSourceUrl(url),
       supplier_host: sanitizedSupplierHost(url),
       status,
       imported_title: title,
@@ -104,11 +69,17 @@ export async function POST(request: NextRequest) {
 
   let raw: unknown;
   try {
-    raw = await readBoundedJson(request);
+    raw = await readBoundedJson(request, {
+      maxBytes: maxBodyBytes,
+      contentType: "application/json",
+      contentTypeMessage: "Send the product URL as application/json.",
+      invalidJsonMessage: "Provide valid JSON containing a product URL.",
+    });
   } catch (error) {
+    const status = error instanceof BodyLimitError ? error.status : 400;
     return json(
       { error: error instanceof Error ? error.message : "Provide a valid product URL.", request_id: requestId },
-      400,
+      status,
       responseHeaders,
     );
   }

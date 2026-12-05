@@ -8,17 +8,11 @@ import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { formatMoney, safeError } from "@/lib/format";
 import { createRefreshQueue } from "@/lib/refresh-queue";
+import { readLowStockThreshold } from "@/lib/store-settings";
+import type { OrderRow } from "@/types/database";
 import { RecentSignupsCard } from "@/components/RecentSignupsCard";
 
-type Order = {
-  id: string;
-  status: string;
-  payment_status: string;
-  total_amount_ngn: number;
-  created_at: string;
-  customer_name: string;
-  customer_email: string;
-};
+type Order = OrderRow;
 type DailyRevenue = { revenue_date: string; revenue_ngn: number | string };
 function dateFieldValue(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -107,6 +101,9 @@ export default function DashboardPage() {
     const supabase = getSupabaseBrowserClient();
     try {
       const { start, end } = rangeBounds(range, customStart, customEnd);
+      // The Admin settings threshold is the single source of truth for "low
+      // stock"; the dashboard used to hardcode 5 and ignore the saved setting.
+      const lowStockThreshold = await readLowStockThreshold(supabase);
       const [
         prod,
         active,
@@ -146,7 +143,7 @@ export default function DashboardPage() {
           .from("products")
           .select("id", { count: "exact", head: true })
           .gt("stock_quantity", 0)
-          .lte("stock_quantity", 5),
+          .lte("stock_quantity", lowStockThreshold),
         supabase
           .from("nextvo_admin_product_details")
           .select("product_id", { count: "exact", head: true })

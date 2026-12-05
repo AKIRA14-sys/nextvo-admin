@@ -6,6 +6,13 @@ import { RefreshCw, Save, Settings } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { STORE_CURRENCY, STORE_NAME, SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { safeError } from "@/lib/format";
+import {
+  DEFAULT_LOW_STOCK_THRESHOLD,
+  MAX_LOW_STOCK_THRESHOLD,
+  MIN_LOW_STOCK_THRESHOLD,
+  SETTINGS_KEY,
+  normalizeLowStockThreshold,
+} from "@/lib/store-settings";
 
 type SettingsForm = {
   store_name: string;
@@ -26,7 +33,7 @@ const initialSettings: SettingsForm = {
   contact_phone: "",
   announcement: "",
   store_available: true,
-  low_stock_threshold: 5,
+  low_stock_threshold: DEFAULT_LOW_STOCK_THRESHOLD,
   shipping_note: "",
 };
 
@@ -65,7 +72,7 @@ export default function SettingsPage() {
         .select("key,value");
       if (!loadError && data) {
         for (const row of data as SettingRow[]) {
-          if (row.key === "general") setForm((current) => ({ ...current, ...parseSettings(row.value) }));
+          if (row.key === SETTINGS_KEY) setForm((current) => ({ ...current, ...parseSettings(row.value) }));
         }
       } else if (loadError) {
         setError(`${safeError(loadError)} Apply Admin SQL setup to enable private settings storage.`);
@@ -87,19 +94,31 @@ export default function SettingsPage() {
       setError("Enter a store name for the Admin reference settings.");
       return;
     }
-    if (!Number.isInteger(form.low_stock_threshold) || form.low_stock_threshold < 1) {
-      setError("Low stock threshold must be a positive whole number.");
+    const threshold = normalizeLowStockThreshold(form.low_stock_threshold);
+    if (
+      !Number.isInteger(form.low_stock_threshold) ||
+      form.low_stock_threshold < MIN_LOW_STOCK_THRESHOLD ||
+      form.low_stock_threshold > MAX_LOW_STOCK_THRESHOLD
+    ) {
+      setError(
+        `Low stock threshold must be a whole number between ${MIN_LOW_STOCK_THRESHOLD} and ${MAX_LOW_STOCK_THRESHOLD}.`,
+      );
       return;
     }
     setBusy(true);
     try {
-      const { error: saveError } = await getSupabaseBrowserClient().from("nextvo_store_settings").upsert({
-        key: "general",
-        value: form,
-        updated_at: new Date().toISOString(),
-      });
+      const { error: saveError } = await getSupabaseBrowserClient()
+        .from("nextvo_store_settings")
+        .upsert({
+          key: SETTINGS_KEY,
+          value: { ...form, low_stock_threshold: threshold },
+          updated_at: new Date().toISOString(),
+        });
       if (saveError) setError(`Settings were not saved: ${safeError(saveError)}`);
-      else setSuccess("Settings saved in the Admin-only Supabase table; the storefront does not read them.");
+      else
+        setSuccess(
+          "Settings saved in the Admin-only Supabase table. The low-stock threshold applies to the Dashboard and Inventory views; the storefront does not read these values.",
+        );
     } catch (caught) {
       setError(`Settings could not be saved: ${safeError(caught)}`);
     } finally {
