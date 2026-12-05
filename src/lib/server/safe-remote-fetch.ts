@@ -16,7 +16,10 @@ type FetchPublicResourceOptions = {
 };
 
 function normalizeHost(host: string) {
-  return host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return host
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
 }
 
 export function isPublicInternetAddress(raw: string): boolean {
@@ -32,7 +35,13 @@ export function assertAllowedRemoteUrl(url: URL, isRedirect = false): string {
     throw new ImportDiagnosticError(isRedirect ? "redirect_validation_failure" : "unsupported_protocol");
   }
   const host = normalizeHost(url.hostname);
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
     throw new ImportDiagnosticError("blocked_destination");
   }
   if (ipaddr.isValid(host) && !isPublicInternetAddress(host)) {
@@ -147,18 +156,24 @@ export async function fetchPublicResource(
     };
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup as never } });
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new Error("Supplier request timed out")), Math.max(1, deadline - Date.now()));
+    const timeout = setTimeout(
+      () => controller.abort(new Error("Supplier request timed out")),
+      Math.max(1, deadline - Date.now()),
+    );
     timeout.unref?.();
 
     try {
       let response: Response;
       try {
-        response = await withAbort(fetcher(url, {
-          redirect: "manual",
-          signal: controller.signal,
-          headers: { "User-Agent": options.userAgent, Accept: options.accept },
-          dispatcher,
-        }), controller.signal);
+        response = await withAbort(
+          fetcher(url, {
+            redirect: "manual",
+            signal: controller.signal,
+            headers: { "User-Agent": options.userAgent, Accept: options.accept },
+            dispatcher,
+          }),
+          controller.signal,
+        );
       } catch (error) {
         throw classifyNetworkFailure(error, controller.signal.aborted);
       }
@@ -187,7 +202,10 @@ export async function fetchPublicResource(
       }
       const contentType = response.headers.get("content-type") || "";
       const responseMime = contentType.split(";")[0].trim().toLowerCase();
-      const acceptedMimes = options.accept.split(",").map((part) => part.trim().split(";")[0].toLowerCase()).filter((part) => part && part !== "*/*");
+      const acceptedMimes = options.accept
+        .split(",")
+        .map((part) => part.trim().split(";")[0].toLowerCase())
+        .filter((part) => part && part !== "*/*");
       if (!acceptedMimes.includes(responseMime)) {
         await response.body?.cancel().catch(() => undefined);
         throw new ImportDiagnosticError("unsupported_page_format");

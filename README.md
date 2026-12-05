@@ -42,7 +42,7 @@ The SQL now also creates the private import-rate-limit table and `nextvo_consume
 The administrator must already exist in Supabase Auth. In Supabase Dashboard → Authentication → Users, select that account and assign trusted **app metadata**:
 
 ```json
-{"role":"super_admin"}
+{ "role": "super_admin" }
 ```
 
 Alternatively, after verifying the exact existing Auth UUID, run this account-specific statement in the Supabase SQL Editor:
@@ -59,15 +59,15 @@ Do not put this role in `user_metadata`, a profile field, client code or local s
 
 Create a **separate Vercel project** for `AKIRA14-sys/nextvo-admin`, with the repository root as the project root. Set these variables on that Admin Vercel project:
 
-| Variable | Required | Value or purpose |
-| --- | --- | --- |
-| `NEXT_PUBLIC_SUPABASE_URL` | Yes | Existing project URL: `https://eagalzikryikfibqcpsr.supabase.co` |
-| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Yes, preferred | Existing project's publishable key. If only the legacy anon key is available, use the alternative below instead. |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Alternative | Legacy anon key only when the project does not provide a publishable key; do not set both unless intentionally configured. |
-| `NEXT_PUBLIC_STOREFRONT_URL` | Yes for share links | Real customer-facing storefront origin, with no trailing slash. |
-| `NEXT_PUBLIC_STORE_NAME` | Optional | Defaults to `NEXTVO`. |
-| `NEXT_PUBLIC_STORE_CURRENCY` | Optional | Defaults to `NGN`; the product editor itself stores prices in NGN. |
-| `NEXT_PUBLIC_SITE_URL` | Optional | Admin origin; current auth redirects use the active Admin origin. |
+| Variable                               | Required            | Value or purpose                                                                                                           |
+| -------------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `NEXT_PUBLIC_SUPABASE_URL`             | Yes                 | Existing project URL: `https://eagalzikryikfibqcpsr.supabase.co`                                                           |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Yes, preferred      | Existing project's publishable key. If only the legacy anon key is available, use the alternative below instead.           |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY`        | Alternative         | Legacy anon key only when the project does not provide a publishable key; do not set both unless intentionally configured. |
+| `NEXT_PUBLIC_STOREFRONT_URL`           | Yes for share links | Real customer-facing storefront origin, with no trailing slash.                                                            |
+| `NEXT_PUBLIC_STORE_NAME`               | Optional            | Defaults to `NEXTVO`.                                                                                                      |
+| `NEXT_PUBLIC_STORE_CURRENCY`           | Optional            | Defaults to `NGN`; the product editor itself stores prices in NGN.                                                         |
+| `NEXT_PUBLIC_SITE_URL`                 | Optional            | Admin origin; current auth redirects use the active Admin origin.                                                          |
 
 There are no private environment variables required by this Admin code. Do **not** add `SUPABASE_SERVICE_ROLE_KEY` here, in browser variables, GitHub or local storage. A future storefront on-demand revalidation route would need its own server-only secret in the storefront deployment; that change is not part of this Admin repository.
 

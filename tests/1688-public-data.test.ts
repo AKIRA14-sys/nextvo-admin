@@ -4,19 +4,36 @@ import { extractSupplierProduct } from "../src/lib/server/product-extractors";
 
 const image = "https://cbu01.alicdn.com/img/ibank/product-main.jpg";
 const context = {
-  result: { data: {
-    productPackInfo: { fields: { skuWeight: { 5997648167989: 0.3 } } },
-    productTitle: { fields: { title: "D25 Watch4 pro 智能手表" } },
-    gallery: { fields: {
-      offerImgList: [image],
-      CpvEnhance: { normalCpv: [{ name: "品牌", values: ["CYQH"] }, { name: "功能", values: ["心率监测", "蓝牙通话"] }] },
-    } },
-    mainPrice: { fields: { finalPriceModel: { tradeWithoutPromotion: { offerPriceDisplay: "51.00" } } } },
-    Root: { fields: { dataJson: { skuModel: { skuProps: [{ prop: "颜色", value: [{ name: "黑色套装" }, { name: "银色套装" }] }] } } } },
-    // Must not leak transport identity, seller details, auth, tracking, or stock.
-    clientIP: "198.51.100.42", sellerLoginId: "seller-contact", loginId: "logged-in",
-    cookies: "secret-cookie", trackingId: "track-me", canBookedAmount: 1234,
-  } },
+  result: {
+    data: {
+      productPackInfo: { fields: { skuWeight: { 5997648167989: 0.3 } } },
+      productTitle: { fields: { title: "D25 Watch4 pro 智能手表" } },
+      gallery: {
+        fields: {
+          offerImgList: [image],
+          CpvEnhance: {
+            normalCpv: [
+              { name: "品牌", values: ["CYQH"] },
+              { name: "功能", values: ["心率监测", "蓝牙通话"] },
+            ],
+          },
+        },
+      },
+      mainPrice: { fields: { finalPriceModel: { tradeWithoutPromotion: { offerPriceDisplay: "51.00" } } } },
+      Root: {
+        fields: {
+          dataJson: { skuModel: { skuProps: [{ prop: "颜色", value: [{ name: "黑色套装" }, { name: "银色套装" }] }] } },
+        },
+      },
+      // Must not leak transport identity, seller details, auth, tracking, or stock.
+      clientIP: "198.51.100.42",
+      sellerLoginId: "seller-contact",
+      loginId: "logged-in",
+      cookies: "secret-cookie",
+      trackingId: "track-me",
+      canBookedAmount: 1234,
+    },
+  },
 };
 const html = `<title>unrelated page title</title><script>window.context=(function(b,d){var c=d.module||{};var e={};for(var a in c){if(typeof c[a]==="string"){e[a]=c[a]}}Object.assign(e,c[b]||{});Object.assign(d,{module:e});return d})(window.contextPath,${JSON.stringify(context).replace(/"(\d+)":/g, "$1:")});</script>`;
 
@@ -30,7 +47,7 @@ test("extracts public 1688 product data from the context wrapper without inventi
   assert.equal(item.sku, "");
   assert.equal(item.model, "");
   assert.deepEqual(item.variants, ["黑色套装", "银色套装"]);
-  assert.deepEqual(item.attributes, { "颜色": "黑色套装, 银色套装", "品牌": "CYQH", "功能": "心率监测, 蓝牙通话" });
+  assert.deepEqual(item.attributes, { 颜色: "黑色套装, 银色套装", 品牌: "CYQH", 功能: "心率监测, 蓝牙通话" });
   assert.doesNotMatch(JSON.stringify(item), /198\.51\.100\.42|seller-contact|logged-in|secret-cookie|track-me|1234/);
 });
 

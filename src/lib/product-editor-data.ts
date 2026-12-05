@@ -35,7 +35,8 @@ export function readSpecificationDraft(
   const units: Record<string, string> = {};
   const candidates = new Map<string, unknown>();
   for (const [key, value] of Object.entries(attributes)) {
-    if (!["short_description", "key_features", "specifications"].includes(key) && normalizedKey(key) !== "brand") candidates.set(key, value);
+    if (!["short_description", "key_features", "specifications"].includes(key) && normalizedKey(key) !== "brand")
+      candidates.set(key, value);
   }
   const structured = normalizeSpecificationValues(attributes.specifications);
   for (const [key, value] of Object.entries(structured)) candidates.set(key, value);
@@ -80,14 +81,22 @@ export function buildSpecificationAttributes(
       if (raw !== "true" && raw !== "false") throw new Error(`${field.label} must be Yes, No, or left unspecified.`);
       result[field.label] = raw === "true";
     } else if (field.type === "multi_select") {
-      const selected = Array.from(new Set(raw.split(",").map((entry) => entry.trim()).filter(Boolean)));
+      const selected = Array.from(
+        new Set(
+          raw
+            .split(",")
+            .map((entry) => entry.trim())
+            .filter(Boolean),
+        ),
+      );
       if (selected.length) result[field.label] = selected;
     } else if (field.type === "measurement") {
       const value = Number(raw);
       if (!Number.isFinite(value)) throw new Error(`${field.label} must be a valid measurement or left blank.`);
       const unit = (units[field.key] || field.unit || "").trim();
       if ((field.units?.length || field.unit) && !unit) throw new Error(`Choose a unit for ${field.label}.`);
-      if (field.units?.length && !field.allowCustom && !field.units.includes(unit)) throw new Error(`Choose a listed unit for ${field.label}.`);
+      if (field.units?.length && !field.allowCustom && !field.units.includes(unit))
+        throw new Error(`Choose a listed unit for ${field.label}.`);
       result[field.label] = unit ? { value, unit } : { value, unit: "" };
     } else {
       result[field.label] = raw;
@@ -99,7 +108,8 @@ export function buildSpecificationAttributes(
     const label = row.label.trim();
     const value = row.value.trim();
     if (!label && !value) continue;
-    if (!label || !value) throw new Error("Complete both the name and value for each custom specification, or remove the blank row.");
+    if (!label || !value)
+      throw new Error("Complete both the name and value for each custom specification, or remove the blank row.");
     const key = normalizedKey(label);
     if (labels.has(key)) throw new Error(`The specification “${label}” is duplicated.`);
     labels.add(key);

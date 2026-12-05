@@ -63,13 +63,31 @@ function optionalString(source: Record<string, unknown>, key: string, max = 2000
 }
 
 function isPublicHandoffHost(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  if (!host || host === "localhost" || [".localhost", ".local", ".internal", ".lan", ".home", ".corp", ".test", ".invalid", ".example"].some((suffix) => host.endsWith(suffix))) return false;
+  const host = rawHost
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    [".localhost", ".local", ".internal", ".lan", ".home", ".corp", ".test", ".invalid", ".example"].some((suffix) =>
+      host.endsWith(suffix),
+    )
+  )
+    return false;
   if (host.includes(":")) {
-    try { return ipaddr.isValid(host) && ipaddr.parse(host).range() === "unicast"; } catch { return false; }
+    try {
+      return ipaddr.isValid(host) && ipaddr.parse(host).range() === "unicast";
+    } catch {
+      return false;
+    }
   }
   if (ipaddr.isValid(host)) {
-    try { return ipaddr.parse(host).range() === "unicast"; } catch { return false; }
+    try {
+      return ipaddr.parse(host).range() === "unicast";
+    } catch {
+      return false;
+    }
   }
   return true;
 }
@@ -78,7 +96,14 @@ function safeSourceUrl(value: unknown): string | null {
   if (typeof value !== "string" || value.length > 2048) return null;
   try {
     const url = new URL(value);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hostname.length > 253 || !isPublicHandoffHost(url.hostname)) return null;
+    if (
+      !["http:", "https:"].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.hostname.length > 253 ||
+      !isPublicHandoffHost(url.hostname)
+    )
+      return null;
     return url.toString();
   } catch {
     return null;
@@ -89,7 +114,14 @@ function safeImageUrl(value: unknown): string | null {
   if (typeof value !== "string" || value.length > 2048) return null;
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:" || url.username || url.password || url.hostname.length > 253 || !isPublicHandoffHost(url.hostname)) return null;
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.hostname.length > 253 ||
+      !isPublicHandoffHost(url.hostname)
+    )
+      return null;
     return url.toString();
   } catch {
     return null;
@@ -98,31 +130,40 @@ function safeImageUrl(value: unknown): string | null {
 
 function stringList(value: unknown, maxCount: number, maxLength = 200): string[] {
   if (!Array.isArray(value)) return [];
-  return Array.from(new Set(value.map((item) => cleanString(item, maxLength)).filter((item): item is string => Boolean(item)))).slice(0, maxCount);
+  return Array.from(
+    new Set(value.map((item) => cleanString(item, maxLength)).filter((item): item is string => Boolean(item))),
+  ).slice(0, maxCount);
 }
 
 function imageList(value: unknown, maxCount: number): string[] {
   if (!Array.isArray(value)) return [];
-  return Array.from(new Set(value.map(safeImageUrl).filter((item): item is string => Boolean(item)))).slice(0, maxCount);
+  return Array.from(new Set(value.map(safeImageUrl).filter((item): item is string => Boolean(item)))).slice(
+    0,
+    maxCount,
+  );
 }
 
 function imageSources(value: unknown): Record<string, string> {
   if (!isRecord(value)) return {};
-  const entries = Object.entries(value).slice(0, 16).flatMap(([image, source]) => {
-    const safeImage = safeImageUrl(image);
-    const safeSource = safeImageUrl(source);
-    return safeImage && safeSource ? [[safeImage, safeSource] as const] : [];
-  });
+  const entries = Object.entries(value)
+    .slice(0, 16)
+    .flatMap(([image, source]) => {
+      const safeImage = safeImageUrl(image);
+      const safeSource = safeImageUrl(source);
+      return safeImage && safeSource ? [[safeImage, safeSource] as const] : [];
+    });
   return Object.fromEntries(entries);
 }
 
 function stringMap(value: unknown): Record<string, string> {
   if (!isRecord(value)) return {};
-  const entries = Object.entries(value).slice(0, 100).flatMap(([key, raw]) => {
-    const safeKey = cleanString(key, 100);
-    const safeValue = cleanString(raw, 500);
-    return safeKey && safeValue ? [[safeKey, safeValue] as const] : [];
-  });
+  const entries = Object.entries(value)
+    .slice(0, 100)
+    .flatMap(([key, raw]) => {
+      const safeKey = cleanString(key, 100);
+      const safeValue = cleanString(raw, 500);
+      return safeKey && safeValue ? [[safeKey, safeValue] as const] : [];
+    });
   return Object.fromEntries(entries);
 }
 
@@ -148,14 +189,19 @@ function source(value: unknown): HandoffSource | null {
   const capturedAt = validIsoDate(value.captured_at);
   let host = cleanString(value.supplier_host, 253);
   if (url) {
-    try { host = new URL(url).hostname.toLowerCase(); } catch { /* validated above */ }
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      /* validated above */
+    }
   }
   if (!url || !capturedAt || !host) return null;
   return {
     url,
     supplier_host: host,
     captured_at: capturedAt,
-    history_id: typeof value.history_id === "string" && /^[0-9a-f-]{36}$/i.test(value.history_id) ? value.history_id : null,
+    history_id:
+      typeof value.history_id === "string" && /^[0-9a-f-]{36}$/i.test(value.history_id) ? value.history_id : null,
     title: optionalString(value, "title", 300),
     brand: optionalString(value, "brand", 150),
     price: optionalString(value, "price", 100),
@@ -200,7 +246,13 @@ export function validateProductHandoffPayload(value: unknown, now = Date.now()):
   if (!createdAt || !expiresAt) return null;
   const createdMs = Date.parse(createdAt);
   const expiresMs = Date.parse(expiresAt);
-  if (createdMs > now + 30_000 || expiresMs <= now || expiresMs <= createdMs || expiresMs > createdMs + PRODUCT_HANDOFF_TTL_MS + 5_000) return null;
+  if (
+    createdMs > now + 30_000 ||
+    expiresMs <= now ||
+    expiresMs <= createdMs ||
+    expiresMs > createdMs + PRODUCT_HANDOFF_TTL_MS + 5_000
+  )
+    return null;
   if (!Array.isArray(value.sources) || value.sources.length < 1 || value.sources.length > 8) return null;
   const sources = value.sources.map(source);
   if (sources.some((entry) => !entry)) return null;
@@ -224,14 +276,17 @@ export function createProductHandoff(
 ): ProductHandoff | null {
   if (!globalThis.crypto?.randomUUID) return null;
   const createdAt = new Date(now).toISOString();
-  return validateProductHandoffPayload({
-    schema: PRODUCT_HANDOFF_SCHEMA,
-    draft_id: globalThis.crypto.randomUUID(),
-    created_at: createdAt,
-    expires_at: new Date(now + PRODUCT_HANDOFF_TTL_MS).toISOString(),
-    sources,
-    product: productValue,
-  }, now);
+  return validateProductHandoffPayload(
+    {
+      schema: PRODUCT_HANDOFF_SCHEMA,
+      draft_id: globalThis.crypto.randomUUID(),
+      created_at: createdAt,
+      expires_at: new Date(now + PRODUCT_HANDOFF_TTL_MS).toISOString(),
+      sources,
+      product: productValue,
+    },
+    now,
+  );
 }
 
 export function safeHandoffPayloadBytes(value: string): boolean {

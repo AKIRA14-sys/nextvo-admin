@@ -3,8 +3,21 @@ import { NextResponse, type NextRequest } from "next/server";
 import { isAuthorizedAdmin } from "@/lib/supabase/config";
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() || "";
-const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim() || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || "";
-const protectedPaths = ["/dashboard", "/products", "/import", "/categories", "/inventory", "/orders", "/customers", "/profit", "/analytics", "/settings", "/account"];
+const key =
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim() || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || "";
+const protectedPaths = [
+  "/dashboard",
+  "/products",
+  "/import",
+  "/categories",
+  "/inventory",
+  "/orders",
+  "/customers",
+  "/profit",
+  "/analytics",
+  "/settings",
+  "/account",
+];
 
 function noStore(response: NextResponse) {
   response.headers.set("Cache-Control", "private, no-store, max-age=0, must-revalidate");
@@ -31,7 +44,9 @@ export async function middleware(request: NextRequest) {
       },
     },
   });
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   if (pathname === "/") {
     const destination = user && isAuthorizedAdmin(user) ? "/dashboard" : "/login";
@@ -49,5 +64,7 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|icon-192.png|icon-512.png|sw.js|offline.html|manifest.webmanifest).*)"],
+  matcher: [
+    "/((?!_next/static|_next/image|favicon.ico|icon-192.png|icon-512.png|sw.js|offline.html|manifest.webmanifest).*)",
+  ],
 };

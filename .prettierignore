@@ -1,0 +1,12 @@
+node_modules/
+.next/
+.next-*/
+out/
+build/
+dist/
+coverage/
+package-lock.json
+public/sw.js
+public/offline.html
+*.min.js
+*.min.css

@@ -7,11 +7,10 @@ test("stored product image background choices are HTTPS-only, unique, bounded to
     image_url: `https://images.example/background-${index + 1}.jpg`,
     card_image_url: `https://images.example/background-${index + 1}-card.jpg`,
   }));
-  const parsed = readStoredProductBackgrounds([
-    ...source,
-    { image_url: "javascript:alert(1)" },
-    source[0],
-  ], source[2].image_url);
+  const parsed = readStoredProductBackgrounds(
+    [...source, { image_url: "javascript:alert(1)" }, source[0]],
+    source[2].image_url,
+  );
 
   assert.equal(parsed.backgrounds.length, MAX_PRODUCT_BACKGROUND_OPTIONS);
   assert.deepEqual(parsed.backgrounds[0], {
@@ -22,9 +21,10 @@ test("stored product image background choices are HTTPS-only, unique, bounded to
 });
 
 test("a selection outside the saved options is ignored", () => {
-  const parsed = readStoredProductBackgrounds([
-    { image_url: "https://images.example/background.jpg" },
-  ], "https://images.example/not-saved.jpg");
+  const parsed = readStoredProductBackgrounds(
+    [{ image_url: "https://images.example/background.jpg" }],
+    "https://images.example/not-saved.jpg",
+  );
   assert.deepEqual(parsed, {
     backgrounds: [{ image_url: "https://images.example/background.jpg" }],
   });

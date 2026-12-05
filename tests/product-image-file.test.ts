@@ -18,13 +18,16 @@ function fakeFileReader(read: (blob: Blob) => Promise<ArrayBuffer>) {
     onabort: ((this: FileReader, ev: ProgressEvent<FileReader>) => unknown) | null = null;
 
     readAsArrayBuffer(blob: Blob): void {
-      void read(blob).then((result) => {
-        this.result = result;
-        this.onload?.call(this as unknown as FileReader, {} as ProgressEvent<FileReader>);
-      }, (error: unknown) => {
-        this.error = error instanceof DOMException ? error : new DOMException(String(error), "NotReadableError");
-        this.onerror?.call(this as unknown as FileReader, {} as ProgressEvent<FileReader>);
-      });
+      void read(blob).then(
+        (result) => {
+          this.result = result;
+          this.onload?.call(this as unknown as FileReader, {} as ProgressEvent<FileReader>);
+        },
+        (error: unknown) => {
+          this.error = error instanceof DOMException ? error : new DOMException(String(error), "NotReadableError");
+          this.onerror?.call(this as unknown as FileReader, {} as ProgressEvent<FileReader>);
+        },
+      );
     }
   }
   Object.defineProperty(globalThis, "FileReader", { configurable: true, value: MockFileReader });
@@ -55,7 +58,9 @@ test("FileReader fallback recovers when the picker File arrayBuffer read fails",
   const source = sourceFile("downloaded-from-gallery.jpg", "image/jpeg", [0xff, 0xd8, 0xff]);
   Object.defineProperty(source, "arrayBuffer", {
     configurable: true,
-    value: async () => { throw new DOMException("temporary file permission expired", "NotReadableError"); },
+    value: async () => {
+      throw new DOMException("temporary file permission expired", "NotReadableError");
+    },
   });
   const restore = fakeFileReader((blob) => blob.slice().arrayBuffer());
   try {
@@ -72,9 +77,13 @@ test("unreadable picker files fail explicitly when both read methods fail", asyn
   const source = sourceFile("unavailable.jpg", "image/jpeg", [0xff, 0xd8, 0xff]);
   Object.defineProperty(source, "arrayBuffer", {
     configurable: true,
-    value: async () => { throw new DOMException("file permission expired", "NotFoundError"); },
+    value: async () => {
+      throw new DOMException("file permission expired", "NotFoundError");
+    },
   });
-  const restore = fakeFileReader(async () => { throw new DOMException("access denied", "SecurityError"); });
+  const restore = fakeFileReader(async () => {
+    throw new DOMException("access denied", "SecurityError");
+  });
   try {
     await assert.rejects(createStableProductImage(source), (error: unknown) => {
       assert.ok(error instanceof ProductImageFileError);

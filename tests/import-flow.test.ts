@@ -45,7 +45,12 @@ function loadRoute(path: string, deps: RouteDependencies) {
   const filename = join(root, path);
   const source = readFileSync(filename, "utf8");
   const output = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
     fileName: filename,
   }).outputText;
   const supabase = {
@@ -62,7 +67,9 @@ function loadRoute(path: string, deps: RouteDependencies) {
           select: () => ({
             single: async () => {
               deps.eventOrder?.push("history");
-              return deps.historyError ? { data: null, error: deps.historyError } : { data: { ...confirmedHistory, ...input }, error: null };
+              return deps.historyError
+                ? { data: null, error: deps.historyError }
+                : { data: { ...confirmedHistory, ...input }, error: null };
             },
           }),
         };
@@ -75,21 +82,42 @@ function loadRoute(path: string, deps: RouteDependencies) {
         deps.fetchCalls = (deps.fetchCalls ?? 0) + 1;
         deps.eventOrder?.push("fetch");
         if (deps.fetchError) throw deps.fetchError;
-        return { body: new TextEncoder().encode(productSource), contentType: "text/html; charset=utf-8", url: new URL(deps.finalUrl || "https://supplier.example/item") };
+        return {
+          body: new TextEncoder().encode(productSource),
+          contentType: "text/html; charset=utf-8",
+          url: new URL(deps.finalUrl || "https://supplier.example/item"),
+        };
       },
     },
     "@/lib/server/product-extractors": {
       looksLikeSupplierRestriction: () => deps.restricted ?? false,
-      extractSupplierProduct: () => ({ title: "Mock product", description: "Description", images: [], price: "", currency: "", sku: "", brand: "", source_url: "https://supplier.example/item", supplier_host: "supplier.example" }),
+      extractSupplierProduct: () => ({
+        title: "Mock product",
+        description: "Description",
+        images: [],
+        price: "",
+        currency: "",
+        sku: "",
+        brand: "",
+        source_url: "https://supplier.example/item",
+        supplier_host: "supplier.example",
+      }),
       hasPublicProductMetadata: () => true,
     },
     "@/lib/server/import-diagnostics": {
       ImportDiagnosticError: class ImportDiagnosticError extends Error {
         code: string;
-        constructor(code: string, cause?: unknown) { super(code, { cause }); this.code = code; }
+        constructor(code: string, cause?: unknown) {
+          super(code, { cause });
+          this.code = code;
+        }
       },
       logImportFailure: () => undefined,
-      publicImportDiagnostic: (error: unknown, requestId: string) => ({ code: (error as { code?: string })?.code || "retrieval_failure", message: "Public metadata could not be retrieved.", request_id: requestId }),
+      publicImportDiagnostic: (error: unknown, requestId: string) => ({
+        code: (error as { code?: string })?.code || "retrieval_failure",
+        message: "Public metadata could not be retrieved.",
+        request_id: requestId,
+      }),
       sanitizedSupplierHost: (url: URL) => url.hostname.toLowerCase(),
     },
     "@/lib/supabase/config": { isAuthorizedAdmin: () => deps.authorized ?? true },
@@ -130,7 +158,9 @@ test("metadata route uses the fixed 60-second/10-request RPC limit and fails clo
     const { POST } = loadRoute("src/app/api/import/route.ts", deps);
     const response = await POST(request());
     assert.ok([429, 503].includes(response.status));
-    assert.deepEqual(deps.rpcCalls, [{ name: "nextvo_consume_import_rate_limit", args: { p_window_seconds: 60, p_max_requests: 10 } }]);
+    assert.deepEqual(deps.rpcCalls, [
+      { name: "nextvo_consume_import_rate_limit", args: { p_window_seconds: 60, p_max_requests: 10 } },
+    ]);
     assert.equal(deps.fetchCalls ?? 0, 0);
   }
 });
@@ -202,10 +232,13 @@ test("metadata route warns explicitly when history cannot be written instead of 
 test("image route authorizes before limiter or remote retrieval", async () => {
   const deps = adminDeps({ user: null });
   const { POST } = loadRoute("src/app/api/import/image/route.ts", deps);
-  const response = await POST(new NextRequest("http://localhost/api/import/image", {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ url: "https://supplier.example/image.png", rightsConfirmed: true }),
-  }));
+  const response = await POST(
+    new NextRequest("http://localhost/api/import/image", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://supplier.example/image.png", rightsConfirmed: true }),
+    }),
+  );
   assert.equal(response.status, 403);
   assert.equal(deps.rpcCalls?.length ?? 0, 0);
   assert.equal(deps.fetchCalls ?? 0, 0);
@@ -214,11 +247,16 @@ test("image route authorizes before limiter or remote retrieval", async () => {
 test("image route applies the fixed limiter and fails closed before remote retrieval", async () => {
   const deps = adminDeps({ rpcError: new Error("unavailable") });
   const { POST } = loadRoute("src/app/api/import/image/route.ts", deps);
-  const response = await POST(new NextRequest("http://localhost/api/import/image", {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ url: "https://supplier.example/image.png", rightsConfirmed: true }),
-  }));
+  const response = await POST(
+    new NextRequest("http://localhost/api/import/image", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://supplier.example/image.png", rightsConfirmed: true }),
+    }),
+  );
   assert.equal(response.status, 503);
-  assert.deepEqual(deps.rpcCalls, [{ name: "nextvo_consume_import_rate_limit", args: { p_window_seconds: 60, p_max_requests: 10 } }]);
+  assert.deepEqual(deps.rpcCalls, [
+    { name: "nextvo_consume_import_rate_limit", args: { p_window_seconds: 60, p_max_requests: 10 } },
+  ]);
   assert.equal(deps.fetchCalls ?? 0, 0);
 });

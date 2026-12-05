@@ -47,12 +47,14 @@ function luminance(data: Uint8ClampedArray, index: number): number {
  * A deliberately conservative, local visual-saliency estimate. It finds coherent
  * colour contrast against the image perimeter; it is not semantic object detection.
  */
-export function estimateVisualSubject(
-  width: number,
-  height: number,
-  pixels: Uint8ClampedArray,
-): ProductImageEstimate {
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 8 || height < 8 || pixels.length < width * height * 4) {
+export function estimateVisualSubject(width: number, height: number, pixels: Uint8ClampedArray): ProductImageEstimate {
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width < 8 ||
+    height < 8 ||
+    pixels.length < width * height * 4
+  ) {
     return {
       bounds: null,
       confidence: "low",
@@ -81,12 +83,14 @@ export function estimateVisualSubject(
     median(borderSamples.map((colour) => colour[1])),
     median(borderSamples.map((colour) => colour[2])),
   ];
-  const edgeVariation = median(borderSamples.map((colour) => {
-    const red = colour[0] - background[0];
-    const green = colour[1] - background[1];
-    const blue = colour[2] - background[2];
-    return Math.sqrt(red * red + green * green + blue * blue);
-  }));
+  const edgeVariation = median(
+    borderSamples.map((colour) => {
+      const red = colour[0] - background[0];
+      const green = colour[1] - background[1];
+      const blue = colour[2] - background[2];
+      return Math.sqrt(red * red + green * green + blue * blue);
+    }),
+  );
 
   const pixelCount = width * height;
   const threshold = Math.max(22, edgeVariation * 2.3 + 10);
@@ -199,17 +203,35 @@ export function estimateVisualSubject(
     height: (bottom - top + 1) / height,
   };
   const boxCoverage = bounds.width * bounds.height;
-  const touchesEdge = left <= width * 0.025 || top <= height * 0.025 || right >= width * 0.975 || bottom >= height * 0.975;
+  const touchesEdge =
+    left <= width * 0.025 || top <= height * 0.025 || right >= width * 0.975 || bottom >= height * 0.975;
   const aspect = width / height;
-  const screenshotLike = (aspect > 1.7 || aspect < 0.62)
-    && strongHorizontalRows >= 3
-    && strongVerticalColumns >= 2
-    && components.length >= 8;
+  const screenshotLike =
+    (aspect > 1.7 || aspect < 0.62) &&
+    strongHorizontalRows >= 3 &&
+    strongVerticalColumns >= 2 &&
+    components.length >= 8;
 
   let confidence: DetectionConfidence = "low";
-  if (!screenshotLike && edgeVariation <= 18 && !touchesEdge && boxCoverage >= 0.06 && boxCoverage <= 0.82 && foregroundCoverage >= 0.025 && foregroundCoverage <= 0.62 && groupedComponents <= 4) {
+  if (
+    !screenshotLike &&
+    edgeVariation <= 18 &&
+    !touchesEdge &&
+    boxCoverage >= 0.06 &&
+    boxCoverage <= 0.82 &&
+    foregroundCoverage >= 0.025 &&
+    foregroundCoverage <= 0.62 &&
+    groupedComponents <= 4
+  ) {
     confidence = "high";
-  } else if (!screenshotLike && edgeVariation <= 52 && boxCoverage >= 0.025 && boxCoverage <= 0.94 && foregroundCoverage <= 0.86 && groupedComponents <= 8) {
+  } else if (
+    !screenshotLike &&
+    edgeVariation <= 52 &&
+    boxCoverage >= 0.025 &&
+    boxCoverage <= 0.94 &&
+    foregroundCoverage <= 0.86 &&
+    groupedComponents <= 8
+  ) {
     confidence = "medium";
   }
 
@@ -239,7 +261,10 @@ export function suggestProductCrop(
   const maximumHeight = maximumWidth / ratio;
   const subjectWidth = bounds.width * imageWidth;
   const subjectHeight = bounds.height * imageHeight;
-  const requestedWidth = Math.max(subjectWidth * (1 + SAFETY_MARGIN * 2), subjectHeight * ratio * (1 + SAFETY_MARGIN * 2));
+  const requestedWidth = Math.max(
+    subjectWidth * (1 + SAFETY_MARGIN * 2),
+    subjectHeight * ratio * (1 + SAFETY_MARGIN * 2),
+  );
   if (requestedWidth > maximumWidth * 0.995) {
     return { x: 0.5, y: 0.5, zoom: 1, mode: "contain" };
   }
@@ -254,10 +279,14 @@ export function suggestProductCrop(
   return { x, y, zoom, mode: "crop" };
 }
 
-export async function analyzeProductImage(file: File): Promise<{ estimate: ProductImageEstimate; width: number; height: number; hasTransparency: boolean }> {
+export async function analyzeProductImage(
+  file: File,
+): Promise<{ estimate: ProductImageEstimate; width: number; height: number; hasTransparency: boolean }> {
   const stableFile = await createStableProductImage(file);
   if (typeof createImageBitmap !== "function" || typeof document === "undefined") {
-    throw new Error("This browser cannot analyse images locally. Use the full-photo fallback or adjust the crop manually.");
+    throw new Error(
+      "This browser cannot analyse images locally. Use the full-photo fallback or adjust the crop manually.",
+    );
   }
   let bitmap: ImageBitmap;
   try {
@@ -266,18 +295,27 @@ export async function analyzeProductImage(file: File): Promise<{ estimate: Produ
     try {
       bitmap = await createImageBitmap(stableFile);
     } catch (error) {
-      const failure = [firstError, error].find((item) => item && typeof item === "object" &&
-        "name" in item && ["NotReadableError", "NotFoundError", "SecurityError", "NotAllowedError"].includes(String(item.name))) || error;
+      const failure =
+        [firstError, error].find(
+          (item) =>
+            item &&
+            typeof item === "object" &&
+            "name" in item &&
+            ["NotReadableError", "NotFoundError", "SecurityError", "NotAllowedError"].includes(String(item.name)),
+        ) || error;
       const name = failure && typeof failure === "object" && "name" in failure ? String(failure.name) : "";
       const detail = failure && typeof failure === "object" && "message" in failure ? String(failure.message) : "";
-      const explanation = name === "NotFoundError"
-        ? "The stable image copy is no longer available to the browser."
-        : name === "SecurityError" || name === "NotAllowedError"
-          ? "The browser denied access to the stable image copy during analysis."
-          : name === "NotReadableError"
-            ? "The browser could not read the stable image copy during analysis."
-            : "The stable image copy could not be decoded for local analysis.";
-      throw new Error(`${explanation}${name ? ` (${name})` : ""}${detail ? ` ${detail}` : ""} Select the image again or choose another supported image.`);
+      const explanation =
+        name === "NotFoundError"
+          ? "The stable image copy is no longer available to the browser."
+          : name === "SecurityError" || name === "NotAllowedError"
+            ? "The browser denied access to the stable image copy during analysis."
+            : name === "NotReadableError"
+              ? "The browser could not read the stable image copy during analysis."
+              : "The stable image copy could not be decoded for local analysis.";
+      throw new Error(
+        `${explanation}${name ? ` (${name})` : ""}${detail ? ` ${detail}` : ""} Select the image again or choose another supported image.`,
+      );
     }
   }
   try {
@@ -288,14 +326,25 @@ export async function analyzeProductImage(file: File): Promise<{ estimate: Produ
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d", { willReadFrequently: true });
-    if (!context) throw new Error("This browser could not analyse the image. Use the full-photo fallback or adjust the crop manually.");
+    if (!context)
+      throw new Error(
+        "This browser could not analyse the image. Use the full-photo fallback or adjust the crop manually.",
+      );
     context.drawImage(bitmap, 0, 0, width, height);
     const pixels = context.getImageData(0, 0, width, height).data;
     let hasTransparency = false;
     for (let index = 3; index < pixels.length; index += 4) {
-      if (pixels[index] < 255) { hasTransparency = true; break; }
+      if (pixels[index] < 255) {
+        hasTransparency = true;
+        break;
+      }
     }
-    return { estimate: estimateVisualSubject(width, height, pixels), width: bitmap.width, height: bitmap.height, hasTransparency };
+    return {
+      estimate: estimateVisualSubject(width, height, pixels),
+      width: bitmap.width,
+      height: bitmap.height,
+      hasTransparency,
+    };
   } finally {
     bitmap.close();
   }

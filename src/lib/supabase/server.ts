@@ -14,7 +14,7 @@ export async function getSupabaseServerClient() {
         } catch {
           // Server components cannot always write refreshed cookies; middleware handles refresh.
         }
-      }
-    }
+      },
+    },
   });
 }

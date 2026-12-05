@@ -8,7 +8,11 @@ export type ImportHistoryItem = {
   created_at: string;
 };
 
-export function mergeImportHistory(current: ImportHistoryItem[], incoming: ImportHistoryItem[], limit = 10): ImportHistoryItem[] {
+export function mergeImportHistory(
+  current: ImportHistoryItem[],
+  incoming: ImportHistoryItem[],
+  limit = 10,
+): ImportHistoryItem[] {
   const byId = new Map(current.map((entry) => [entry.id, entry]));
   for (const entry of incoming) byId.set(entry.id, entry);
   return Array.from(byId.values())

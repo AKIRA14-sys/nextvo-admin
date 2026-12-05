@@ -27,9 +27,7 @@ export function ProductBackgroundEditor({
 }: ProductBackgroundEditorProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const selected = backgrounds.find((background) => background.id === selectedBackgroundId);
-  const previewStyle = selected
-    ? { backgroundImage: `url("${selected.cardUrl || selected.url}")` }
-    : undefined;
+  const previewStyle = selected ? { backgroundImage: `url("${selected.cardUrl || selected.url}")` } : undefined;
 
   function chooseFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0];
@@ -44,7 +42,9 @@ export function ProductBackgroundEditor({
           <h3>Background for this image</h3>
           <p>Choose one of your own images, or keep the original background.</p>
         </div>
-        <span className="tag">{backgrounds.length}/{MAX_PRODUCT_BACKGROUND_OPTIONS}</span>
+        <span className="tag">
+          {backgrounds.length}/{MAX_PRODUCT_BACKGROUND_OPTIONS}
+        </span>
       </div>
 
       <div className="background-product-preview" style={previewStyle}>
@@ -53,7 +53,8 @@ export function ProductBackgroundEditor({
       </div>
 
       <p className="helper background-editor-note">
-        Product image pixels are not erased or detected. Your backdrop shows through transparent areas; use a transparent product cut-out for a full background change. The original photo is kept.
+        Product image pixels are not erased or detected. Your backdrop shows through transparent areas; use a
+        transparent product cut-out for a full background change. The original photo is kept.
       </p>
 
       <div className="background-choice-list" aria-label="Choose a background">

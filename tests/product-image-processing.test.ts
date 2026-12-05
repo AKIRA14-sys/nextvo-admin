@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { describeImageUploadError, getProductCardSourceRegion, isProductCardImageUrl, prepareProductImages } from "../src/lib/product-image-processing";
+import {
+  describeImageUploadError,
+  getProductCardSourceRegion,
+  isProductCardImageUrl,
+  prepareProductImages,
+} from "../src/lib/product-image-processing";
 
 type DrawRecord = { width: number; height: number; args: number[] };
 
@@ -13,7 +18,11 @@ function sourceFile(name: string, mime: string, size = 1024): File {
   return new File([bytes], name, { type: mime, lastModified: 1234 });
 }
 
-function mockImageBrowser(width: number, height: number, options: { webpUnsupported?: boolean; blobSize?: number; hasTransparency?: boolean } = {}) {
+function mockImageBrowser(
+  width: number,
+  height: number,
+  options: { webpUnsupported?: boolean; blobSize?: number; hasTransparency?: boolean } = {},
+) {
   const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
   const previousBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -31,11 +40,13 @@ function mockImageBrowser(width: number, height: number, options: { webpUnsuppor
         save: () => undefined,
         restore: () => undefined,
         drawImage: (...args: number[]) => {
-          if (canvas.width !== 96 || canvas.height !== 96) draws.push({ width: canvas.width, height: canvas.height, args });
+          if (canvas.width !== 96 || canvas.height !== 96)
+            draws.push({ width: canvas.width, height: canvas.height, args });
         },
         getImageData: () => {
           const data = new Uint8ClampedArray(96 * 96 * 4);
-          for (let index = 3; index < data.length; index += 4) data[index] = options.hasTransparency && index === 3 ? 0 : 255;
+          for (let index = 3; index < data.length; index += 4)
+            data[index] = options.hasTransparency && index === 3 ? 0 : 255;
           return { data } as ImageData;
         },
       }),
@@ -54,7 +65,13 @@ function mockImageBrowser(width: number, height: number, options: { webpUnsuppor
     configurable: true,
     value: async (_file: File, bitmapOptions?: ImageBitmapOptions) => {
       orientation = bitmapOptions?.imageOrientation;
-      return { width, height, close: () => { bitmapClosed = true; } };
+      return {
+        width,
+        height,
+        close: () => {
+          bitmapClosed = true;
+        },
+      };
     },
   });
   Object.defineProperty(globalThis, "window", {
@@ -66,8 +83,12 @@ function mockImageBrowser(width: number, height: number, options: { webpUnsuppor
   });
   return {
     draws,
-    get orientation() { return orientation; },
-    get bitmapClosed() { return bitmapClosed; },
+    get orientation() {
+      return orientation;
+    },
+    get bitmapClosed() {
+      return bitmapClosed;
+    },
     restore() {
       if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument);
       else Reflect.deleteProperty(globalThis, "document");
@@ -84,7 +105,10 @@ test("image upload errors distinguish an oversized file", () => {
 });
 
 test("image upload errors distinguish unsupported formats", () => {
-  assert.match(describeImageUploadError({ statusCode: 400, message: "mime type image/gif is not allowed" }), /JPEG, PNG, WebP or AVIF/i);
+  assert.match(
+    describeImageUploadError({ statusCode: 400, message: "mime type image/gif is not allowed" }),
+    /JPEG, PNG, WebP or AVIF/i,
+  );
 });
 
 test("image upload errors distinguish expired authentication", () => {
@@ -92,7 +116,10 @@ test("image upload errors distinguish expired authentication", () => {
 });
 
 test("image upload errors distinguish Storage permissions", () => {
-  assert.match(describeImageUploadError({ statusCode: 403, message: "new row violates row-level security policy" }), /Storage denied/i);
+  assert.match(
+    describeImageUploadError({ statusCode: 403, message: "new row violates row-level security policy" }),
+    /Storage denied/i,
+  );
 });
 
 test("image upload errors distinguish browser network failures", () => {
@@ -191,10 +218,13 @@ test("generated card rendition filenames are distinguishable from legacy product
 });
 
 test("zoomed crop geometry stays proportional and moves toward an off-centre subject", () => {
-  assert.deepEqual(
-    getProductCardSourceRegion(2400, 1200, { x: 0.25, y: 0.5, zoom: 2, mode: "crop" }),
-    { mode: "crop", x: 400, y: 300, width: 800, height: 600 },
-  );
+  assert.deepEqual(getProductCardSourceRegion(2400, 1200, { x: 0.25, y: 0.5, zoom: 2, mode: "crop" }), {
+    mode: "crop",
+    x: 400,
+    y: 300,
+    width: 800,
+    height: 600,
+  });
 });
 
 test("safe contain framing keeps the entire portrait photograph in the 4:3 card", async () => {

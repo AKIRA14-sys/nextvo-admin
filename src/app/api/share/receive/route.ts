@@ -18,10 +18,16 @@ export async function POST(request: NextRequest) {
   const contentType = (request.headers.get("content-type") || "").toLowerCase();
   const contentLength = Number(request.headers.get("content-length") || 0);
   if (contentLength > PRODUCT_HANDOFF_MAX_BYTES + 4096) {
-    return new Response("The shared draft is too large. Copy it and use the Admin importer instead.", { status: 413, headers });
+    return new Response("The shared draft is too large. Copy it and use the Admin importer instead.", {
+      status: 413,
+      headers,
+    });
   }
   if (!contentType.startsWith("application/x-www-form-urlencoded") && !contentType.startsWith("multipart/form-data")) {
-    return new Response("Unsupported share format. Use the Android app's text/JSON share option.", { status: 415, headers });
+    return new Response("Unsupported share format. Use the Android app's text/JSON share option.", {
+      status: 415,
+      headers,
+    });
   }
 
   let raw: string;
@@ -37,10 +43,17 @@ export async function POST(request: NextRequest) {
   }
 
   let value: unknown;
-  try { value = JSON.parse(raw); }
-  catch { return new Response("The shared text is not a valid product draft.", { status: 400, headers }); }
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return new Response("The shared text is not a valid product draft.", { status: 400, headers });
+  }
   const draft = validateProductHandoffPayload(value);
-  if (!draft) return new Response("This product draft is invalid or has expired. Return to the Android app and share a fresh draft.", { status: 400, headers });
+  if (!draft)
+    return new Response(
+      "This product draft is invalid or has expired. Return to the Android app and share a fresh draft.",
+      { status: 400, headers },
+    );
 
   const redirectUrl = new URL("/share/receive", request.url);
   redirectUrl.hash = `draft=${encodeURIComponent(JSON.stringify(draft))}`;

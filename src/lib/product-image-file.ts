@@ -15,9 +15,7 @@ export class ProductImageFileError extends Error {
 const stableFiles = new WeakSet<File>();
 
 function errorName(error: unknown): string {
-  return error && typeof error === "object" && "name" in error && typeof error.name === "string"
-    ? error.name
-    : "";
+  return error && typeof error === "object" && "name" in error && typeof error.name === "string" ? error.name : "";
 }
 
 function errorMessage(error: unknown): string {
@@ -27,21 +25,25 @@ function errorMessage(error: unknown): string {
 }
 
 function explainReadFailure(errors: unknown[]): string {
-  const namedError = errors.find((error) => ["NotReadableError", "NotFoundError", "SecurityError", "NotAllowedError"].includes(errorName(error)));
+  const namedError = errors.find((error) =>
+    ["NotReadableError", "NotFoundError", "SecurityError", "NotAllowedError"].includes(errorName(error)),
+  );
   const name = errorName(namedError);
   const detail = errorMessage(namedError || errors[errors.length - 1]);
-  const explanation = name === "NotFoundError"
-    ? "The selected file is no longer available to the browser."
-    : name === "SecurityError" || name === "NotAllowedError"
-      ? "The browser denied access to the selected file, possibly because its temporary picker permission expired."
-      : name === "NotReadableError"
-        ? "The browser could not read the selected file; its temporary picker permission may have expired."
-        : "The browser could not read the selected file bytes.";
+  const explanation =
+    name === "NotFoundError"
+      ? "The selected file is no longer available to the browser."
+      : name === "SecurityError" || name === "NotAllowedError"
+        ? "The browser denied access to the selected file, possibly because its temporary picker permission expired."
+        : name === "NotReadableError"
+          ? "The browser could not read the selected file; its temporary picker permission may have expired."
+          : "The browser could not read the selected file bytes.";
   return `${explanation}${name ? ` (${name})` : ""}${detail ? ` ${detail}` : ""} Select the image again from Gallery or Downloads.`;
 }
 
 function readWithFileReader(blob: Blob): Promise<ArrayBuffer> {
-  if (typeof FileReader === "undefined") return Promise.reject(new Error("FileReader is not available in this browser."));
+  if (typeof FileReader === "undefined")
+    return Promise.reject(new Error("FileReader is not available in this browser."));
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -80,17 +82,26 @@ async function readBlobBytes(blob: Blob): Promise<ArrayBuffer> {
 export async function createStableProductImage(file: File): Promise<File> {
   if (stableFiles.has(file)) return file;
   if (!file || typeof file.slice !== "function" || !file.size) {
-    throw new ProductImageFileError("The selected image is empty or unavailable. Select it again from Gallery or Downloads.", "reading");
+    throw new ProductImageFileError(
+      "The selected image is empty or unavailable. Select it again from Gallery or Downloads.",
+      "reading",
+    );
   }
 
   const bytes = await readBlobBytes(file);
   const mime = sniffProductImageMime(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 32)));
   if (!mime) {
-    throw new ProductImageFileError("The selected file bytes are not a supported JPEG, PNG, WebP or AVIF image. Select a valid image again.", "validation");
+    throw new ProductImageFileError(
+      "The selected file bytes are not a supported JPEG, PNG, WebP or AVIF image. Select a valid image again.",
+      "validation",
+    );
   }
   const declaredMime = file.type.split(";")[0].trim().toLowerCase();
   if (declaredMime && declaredMime !== "application/octet-stream" && declaredMime !== mime) {
-    throw new ProductImageFileError("The selected file type does not match its image bytes. Select a valid JPEG, PNG, WebP or AVIF image.", "validation");
+    throw new ProductImageFileError(
+      "The selected file type does not match its image bytes. Select a valid JPEG, PNG, WebP or AVIF image.",
+      "validation",
+    );
   }
 
   try {
