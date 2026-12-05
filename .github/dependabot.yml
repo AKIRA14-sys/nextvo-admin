@@ -1,0 +1,27 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # The importer's safety depends on these three staying patched.
+      outbound-fetch:
+        patterns:
+          - undici
+          - ipaddr.js
+      supabase:
+        patterns:
+          - "@supabase/*"
+    ignore:
+      # Pinned deliberately: eslint-config-next@15 peers ^7 || ^8 || ^9.
+      - dependency-name: eslint
+        versions: [">=10"]
+      - dependency-name: next
+        versions: ["16.x"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly

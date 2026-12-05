@@ -20,10 +20,7 @@ const signatures: Array<{ mime: string; matches: (bytes: Uint8Array) => boolean 
   },
   {
     mime: "image/webp",
-    matches: (bytes) =>
-      bytes.length >= 12 &&
-      ascii(bytes, 0, 4) === "RIFF" &&
-      ascii(bytes, 8, 4) === "WEBP",
+    matches: (bytes) => bytes.length >= 12 && ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "WEBP",
   },
   {
     mime: "image/avif",

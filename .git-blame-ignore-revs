@@ -1,0 +1,9 @@
+# Formatting-only commits, ignored by `git blame` so real authorship stays visible.
+#
+# Enable locally:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# GitHub reads this file automatically for its blame view.
+#
+# Repository-wide Prettier pass.
+1118e0004e2d61a3bb04ccde4f950c835baaab9e

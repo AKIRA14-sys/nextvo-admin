@@ -54,6 +54,8 @@ END;
 $$;
 
 -- Atomic catalogue save. Internal supplier cost/URL remains separate from public products.
+-- security definer because it replaces product_images rows; catalogue tables no longer grant
+-- DELETE to authenticated. It checks nextvo_is_admin() before any work and pins search_path.
 create or replace function public.nextvo_admin_save_product(
   p_product jsonb,
   p_private jsonb,
@@ -62,7 +64,7 @@ create or replace function public.nextvo_admin_save_product(
 )
 returns uuid
 language plpgsql
-security invoker
+security definer
 set search_path = pg_catalog, public
 as $$
 declare
@@ -150,3 +152,34 @@ end;
 $$;
 revoke all on function public.nextvo_admin_save_product(jsonb,jsonb,jsonb,jsonb) from public, anon;
 grant execute on function public.nextvo_admin_save_product(jsonb,jsonb,jsonb,jsonb) to authenticated;
+
+-- Product deletion moved from a direct table DELETE (no longer granted to
+-- authenticated) into an Admin RPC that also reports the attached image URLs so the
+-- caller can clean up Storage. Child rows cascade.
+create or replace function public.nextvo_admin_delete_product(p_product_id uuid)
+returns table(storage_path text)
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+begin
+  if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
+  if p_product_id is null then raise exception 'A product id is required'; end if;
+  if not exists (select 1 from public.products where id = p_product_id) then
+    raise exception 'Product not found';
+  end if;
+
+  return query
+    select images.image_url
+    from public.product_images images
+    where images.product_id = p_product_id
+    union
+    select details.source_image_urls ->> 'card_image_url'
+    from public.nextvo_admin_product_details details
+    where details.product_id = p_product_id;
+
+  delete from public.products where id = p_product_id;
+end;
+$$;
+revoke all on function public.nextvo_admin_delete_product(uuid) from public, anon;
+grant execute on function public.nextvo_admin_delete_product(uuid) to authenticated;

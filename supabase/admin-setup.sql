@@ -143,7 +143,15 @@ alter table public.nextvo_import_rate_limits enable row level security;
 alter table public.nextvo_store_settings enable row level security;
 alter table public.nextvo_verified_payments enable row level security;
 
-grant select, insert, update, delete on public.nextvo_admin_product_details, public.nextvo_inventory_history, public.nextvo_import_history, public.nextvo_store_settings to authenticated;
+-- Private Admin tables: same principle as the catalogue tables below. Grant only the
+-- operations the Admin flows use. Inventory/import history are append-only audit
+-- records, and no Admin screen deletes private product details or settings.
+revoke all on public.nextvo_admin_product_details, public.nextvo_inventory_history,
+  public.nextvo_import_history, public.nextvo_store_settings from anon, authenticated;
+grant select, insert, update on public.nextvo_admin_product_details to authenticated;
+grant select, insert on public.nextvo_inventory_history to authenticated;
+grant select, insert, update on public.nextvo_import_history to authenticated;
+grant select, insert, update on public.nextvo_store_settings to authenticated;
 revoke all on public.nextvo_verified_payments from anon, authenticated;
 grant select on public.nextvo_verified_payments to authenticated;
 DO $$ BEGIN
@@ -169,14 +177,34 @@ END $$;
 
 -- Only authenticated users carrying a trusted app_metadata role can write catalogue data.
 -- Public/anon reads continue to be governed by the storefront's existing active-only policies.
+--
+-- The previous version granted INSERT/UPDATE/DELETE on every catalogue table to every
+-- authenticated user and relied on RLS alone. Permissive policies are OR-combined, so a
+-- single pre-existing broad policy would have re-opened direct writes for customers.
+-- These grants now narrow the table privileges themselves:
+--   * SELECT for reads;
+--   * INSERT/UPDATE on the columns the Admin actually writes;
+--   * no DELETE on catalogue tables (the Admin surface never deletes from them).
 DO $$
-DECLARE t text;
+DECLARE
+  spec record;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['categories','subcategories','products','product_images','product_variants'] LOOP
-    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON public.%I TO authenticated', t);
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename=t AND policyname='nextvo admin manages ' || t) THEN
-      EXECUTE format('CREATE POLICY %I ON public.%I FOR ALL TO authenticated USING (public.nextvo_is_admin()) WITH CHECK (public.nextvo_is_admin())', 'nextvo admin manages ' || t, t);
+  FOR spec IN
+    SELECT * FROM (VALUES
+      ('products',         'category_id, subcategory_id, slug, name, description, brand, price_ngn, compare_at_price_ngn, currency_code, image_url, stock_quantity, featured, is_new_arrival, active, attributes, search_terms'),
+      ('categories',       'slug, name, description, image_url, display_order, active'),
+      ('subcategories',    'category_id, slug, name, display_order, active'),
+      ('product_images',   'product_id, image_url, alt_text, sort_order'),
+      ('product_variants', 'product_id, sku, label, options, price_ngn, stock_quantity, active, updated_at')
+    ) AS v(tbl, writable_columns)
+  LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', spec.tbl);
+    EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON public.%I FROM authenticated', spec.tbl);
+    EXECUTE format('GRANT SELECT ON public.%I TO authenticated', spec.tbl);
+    EXECUTE format('GRANT INSERT (%s) ON public.%I TO authenticated', spec.writable_columns, spec.tbl);
+    EXECUTE format('GRANT UPDATE (%s) ON public.%I TO authenticated', spec.writable_columns, spec.tbl);
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename=spec.tbl AND policyname='nextvo admin manages ' || spec.tbl) THEN
+      EXECUTE format('CREATE POLICY %I ON public.%I FOR ALL TO authenticated USING (public.nextvo_is_admin()) WITH CHECK (public.nextvo_is_admin())', 'nextvo admin manages ' || spec.tbl, spec.tbl);
     END IF;
   END LOOP;
 END $$;
@@ -216,6 +244,8 @@ DO $$ BEGIN
 END $$;
 
 -- Atomic catalogue save. Internal supplier cost/URL is stored separately from the public products row.
+-- security definer because it replaces product_images rows (DELETE is not granted to
+-- authenticated). It is safe: it checks nextvo_is_admin() first and pins search_path.
 create or replace function public.nextvo_admin_save_product(
   p_product jsonb,
   p_private jsonb,
@@ -224,7 +254,7 @@ create or replace function public.nextvo_admin_save_product(
 )
 returns uuid
 language plpgsql
-security invoker
+security definer
 set search_path = pg_catalog, public
 as $$
 declare
@@ -237,6 +267,10 @@ declare
   v_variant_id uuid;
   v_old_stock integer := 0;
   v_old_variant_stock integer := 0;
+  v_price numeric := nullif(p_product ->> 'price_ngn','')::numeric;
+  v_compare numeric := nullif(p_product ->> 'compare_at_price_ngn','')::numeric;
+  v_old_price numeric;
+  v_old_compare numeric;
 begin
   if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
   if v_status not in ('draft','published','unpublished','unavailable') then raise exception 'Invalid publishing state'; end if;
@@ -258,7 +292,8 @@ begin
     ) returning id into v_id;
   else
     v_id := (p_product ->> 'id')::uuid;
-    select stock_quantity into v_old_stock from public.products where id=v_id for update;
+    select stock_quantity, price_ngn, compare_at_price_ngn into v_old_stock, v_old_price, v_old_compare
+      from public.products where id=v_id for update;
     if not found then raise exception 'Product not found'; end if;
     update public.products set
       category_id = v_category_id,
@@ -274,6 +309,12 @@ begin
   if v_stock <> coalesce(v_old_stock,0) then
     insert into public.nextvo_inventory_history(product_id,previous_quantity,change_quantity,new_quantity,reason,adjusted_by)
     values(v_id,coalesce(v_old_stock,0),v_stock-coalesce(v_old_stock,0),v_stock,'Stock changed in product editor',auth.uid());
+  end if;
+
+  -- Price is the value most worth an audit trail, and editing it used to leave no trace.
+  if v_price is distinct from v_old_price or v_compare is distinct from v_old_compare then
+    insert into public.nextvo_product_audit(product_id,changed_by,price_before,price_after,compare_before,compare_after,source)
+    values(v_id,auth.uid(),v_old_price,v_price,v_old_compare,v_compare,'editor');
   end if;
 
   insert into public.nextvo_admin_product_details as current_details(product_id,short_description,supplier_name,supplier_product_url,supplier_price,supplier_currency,local_sourcing_cost_ngn,source_data,source_image_urls,status,updated_by,updated_at)
@@ -312,6 +353,37 @@ end;
 $$;
 revoke all on function public.nextvo_admin_save_product(jsonb,jsonb,jsonb,jsonb) from public, anon;
 grant execute on function public.nextvo_admin_save_product(jsonb,jsonb,jsonb,jsonb) to authenticated;
+
+-- Replaces direct DELETE on public.products, which is no longer granted. Returns the
+-- Storage object paths so the caller can clean up files after the rows are gone.
+create or replace function public.nextvo_admin_delete_product(p_product_id uuid)
+returns table(storage_path text)
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+begin
+  if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
+  if p_product_id is null then raise exception 'A product id is required'; end if;
+  if not exists (select 1 from public.products where id = p_product_id) then
+    raise exception 'Product not found';
+  end if;
+
+  return query
+    select images.image_url
+    from public.product_images images
+    where images.product_id = p_product_id
+    union
+    select details.source_image_urls ->> 'card_image_url'
+    from public.nextvo_admin_product_details details
+    where details.product_id = p_product_id;
+
+  -- Child rows (variants, images, private details, inventory history) cascade.
+  delete from public.products where id = p_product_id;
+end;
+$$;
+revoke all on function public.nextvo_admin_delete_product(uuid) from public, anon;
+grant execute on function public.nextvo_admin_delete_product(uuid) to authenticated;
 
 create or replace function public.nextvo_admin_set_product_status(p_product_id uuid, p_status text)
 returns void
@@ -407,6 +479,45 @@ $$;
 revoke all on function public.nextvo_admin_verified_revenue_by_day(timestamptz,timestamptz) from public, anon;
 grant execute on function public.nextvo_admin_verified_revenue_by_day(timestamptz,timestamptz) to authenticated;
 
+-- Analytics answers orders/revenue aggregates in the database. The page used to
+-- fetch at most 1000 rows and sum them in the browser, which undercounts real
+-- revenue once the ledger passes that page size.
+create or replace function public.nextvo_admin_order_totals(p_start timestamptz,p_end timestamptz)
+returns table(status text,order_count bigint)
+language plpgsql
+stable
+security invoker
+set search_path = pg_catalog, public
+as $$
+begin
+  if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
+  return query select o.status,count(*)::bigint
+    from public.orders o
+    where o.created_at >= p_start and o.created_at < p_end
+    group by o.status order by 2 desc;
+end;
+$$;
+revoke all on function public.nextvo_admin_order_totals(timestamptz,timestamptz) from public, anon;
+grant execute on function public.nextvo_admin_order_totals(timestamptz,timestamptz) to authenticated;
+
+create or replace function public.nextvo_admin_verified_payment_count(p_start timestamptz,p_end timestamptz)
+returns bigint
+language plpgsql
+stable
+security invoker
+set search_path = pg_catalog, public
+as $$
+begin
+  if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
+  return (
+    select count(*) from public.nextvo_verified_payments p
+    where p.status='verified' and p.currency_code='NGN' and p.verified_at >= p_start and p.verified_at < p_end
+  );
+end;
+$$;
+revoke all on function public.nextvo_admin_verified_payment_count(timestamptz,timestamptz) from public, anon;
+grant execute on function public.nextvo_admin_verified_payment_count(timestamptz,timestamptz) to authenticated;
+
 create or replace function public.nextvo_admin_customer_count()
 returns bigint
 language plpgsql
@@ -434,6 +545,227 @@ BEGIN
     END LOOP;
   END IF;
 END $$;
+
+-- =====================================================================================
+-- Payment webhooks, price/status auditing, CRM notes/nudges, and storefront sync.
+-- =====================================================================================
+begin;
+
+-- Price and publication changes were unrecoverable: nextvo_inventory_history covers
+-- quantity only, so "who changed this price, when, from what" had no answer.
+create table if not exists public.nextvo_product_audit (
+  id bigint generated always as identity primary key,
+  product_id uuid not null,
+  changed_by uuid references auth.users(id) on delete set null,
+  price_before numeric(12,2),
+  price_after numeric(12,2),
+  compare_before numeric(12,2),
+  compare_after numeric(12,2),
+  status_before text,
+  status_after text,
+  source text not null default 'editor',
+  changed_at timestamptz not null default now()
+);
+create index if not exists nextvo_product_audit_product_idx on public.nextvo_product_audit(product_id, changed_at desc);
+
+-- Outbound WhatsApp delivery log. Rows are written by the server with the
+-- service-role key, so there is deliberately no INSERT grant for `authenticated`.
+create table if not exists public.nextvo_notification_log (
+  id bigint generated always as identity primary key,
+  channel text not null default 'whatsapp',
+  order_id uuid references public.orders(id) on delete cascade,
+  template text not null,
+  recipient_masked text not null,
+  status text not null check (status in ('sent','failed','skipped')),
+  error_summary text,
+  created_at timestamptz not null default now()
+);
+create index if not exists nextvo_notification_log_order_idx on public.nextvo_notification_log(order_id, created_at desc);
+
+-- CRM notes and snooze. Stored on the order row so a customer view can read it with
+-- the order it already loads, without a second table and its join cost.
+alter table public.orders add column if not exists admin_note text;
+alter table public.orders add column if not exists follow_up_at timestamptz;
+create index if not exists orders_follow_up_idx on public.orders(follow_up_at) where follow_up_at is not null;
+
+-- Lets a post-payment-total mismatch be corrected without hand-editing Postgres.
+alter table public.nextvo_verified_payments add column if not exists admin_note text;
+
+-- Webhook events must be idempotent: providers retry, and a retry must not double-apply.
+create table if not exists public.nextvo_payment_events (
+  provider text not null,
+  event_id text not null,
+  event_type text not null,
+  received_at timestamptz not null default now(),
+  primary key (provider, event_id)
+);
+
+alter table public.nextvo_product_audit enable row level security;
+alter table public.nextvo_notification_log enable row level security;
+alter table public.nextvo_payment_events enable row level security;
+
+revoke all on public.nextvo_product_audit, public.nextvo_notification_log,
+  public.nextvo_payment_events from anon, authenticated;
+grant select on public.nextvo_product_audit to authenticated;
+
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='nextvo_product_audit' AND policyname='nextvo admin reads product audit') THEN
+    EXECUTE 'CREATE POLICY "nextvo admin reads product audit" ON public.nextvo_product_audit FOR SELECT TO authenticated USING (public.nextvo_is_admin())';
+  END IF;
+END $$;
+
+-- Bulk catalogue writes. Each is a single statement so 200 products cost one round
+-- trip instead of 200, and each is admin-guarded and definer because catalogue
+-- tables no longer grant table-level UPDATE to authenticated.
+create or replace function public.nextvo_admin_bulk_price(p_ids uuid[], p_percent numeric, p_round_to integer default 50)
+returns integer
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare v_count integer;
+begin
+  if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
+  if p_percent is null or p_percent = 0 or abs(p_percent) > 90 then raise exception 'Enter a price change between -90% and 90%'; end if;
+  if coalesce(array_length(p_ids,1),0) = 0 then raise exception 'Select at least one product'; end if;
+  if p_round_to is null or p_round_to < 1 then p_round_to := 1; end if;
+
+  -- Mirrors applyPercentChange() in src/lib/margin.ts: round to a tidy step, but keep the
+  -- real value when the price is smaller than the step (a 90% cut on a 60 naira item is
+  -- 6 naira, not 1 naira).
+  insert into public.nextvo_product_audit(product_id,changed_by,price_before,price_after,source)
+  select p.id, auth.uid(), p.price_ngn,
+         case when round((p.price_ngn * (1 + p_percent / 100)) / p_round_to) * p_round_to = 0
+              then greatest(1, round(p.price_ngn * (1 + p_percent / 100)))
+              else round((p.price_ngn * (1 + p_percent / 100)) / p_round_to) * p_round_to end,
+         'bulk price'
+  from public.products p where p.id = any(p_ids);
+
+  update public.products p
+  set price_ngn = case when round((p.price_ngn * (1 + p_percent / 100)) / p_round_to) * p_round_to = 0
+                       then greatest(1, round(p.price_ngn * (1 + p_percent / 100)))
+                       else round((p.price_ngn * (1 + p_percent / 100)) / p_round_to) * p_round_to end
+  where p.id = any(p_ids);
+  get diagnostics v_count = row_count;
+  return v_count;
+end;
+$$;
+revoke all on function public.nextvo_admin_bulk_price(uuid[],numeric,integer) from public, anon;
+grant execute on function public.nextvo_admin_bulk_price(uuid[],numeric,integer) to authenticated;
+
+create or replace function public.nextvo_admin_bulk_publication(p_ids uuid[], p_status text)
+returns integer
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare v_count integer;
+begin
+  if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
+  if p_status not in ('draft','published','unpublished','unavailable') then raise exception 'Unknown publication status %', p_status; end if;
+  if coalesce(array_length(p_ids,1),0) = 0 then raise exception 'Select at least one product'; end if;
+
+  insert into public.nextvo_product_audit(product_id,changed_by,status_before,status_after,source)
+  select d.product_id, auth.uid(), d.status, p_status, 'bulk publish'
+  from public.nextvo_admin_product_details d where d.product_id = any(p_ids);
+
+  insert into public.nextvo_admin_product_details(product_id,status,updated_by,updated_at)
+  select id, p_status, auth.uid(), now() from public.products where id = any(p_ids)
+  on conflict(product_id) do update set status=excluded.status,updated_by=excluded.updated_by,updated_at=now();
+  get diagnostics v_count = row_count;
+
+  update public.products set active = (p_status = 'published') where id = any(p_ids);
+  return v_count;
+end;
+$$;
+revoke all on function public.nextvo_admin_bulk_publication(uuid[],text) from public, anon;
+grant execute on function public.nextvo_admin_bulk_publication(uuid[],text) to authenticated;
+
+-- Bulk stock SET (not a delta): the existing adjust RPC is per-product and relative.
+create or replace function public.nextvo_admin_bulk_stock(p_ids uuid[], p_quantity integer)
+returns integer
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare v_product record; v_count integer := 0;
+begin
+  if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
+  if p_quantity is null or p_quantity < 0 then raise exception 'Enter a stock quantity of zero or more'; end if;
+  if coalesce(array_length(p_ids,1),0) = 0 then raise exception 'Select at least one product'; end if;
+
+  for v_product in select id, stock_quantity from public.products where id = any(p_ids) for update loop
+    exit when v_count >= 500;
+    if v_product.stock_quantity <> p_quantity then
+      update public.products set stock_quantity = p_quantity where id = v_product.id;
+      insert into public.nextvo_inventory_history(product_id,previous_quantity,change_quantity,new_quantity,reason,adjusted_by)
+      values(v_product.id, v_product.stock_quantity, p_quantity - v_product.stock_quantity, p_quantity, 'Bulk stock set', auth.uid());
+    end if;
+    v_count := v_count + 1;
+  end loop;
+  return v_count;
+end;
+$$;
+revoke all on function public.nextvo_admin_bulk_stock(uuid[],integer) from public, anon;
+grant execute on function public.nextvo_admin_bulk_stock(uuid[],integer) to authenticated;
+
+-- Margin watch. The supplier price is in the private table and often in a foreign
+-- currency; the caller passes its own FX rates, because no live rates are fetched.
+create or replace function public.nextvo_admin_margin_watch(p_target numeric, p_rates jsonb, p_limit integer default 50)
+returns table(
+  product_id uuid, name text, price_ngn numeric, supplier_price numeric, supplier_currency text,
+  landed_cost_ngn numeric, margin_percent numeric, last_change timestamptz
+)
+language sql
+security definer
+set search_path = pg_catalog, public
+as $$
+  with costs as (
+    select d.product_id,
+           d.supplier_price, d.supplier_currency,
+           case
+             when d.supplier_price is null then null
+             when upper(d.supplier_currency) = 'NGN' or coalesce(d.supplier_price,0) = 0 then null
+             else d.supplier_price * coalesce(nullif(p_rates ->> upper(d.supplier_currency),'')::numeric, 0)
+           end as rate_ngn
+    from public.nextvo_admin_product_details d
+  )
+  select p.id, p.name, p.price_ngn,
+         c.supplier_price, c.supplier_currency,
+         coalesce(c.rate_ngn, c.supplier_price, 0) as landed_cost_ngn,
+         case when p.price_ngn > 0 and coalesce(c.rate_ngn, c.supplier_price, 0) > 0
+              then ((p.price_ngn - coalesce(c.rate_ngn, c.supplier_price, 0)) / p.price_ngn) * 100
+              else null end as margin_percent,
+         (select max(a.changed_at) from public.nextvo_product_audit a where a.product_id = p.id) as last_change
+  from public.products p join costs c on c.product_id = p.id
+  where public.nextvo_is_admin()
+    and c.supplier_price is not null
+    and p.price_ngn > 0
+  order by margin_percent asc nulls last
+  limit least(greatest(coalesce(p_limit,50),1),200);
+$$;
+revoke all on function public.nextvo_admin_margin_watch(numeric,jsonb,integer) from public, anon;
+grant execute on function public.nextvo_admin_margin_watch(numeric,jsonb,integer) to authenticated;
+
+-- One call for the WhatsApp nudge: contact details, items and the paid state together,
+-- so the server does not need several round trips to compose a message.
+create or replace function public.nextvo_admin_order_for_notification(p_order_id uuid)
+returns jsonb
+language sql
+security definer
+set search_path = pg_catalog, public
+as $$
+  select case when public.nextvo_is_admin() then jsonb_build_object(
+    'id', o.id, 'tracking_code', o.tracking_code, 'status', o.status,
+    'customer_name', o.customer_name, 'customer_phone', o.customer_phone,
+    'total_amount_ngn', o.total_amount_ngn,
+    'items', coalesce((select jsonb_agg(jsonb_build_object('name',i.product_name,'quantity',i.quantity,'total',i.line_total_ngn)) from public.order_items i where i.order_id=o.id),'[]'::jsonb),
+    'payment_verified', exists(select 1 from public.nextvo_verified_payments v where v.order_id=o.id and v.status='verified')
+  ) else null end
+  from public.orders o where o.id = p_order_id;
+$$;
+revoke all on function public.nextvo_admin_order_for_notification(uuid) from public, anon;
+grant execute on function public.nextvo_admin_order_for_notification(uuid) to authenticated;
 
 commit;
 

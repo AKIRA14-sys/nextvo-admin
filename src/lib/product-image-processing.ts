@@ -125,7 +125,9 @@ async function encodeCanvasBelowLimit(
     }
   }
   if (keepFourToThree) {
-    throw new Error("The card image could not be encoded as an exact 1600 × 1200 rendition under the existing 5 MB Storage limit. Choose a smaller or less detailed source image; the original photo has not been replaced.");
+    throw new Error(
+      "The card image could not be encoded as an exact 1600 × 1200 rendition under the existing 5 MB Storage limit. Choose a smaller or less detailed source image; the original photo has not been replaced.",
+    );
   }
   throw new Error("The image is still larger than 5 MB after resizing. Choose a smaller image.");
 }
@@ -145,18 +147,27 @@ async function decodeOrientedImage(file: File): Promise<ImageBitmap> {
   try {
     return await createImageBitmap(file);
   } catch (error) {
-    const failure = [firstError, error].find((item) => item && typeof item === "object" &&
-      "name" in item && ["NotReadableError", "NotFoundError", "SecurityError", "NotAllowedError"].includes(String(item.name))) || error;
+    const failure =
+      [firstError, error].find(
+        (item) =>
+          item &&
+          typeof item === "object" &&
+          "name" in item &&
+          ["NotReadableError", "NotFoundError", "SecurityError", "NotAllowedError"].includes(String(item.name)),
+      ) || error;
     const name = failure && typeof failure === "object" && "name" in failure ? String(failure.name) : "";
     const detail = failure && typeof failure === "object" && "message" in failure ? String(failure.message) : "";
-    const explanation = name === "NotFoundError"
-      ? "The selected image is no longer available to the browser."
-      : name === "SecurityError" || name === "NotAllowedError"
-        ? "The browser denied access to the image while decoding it."
-        : name === "NotReadableError"
-          ? "The browser could not read the image while decoding it."
-          : "The browser could not decode the stable image copy.";
-    throw new Error(`${explanation}${name ? ` (${name})` : ""}${detail ? ` ${detail}` : ""} Select the image again or choose another supported image.`);
+    const explanation =
+      name === "NotFoundError"
+        ? "The selected image is no longer available to the browser."
+        : name === "SecurityError" || name === "NotAllowedError"
+          ? "The browser denied access to the image while decoding it."
+          : name === "NotReadableError"
+            ? "The browser could not read the image while decoding it."
+            : "The browser could not decode the stable image copy.";
+    throw new Error(
+      `${explanation}${name ? ` (${name})` : ""}${detail ? ` ${detail}` : ""} Select the image again or choose another supported image.`,
+    );
   }
 }
 
@@ -207,7 +218,13 @@ function drawContainComposition(
       const coverScale = Math.max(backgroundWidth / bitmap.width, backgroundHeight / bitmap.height);
       const coverWidth = bitmap.width * coverScale;
       const coverHeight = bitmap.height * coverScale;
-      backgroundContext.drawImage(bitmap, (backgroundWidth - coverWidth) / 2, (backgroundHeight - coverHeight) / 2, coverWidth, coverHeight);
+      backgroundContext.drawImage(
+        bitmap,
+        (backgroundWidth - coverWidth) / 2,
+        (backgroundHeight - coverHeight) / 2,
+        coverWidth,
+        coverHeight,
+      );
       const blurredCanvas = document.createElement("canvas");
       blurredCanvas.width = backgroundWidth;
       blurredCanvas.height = backgroundHeight;
@@ -252,17 +269,7 @@ function renderCardFrame(
       if (region.mode === "contain") {
         drawContainComposition(context, bitmap, targetWidth, targetHeight, preserveAlpha || Boolean(backgroundBitmap));
       } else {
-        context.drawImage(
-          bitmap,
-          region.x,
-          region.y,
-          region.width,
-          region.height,
-          0,
-          0,
-          targetWidth,
-          targetHeight,
-        );
+        context.drawImage(bitmap, region.x, region.y, region.width, region.height, 0, 0, targetWidth, targetHeight);
       }
     },
     PRODUCT_CARD_WIDTH,
@@ -319,14 +326,27 @@ export async function prepareProductImages(
       }
       const stableBackground = await createStableProductImage(backgroundFile);
       backgroundBitmap = await decodeOrientedImage(stableBackground);
-      if (!backgroundBitmap.width || !backgroundBitmap.height) throw new Error("The selected background image has invalid dimensions.");
+      if (!backgroundBitmap.width || !backgroundBitmap.height)
+        throw new Error("The selected background image has invalid dimensions.");
       backgroundHasTransparency = bitmapHasTransparency(backgroundBitmap, stableBackground.type);
     }
     const preserveAlpha = bitmapHasTransparency(bitmap, actualMime);
-    const original = stableFile.size <= MAX_PRODUCT_IMAGE_BYTES
-      ? new File([stableFile], withImageExtension(stableFile.name, imageExtension(actualMime)), { type: actualMime, lastModified: stableFile.lastModified })
-      : await renderFullFrame(bitmap, stableFile, actualMime, preserveAlpha);
-    const card = await renderCardFrame(bitmap, stableFile, actualMime, crop, preserveAlpha, backgroundBitmap, backgroundHasTransparency);
+    const original =
+      stableFile.size <= MAX_PRODUCT_IMAGE_BYTES
+        ? new File([stableFile], withImageExtension(stableFile.name, imageExtension(actualMime)), {
+            type: actualMime,
+            lastModified: stableFile.lastModified,
+          })
+        : await renderFullFrame(bitmap, stableFile, actualMime, preserveAlpha);
+    const card = await renderCardFrame(
+      bitmap,
+      stableFile,
+      actualMime,
+      crop,
+      preserveAlpha,
+      backgroundBitmap,
+      backgroundHasTransparency,
+    );
     return { original, card, width: bitmap.width, height: bitmap.height };
   } finally {
     bitmap.close();
@@ -358,7 +378,10 @@ export function describeImageUploadError(error: unknown): string {
   const status = Number(value.statusCode ?? value.status);
   const text = `${code} ${message}`.toLowerCase();
 
-  if (status === 413 || /file (?:size|too large)|payload too large|entity too large|exceeds? the maximum|maximum allowed size/.test(text)) {
+  if (
+    status === 413 ||
+    /file (?:size|too large)|payload too large|entity too large|exceeds? the maximum|maximum allowed size/.test(text)
+  ) {
     return "The image exceeds the product-images 5 MB limit. Select a smaller file or let the editor resize it before retrying.";
   }
   if (/mime|unsupported (?:image|file)|content[- ]type|not an image|invalid image format/.test(text)) {
@@ -382,5 +405,7 @@ export function describeImageUploadError(error: unknown): string {
   if (Number.isFinite(status) && status >= 400) {
     return `Storage returned HTTP ${status}.${message ? ` Details: ${message.slice(0, 180)}` : ""}`;
   }
-  return message ? message.slice(0, 260) : "The image upload could not be completed. Your product form and selected images are kept; retry when ready.";
+  return message
+    ? message.slice(0, 260)
+    : "The image upload could not be completed. Your product form and selected images are kept; retry when ready.";
 }

@@ -10,11 +10,13 @@ function payload(sourceUrl: string, imageUrl = "https://images.example-cdn.com/i
     draft_id: "12345678-1234-1234-1234-123456789012",
     created_at: new Date(now).toISOString(),
     expires_at: new Date(now + 10 * 60 * 1000).toISOString(),
-    sources: [{
-      url: sourceUrl,
-      captured_at: new Date(now).toISOString(),
-      images: [imageUrl],
-    }],
+    sources: [
+      {
+        url: sourceUrl,
+        captured_at: new Date(now).toISOString(),
+        images: [imageUrl],
+      },
+    ],
     product: { images: [imageUrl] },
   };
 }
@@ -42,7 +44,10 @@ test("handoff rejects loopback, private, link-local, and local-name source hosts
 });
 
 test("handoff drops non-public image destinations even when the source itself is public", () => {
-  const result = validateProductHandoffPayload(payload("https://www.jumia.com.ng/product", "https://192.168.1.2/photo.jpg"), now);
+  const result = validateProductHandoffPayload(
+    payload("https://www.jumia.com.ng/product", "https://192.168.1.2/photo.jpg"),
+    now,
+  );
   assert.ok(result);
   assert.deepEqual(result.sources[0].images, []);
   assert.deepEqual(result.product.images, []);
