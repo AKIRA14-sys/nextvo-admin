@@ -40,7 +40,7 @@ function reply(overrides: Record<string, unknown> = {}) {
 }
 
 test("the system prompt forbids inventing facts and demands the five keys", () => {
-  for (const rule of ["Never add a specification", "Never guess a number", "whats_in_the_box", "not_found"]) {
+  for (const rule of ["Never state a measurement", "Never guess a number", "whats_in_the_box", "not_found"]) {
     assert.ok(AI_SYSTEM_PROMPT.includes(rule), `prompt must state: ${rule}`);
   }
 });

@@ -3,7 +3,14 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { BodyLimitError, readBoundedJson } from "@/lib/server/bounded-body";
 import { AI_DEFAULT_BASE_URL, AI_DEFAULT_MODEL, chatCompletion, readAiDraft } from "@/lib/server/nvidia";
-import { AI_SYSTEM_PROMPT, buildSourceBlock, describeFields, summariseDraft } from "@/lib/ai-product-draft";
+import {
+  assessSource,
+  buildBriefBlock,
+  buildSourceBlock,
+  describeFields,
+  summariseDraft,
+  systemPromptFor,
+} from "@/lib/ai-product-draft";
 import { templateForSubcategory, type SpecificationField } from "@/lib/product-specifications";
 import { isAuthorizedAdmin } from "@/lib/supabase/config";
 import { getSupabaseServerClient } from "@/lib/supabase/server";
@@ -32,16 +39,37 @@ const fieldSchema = z.object({
   options: z.array(z.string().max(80)).max(60).optional(),
 });
 
-const bodySchema = z.object({
-  title: z.string().trim().min(1).max(300),
-  brand: z.string().trim().max(150).nullish(),
-  description: z.string().max(4000).nullish(),
-  features: z.array(z.string().max(300)).max(40).optional(),
-  specifications: z.record(z.string().max(120), z.string().max(500)).optional(),
-  category_slug: z.string().trim().max(120).nullish(),
-  subcategory_slug: z.string().trim().max(120).nullish(),
-  fields: z.array(fieldSchema).max(60),
-});
+const bodySchema = z
+  .object({
+    /**
+     * `supplier` reorganises an imported listing. `brief` writes from notes the owner
+     * typed, which is the only option for print-on-demand and other in-house products.
+     */
+    mode: z.enum(["supplier", "brief"]).default("supplier"),
+    notes: z.string().max(2000).nullish(),
+    title: z.string().trim().min(1).max(300),
+    brand: z.string().trim().max(150).nullish(),
+    description: z.string().max(4000).nullish(),
+    features: z.array(z.string().max(300)).max(40).optional(),
+    specifications: z.record(z.string().max(120), z.string().max(500)).optional(),
+    category_slug: z.string().trim().max(120).nullish(),
+    subcategory_slug: z.string().trim().max(120).nullish(),
+    fields: z.array(fieldSchema).max(60),
+  })
+  .refine((value) => value.mode !== "brief" || (value.notes ?? "").trim().length >= 3, {
+    message: "Describe the product in a few words before asking for a draft.",
+    path: ["notes"],
+  })
+  .refine(
+    (value) =>
+      value.mode !== "supplier" ||
+      Boolean(
+        (value.description ?? "").trim() ||
+        (value.features ?? []).some((item) => item.trim()) ||
+        Object.values(value.specifications ?? {}).some((item) => item?.trim()),
+      ),
+    { message: "This listing has no text to work from. Use the notes box instead.", path: ["description"] },
+  );
 
 export async function POST(request: NextRequest) {
   const requestId = randomUUID();
@@ -116,19 +144,27 @@ export async function POST(request: NextRequest) {
       ? (input.fields as SpecificationField[])
       : templateForSubcategory(input.category_slug, input.subcategory_slug).filter((field) => field.key !== "brand");
 
-  const source = buildSourceBlock({
-    title: input.title,
-    brand: input.brand,
-    description: input.description,
-    features: input.features,
-    specifications: input.specifications,
-  });
+  const mode = input.mode;
+  const source =
+    mode === "brief"
+      ? buildBriefBlock(input.notes ?? "", input.title, input.brand)
+      : buildSourceBlock({
+          title: input.title,
+          brand: input.brand,
+          description: input.description,
+          features: input.features,
+          specifications: input.specifications,
+        });
+
+  // Reported rather than enforced: the owner may know the listing is thin and still
+  // want the little it can give. The editor warns before the click; this repeats it.
+  const assessment = mode === "supplier" ? assessSource(input as never) : { thin: false, reason: "", advice: "" };
 
   const result = await chatCompletion({
     apiKey,
     baseUrl: process.env.NEXTVO_AI_BASE_URL?.trim() || AI_DEFAULT_BASE_URL,
     model: process.env.NEXTVO_AI_MODEL?.trim() || AI_DEFAULT_MODEL,
-    system: AI_SYSTEM_PROMPT,
+    system: systemPromptFor(mode),
     user: `Available specification fields:\n${describeFields(template)}\n\nSupplier listing:\n${source}`,
   });
 
@@ -161,6 +197,9 @@ export async function POST(request: NextRequest) {
       },
       missing: summary.missing,
       dropped: read.dropped,
+      mode,
+      // Lets the editor say "thin listing" alongside the result, not only before it.
+      thin_source: assessment.thin,
       request_id: requestId,
     },
     200,
