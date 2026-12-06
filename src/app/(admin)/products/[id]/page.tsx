@@ -16,6 +16,7 @@ import {
   PackagePlus,
   Plus,
   Sparkles,
+  TriangleAlert,
   Save,
   Trash2,
 } from "lucide-react";
@@ -69,7 +70,7 @@ import {
   type HandoffVariation,
   type ProductHandoff,
 } from "@/lib/product-handoff";
-import { draftResultMessage, type DraftFieldSummary } from "@/lib/ai-product-draft";
+import { assessSource, draftResultMessage, type DraftFieldSummary, type DraftMode } from "@/lib/ai-product-draft";
 import { ProductBackgroundEditor } from "@/components/ProductBackgroundEditor";
 
 const NEW = "new";
@@ -299,6 +300,10 @@ export default function ProductEditorPage() {
   // again, so the "needs manual entry" count stays visible while they fill the gaps.
   const [aiDrafting, setAiDrafting] = useState(false);
   const [aiResult, setAiResult] = useState<{ message: string; missing: string[] } | null>(null);
+  // Facts the owner types themselves. This is the only workable input for products with
+  // no supplier listing at all: print on demand, anime merchandise, anything designed
+  // in-house. It is also the better input for a marketplace listing that says nothing.
+  const [aiNotes, setAiNotes] = useState("");
   const [featureInput, setFeatureInput] = useState("");
   const [variationHints, setVariationHints] = useState<HandoffVariation[]>([]);
   const [variantList, setVariantList] = useState<Variant[]>([]);
@@ -353,17 +358,24 @@ export default function ProductEditorPage() {
    * state a human would have typed into, and the normal save path still has to run.
    * Fields the listing does not state are left untouched and reported by name.
    */
-  async function draftWithAi() {
+  async function draftWithAi(mode: DraftMode) {
     if (aiDrafting) return;
     if (!form.name.trim()) {
       setError("Add the product name before drafting, so the AI has something to work from.");
       return;
     }
-    const descriptions = [form.description, form.short_description].filter((value) => value.trim()).length;
-    if (!descriptions && !customSpecifications.some((row) => row.value.trim())) {
-      setError(
-        "There is no supplier text to work from. Import the product again so its description and specifications are available.",
-      );
+    if (mode === "brief" && aiNotes.trim().length < 3) {
+      setError("Type the product facts first — capacity, ports, materials, sizes, anything you know.");
+      return;
+    }
+    if (mode === "supplier" && !supplierSource.thin && !hasSupplierText) {
+      setError("There is no supplier text to work from. Import the product again, or use the facts box below.");
+      return;
+    }
+    // A thin listing may still be drafted on request — the warning already explained the
+    // tradeoff, and the owner may know the little it can extract is enough.
+    if (mode === "supplier" && supplierSource.thin && !hasSupplierText) {
+      setError("This listing has no usable text. Use the facts box below instead.");
       return;
     }
     setAiDrafting(true);
@@ -373,6 +385,8 @@ export default function ProductEditorPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          mode,
+          notes: mode === "brief" ? aiNotes : null,
           title: form.name,
           brand: form.brand || null,
           description: form.description || null,
@@ -432,7 +446,7 @@ export default function ProductEditorPage() {
         boxItems: draft.whats_in_the_box,
       };
       setAiResult({
-        message: draftResultMessage(summary, specificationFields.length),
+        message: draftResultMessage(summary, specificationFields.length, mode),
         missing: summary.missing,
       });
     } catch (caught) {
@@ -442,12 +456,32 @@ export default function ProductEditorPage() {
     }
   }
 
+  const hasSupplierText = Boolean(form.description.trim() || keyFeatures.length || customSpecifications.length);
   const specificationFields = useMemo(
     () =>
       templateForSubcategory(selectedCategory?.slug, selectedSubcategory?.slug).filter(
         (field) => field.key !== "brand",
       ),
     [selectedCategory?.slug, selectedSubcategory?.slug],
+  );
+  // Measured on every keystroke: cheap pure arithmetic, and the warning has to be
+  // visible before the owner clicks, not after the request comes back. Coverage is
+  // judged against this category's own field list, so the template is required.
+  const supplierSource = useMemo(
+    () =>
+      assessSource(
+        {
+          title: form.name,
+          brand: form.brand,
+          description: form.description,
+          features: keyFeatures,
+          specifications: Object.fromEntries(
+            customSpecifications.filter((row) => row.value.trim()).map((row) => [row.label, row.value]),
+          ),
+        },
+        specificationFields,
+      ),
+    [form.name, form.brand, form.description, keyFeatures, customSpecifications, specificationFields],
   );
   useEffect(() => {
     if (!specificationFields.length || !customSpecifications.length) return;
@@ -2793,23 +2827,68 @@ export default function ProductEditorPage() {
                 Saved into the product&apos;s attributes and shown on the product page. Existing attribute values are
                 preserved; only these two lists are replaced.
               </p>
-              <div className="ai-draft-bar">
-                <button
-                  className="button ghost"
-                  type="button"
-                  onClick={draftWithAi}
-                  disabled={aiDrafting || saving}
-                  title="Reorganises the imported supplier text into these fields. It never invents specifications."
-                >
-                  {aiDrafting ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
-                  {aiDrafting ? "Reading the listing…" : "Draft with AI"}
-                </button>
-                <span className="field-note" style={{ margin: 0 }}>
-                  Reorganises the supplier text into the description, guides and specifications.
-                  {specificationFields.length
-                    ? ` ${specificationFields.length} category field${specificationFields.length === 1 ? "" : "s"} checked.`
-                    : " Choose a category first to fill specifications."}
-                </span>
+              <div className="ai-draft-panel">
+                {hasSupplierText && (
+                  <div className="ai-draft-row">
+                    <button
+                      className="button ghost"
+                      type="button"
+                      onClick={() => void draftWithAi("supplier")}
+                      disabled={aiDrafting || saving}
+                      title="Reorganises the imported supplier text. It never invents specifications."
+                    >
+                      {aiDrafting ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
+                      {aiDrafting ? "Reading the listing…" : "Draft from supplier listing"}
+                    </button>
+                    <span className="field-note" style={{ margin: 0 }}>
+                      Reorganises the imported text into the description, guides and specifications.
+                      {specificationFields.length
+                        ? ` ${specificationFields.length} category field${specificationFields.length === 1 ? "" : "s"} checked.`
+                        : " Choose a category first to fill specifications."}
+                    </span>
+                  </div>
+                )}
+
+                {hasSupplierText && supplierSource.thin && (
+                  <div className="notice warn" role="status" style={{ marginBottom: 12 }}>
+                    <TriangleAlert size={15} />
+                    <span>
+                      <b>{supplierSource.reason}</b> {supplierSource.advice}
+                    </span>
+                  </div>
+                )}
+
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label htmlFor="ai-notes">Facts you know</label>
+                  <textarea
+                    id="ai-notes"
+                    className="input"
+                    rows={3}
+                    placeholder="10000mAh, 2 USB ports, 22.5W fast charge, black, 6-month warranty"
+                    value={aiNotes}
+                    onChange={(event) => setAiNotes(event.target.value)}
+                  />
+                  <p className="field-note">
+                    {hasSupplierText
+                      ? "Only needed when the listing is thin — or to add facts the supplier left out."
+                      : "No supplier listing on this product, so these notes are the source. AI writes only what you type here."}
+                  </p>
+                </div>
+                <div className="ai-draft-row">
+                  <button
+                    className="button primary"
+                    type="button"
+                    onClick={() => void draftWithAi("brief")}
+                    disabled={aiDrafting || saving || aiNotes.trim().length < 3}
+                    title="Writes the listing from the facts you typed. It never adds facts of its own."
+                  >
+                    {aiDrafting ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
+                    {aiDrafting ? "Writing…" : "Write from these facts"}
+                  </button>
+                  <span className="field-note" style={{ margin: 0 }}>
+                    Works for every product, including print-on-demand and anime items with no supplier.
+                  </span>
+                </div>
               </div>
               {aiResult && (
                 <div className="notice" role="status" style={{ marginBottom: 12 }}>

@@ -122,11 +122,48 @@ reorganise imported supplier text into the fields the catalogue actually needs. 
 not scrape: the extractor has already fetched the listing, and the handoff payload in
 `src/lib/product-handoff.ts` carries `description`, `features` and `specifications`.
 
-### What it does, and what it refuses to do
+### Two modes, because the catalogue has two kinds of product
 
-The model is given the current category template's field list and the supplier text. It
+| Mode       | Input                 | Used for                                                       |
+| ---------- | --------------------- | -------------------------------------------------------------- |
+| `supplier` | The imported listing  | Blender, power bank, TV — anything with a marketplace listing  |
+| `brief`    | Notes the owner types | Print-on-demand, anime merchandise, anything designed in-house |
+
+A product you design and print has **no supplier listing at all**. There is nothing to
+reorganise, so extraction cannot help however good the model is. Brief mode flips it
+around: you type the facts once (`10000mAh, 2 USB ports, 22.5W, black`) and AI writes the
+listing from them. Same no-invention rule, different source of truth.
+
+The two modes are separate prompts (`SUPPLIER_SYSTEM_PROMPT`, `BRIEF_SYSTEM_PROMPT`)
+sharing one rule set, and `systemPromptFor()` makes the choice explicit so a wrong mode
+can never silently apply.
+
+### The thin-listing warning
+
+Supplier mode is only worth a request when the listing actually contains facts, and
+marketplace listings often do not: a live Jumia blender carried **741 characters of
+safety warnings** and a spec table holding a SKU and a weight. It answered **none** of
+the six fields the blender category asks for.
+
+`assessSource()` measures how many of the category's fields the listing supplies a value
+for and warns **before** the request is sent, naming the gap and pointing at the facts
+box. It is advice, not a gate — you can still draft if you disagree.
+
+Two earlier versions of this measurement were wrong and are worth not repeating:
+
+- Counting characters read 741 characters of warnings as "plenty of text".
+- Searching the prose for field names missed "43 inch" for `screen_size` and credited
+  "do not run at max power" as a wattage for `power`.
+
+It now counts structured evidence only — spec-table rows whose label maps onto a template
+field and whose value is real, plus feature bullets. Prose that merely mentions a word
+cannot fool it.
+
+### What it refuses to do
+
+The model is given the current category template's field list and the source text. It
 returns a rewritten description, `how_to_use` steps and `whats_in_the_box` items **only
-when the listing states them**, plus specifications for allowed keys only.
+when the source states them**, plus specifications for allowed keys only.
 
 A live Jumia listing for a 2.5 L blender shows why this matters: it carries no wattage,
 no blade material, no speed settings and no model number. The correct output fills one of
@@ -164,6 +201,14 @@ two environment variables exist to make the switch a configuration change.
 Requests are throttled through the existing `nextvo_consume_import_rate_limit` counter
 (10 per minute per admin) rather than a new table: a drafting call costs money, and an
 unguarded button is a quota leak.
+
+### Known limitation
+
+Category selection is what makes both modes precise: the model is told which field keys
+are allowed, so without a category there is no field list and only the description and
+guides get written. `templateForSubcategory` also returns an empty list for a slug that
+does not exist — silently, with no error — so a category that is not in
+`CATEGORY_SUBCATEGORY_SLUGS` looks identical to a listing with nothing in it.
 
 ### Write model
 

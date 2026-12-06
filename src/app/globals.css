@@ -1818,19 +1818,29 @@ textarea:focus-visible {
   animation: spin 0.9s linear infinite;
 }
 
-.ai-draft-bar {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  flex-wrap: wrap;
-  padding: 12px 14px;
-  margin-bottom: 12px;
+.ai-draft-panel {
+  padding: 14px;
+  margin-bottom: 14px;
   border: 1px solid #2b3f6b;
   border-radius: 13px;
   background: linear-gradient(100deg, #16223d, #141a28);
 }
 
-.ai-draft-bar .field-note {
+.ai-draft-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.ai-draft-row + .ai-draft-row,
+.ai-draft-panel .notice + .field,
+.ai-draft-row + .field {
+  margin-top: 12px;
+}
+
+.ai-draft-row .field-note,
+.ai-draft-panel .field-note {
   flex: 1 1 260px;
   line-height: 1.5;
 }
