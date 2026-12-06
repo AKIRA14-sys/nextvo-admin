@@ -14,11 +14,17 @@ import type { AiDraft } from "./server/nvidia";
  *   on demand, anime merchandise, anything designed in-house). The same no-invention
  *   rule applies, but the source is now the owner's own words: the model may write
  *   freely about what they asserted, and nothing beyond it.
+ * - `paste` — the owner pasted a product description they were given. The job is to
+ *   WRITE the practical guides from it: what is in the box and how to use it. This mode
+ *   is allowed to state obvious packaging contents (the device itself, a charging cable
+ *   when a battery is described) because a listing that omits them is the normal case,
+ *   not an edge case, and a blank "What's in the box" helps nobody. It flags anything it
+ *   assumed so the owner can correct it before saving.
  *
  * The rule is identical in both modes; only the source of truth changes.
  */
 
-export type DraftMode = "supplier" | "brief";
+export type DraftMode = "supplier" | "brief" | "paste";
 
 export type DraftSource = {
   title: string;
@@ -45,6 +51,20 @@ const SHARED_RULES = [
   "4. Write in plain, simple English that a Nigerian shopper reads easily. No hype, no",
   "   exclamation marks, no invented claims about durability or ratings.",
   "5. Never mention price, delivery speed, returns or warranty unless you were told them.",
+];
+
+const OUTPUT_SHAPE_EXTENDED = [
+  "Return ONE JSON object with exactly these keys:",
+  '  "description": string — a plain product description, max 900 characters, built only',
+  "     from the facts you were given.",
+  '  "whats_in_the_box": string[] — the items the buyer receives.',
+  '  "how_to_use": string[] — plain-English steps.',
+  '  "specifications": [{"key": string, "value": string}] — only the field keys below, and',
+  "     only when the value was given to you.",
+  '  "not_found": string[] — the field keys below that the input does not cover.',
+  '  "assumed": string[] — one short line for each thing you added that was not stated.',
+  "",
+  "Return JSON only. No explanation, no markdown.",
 ];
 
 const OUTPUT_SHAPE = [
@@ -98,9 +118,44 @@ export const BRIEF_SYSTEM_PROMPT = [
   ...OUTPUT_SHAPE,
 ].join("\n");
 
+/**
+ * Paste mode: the owner hands over a description and expects guides back.
+ *
+ * This is deliberately more permissive than the other two modes, because it answers a
+ * different question. "What is in the box" is not usually written on a marketplace
+ * listing, yet every product has an answer — and a customer who cannot see the contents
+ * assumes the worst. So this mode may state the obvious contents: the product itself, a
+ * charging cable when the description mentions a rechargeable battery, a manual when it
+ * mentions settings. Anything it had to assume goes in `assumed` so the owner can fix it.
+ */
+export const PASTE_SYSTEM_PROMPT = [
+  ...SHARED_RULES,
+  "",
+  "You are given a product description. Your job is to write two practical sections that",
+  "shoppers need and that the description usually leaves out.",
+  "",
+  '1. "whats_in_the_box" — what the buyer physically receives. Include the product itself',
+  "   and any item the description implies is needed to use it: a charging cable when it",
+  "   says the device is rechargeable, a manual when it mentions settings or buttons, a",
+  "   measuring cup when it mentions volume. Do not invent extra accessories, free gifts,",
+  "   or a second battery. Three to six items is normal.",
+  '2. "how_to_use" — four to six plain-English steps a first-time buyer can follow.',
+  "   Start from what the description says (charging, first use, controls, cleaning,",
+  "   safety limits) and fill gaps with standard, safe practice for that kind of product:",
+  "   charge before first use, clean before first use, do not block vents. Never give",
+  "   advice that could damage the item or endanger the buyer.",
+  "",
+  'For anything you had to assume rather than read, add it to the "assumed" array in',
+  'plain words, for example "A charging cable is included" or "It has a power button".',
+  "",
+  ...OUTPUT_SHAPE_EXTENDED,
+].join("\n");
+
 /** Picks the prompt for the mode. Kept explicit so a wrong mode can never silently apply. */
 export function systemPromptFor(mode: DraftMode): string {
-  return mode === "brief" ? BRIEF_SYSTEM_PROMPT : SUPPLIER_SYSTEM_PROMPT;
+  if (mode === "brief") return BRIEF_SYSTEM_PROMPT;
+  if (mode === "paste") return PASTE_SYSTEM_PROMPT;
+  return SUPPLIER_SYSTEM_PROMPT;
 }
 
 /**
@@ -171,6 +226,22 @@ export function buildBriefBlock(
   return lines.join("\n");
 }
 
+/**
+ * Renders pasted text for paste mode.
+ *
+ * The pasted text IS the source, so it is sent whole (up to the cap) rather than being
+ * squeezed into the supplier block's field labels. The title is included only as context.
+ */
+export function buildPasteBlock(pasted: string, title: string, brand?: string | null, maxChars = 6000): string {
+  const cleaned = pasted.replace(/\s+/g, " ").trim();
+  const body = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)} [description truncated]` : cleaned;
+  const lines = ["Product description supplied by the store owner:", body];
+  const cleanedBrand = (brand ?? "").trim();
+  if (cleanedBrand) lines.push(`Brand: ${cleanedBrand}`);
+  if (title.trim()) lines.push(`Product name: ${title.trim()}`);
+  return lines.join("\n");
+}
+
 export type DraftFieldSummary = {
   found: { key: string; value: string }[];
   missing: string[];
@@ -224,9 +295,15 @@ export function draftResultMessage(
     parts.push(`${summary.boxItems.length} box item${summary.boxItems.length === 1 ? "" : "s"}`);
   const head = parts.join(", ");
   if (!needed) return `${head}. Review the draft before saving.`;
+  const fields = `${needed} field${needed === 1 ? "" : "s"}`;
+  if (mode === "paste") {
+    // The owner asked for the guides. Blank specification fields are expected, so this
+    // points back at the thing they wanted rather than nagging about what they did not.
+    return `${head}. Check the guides below and fix anything that is not true. ${fields} could not be filled from this text.`;
+  }
   return mode === "brief"
-    ? `${head}. ${needed} field${needed === 1 ? "" : "s"} not covered by your notes — add them if you want them filled.`
-    : `${head}. ${needed} field${needed === 1 ? "" : "s"} need manual entry — check the box or the label.`;
+    ? `${head}. ${fields} not covered by your notes — add them if you want them filled.`
+    : `${head}. ${fields} need manual entry — check the box or the label.`;
 }
 
 /**

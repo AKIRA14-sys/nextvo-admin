@@ -1826,6 +1826,18 @@ textarea:focus-visible {
   background: linear-gradient(100deg, #16223d, #141a28);
 }
 
+.ai-draft-heading {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-bottom: 12px;
+}
+
+.ai-draft-heading b {
+  font-size: 13px;
+  color: #dbe6f7;
+}
+
 .ai-draft-row {
   display: flex;
   gap: 12px;

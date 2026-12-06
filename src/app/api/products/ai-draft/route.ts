@@ -6,6 +6,7 @@ import { AI_DEFAULT_BASE_URL, AI_DEFAULT_MODEL, chatCompletion, readAiDraft } fr
 import {
   assessSource,
   buildBriefBlock,
+  buildPasteBlock,
   buildSourceBlock,
   describeFields,
   summariseDraft,
@@ -45,8 +46,10 @@ const bodySchema = z
      * `supplier` reorganises an imported listing. `brief` writes from notes the owner
      * typed, which is the only option for print-on-demand and other in-house products.
      */
-    mode: z.enum(["supplier", "brief"]).default("supplier"),
+    mode: z.enum(["supplier", "brief", "paste"]).default("supplier"),
     notes: z.string().max(2000).nullish(),
+    /** Text the owner pasted. In paste mode this replaces the imported listing entirely. */
+    pasted_text: z.string().max(6000).nullish(),
     title: z.string().trim().min(1).max(300),
     brand: z.string().trim().max(150).nullish(),
     description: z.string().max(4000).nullish(),
@@ -59,6 +62,10 @@ const bodySchema = z
   .refine((value) => value.mode !== "brief" || (value.notes ?? "").trim().length >= 3, {
     message: "Describe the product in a few words before asking for a draft.",
     path: ["notes"],
+  })
+  .refine((value) => value.mode !== "paste" || (value.pasted_text ?? "").trim().length >= 20, {
+    message: "Paste at least a sentence of product description.",
+    path: ["pasted_text"],
   })
   .refine(
     (value) =>
@@ -148,13 +155,15 @@ export async function POST(request: NextRequest) {
   const source =
     mode === "brief"
       ? buildBriefBlock(input.notes ?? "", input.title, input.brand)
-      : buildSourceBlock({
-          title: input.title,
-          brand: input.brand,
-          description: input.description,
-          features: input.features,
-          specifications: input.specifications,
-        });
+      : mode === "paste"
+        ? buildPasteBlock(input.pasted_text ?? "", input.title, input.brand)
+        : buildSourceBlock({
+            title: input.title,
+            brand: input.brand,
+            description: input.description,
+            features: input.features,
+            specifications: input.specifications,
+          });
 
   // Reported rather than enforced: the owner may know the listing is thin and still
   // want the little it can give. The editor warns before the click; this repeats it.
@@ -197,6 +206,8 @@ export async function POST(request: NextRequest) {
       },
       missing: summary.missing,
       dropped: read.dropped,
+      /** Only paste mode fills this. Shown to the owner so an assumption can be corrected. */
+      assumed: read.draft.assumed,
       mode,
       // Lets the editor say "thin listing" alongside the result, not only before it.
       thin_source: assessment.thin,
