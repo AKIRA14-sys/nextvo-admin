@@ -1,0 +1,169 @@
+import { randomUUID } from "node:crypto";
+import { NextResponse, type NextRequest } from "next/server";
+import { z } from "zod";
+import { BodyLimitError, readBoundedJson } from "@/lib/server/bounded-body";
+import { AI_DEFAULT_BASE_URL, AI_DEFAULT_MODEL, chatCompletion, readAiDraft } from "@/lib/server/nvidia";
+import { AI_SYSTEM_PROMPT, buildSourceBlock, describeFields, summariseDraft } from "@/lib/ai-product-draft";
+import { templateForSubcategory, type SpecificationField } from "@/lib/product-specifications";
+import { isAuthorizedAdmin } from "@/lib/supabase/config";
+import { getSupabaseServerClient } from "@/lib/supabase/server";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const maxBodyBytes = 32 * 1024;
+const noStore = { "Cache-Control": "private, no-store, max-age=0" };
+
+function json(body: unknown, status = 200, headers: Record<string, string> = {}) {
+  return NextResponse.json(body, { status, headers: { ...noStore, ...headers } });
+}
+
+/**
+ * The category's fields are sent from the editor so the request stays stateless: the
+ * route never guesses which template applies, it only validates against the one the
+ * owner is currently looking at. That keeps the response aligned with the visible form.
+ */
+const fieldSchema = z.object({
+  key: z.string().trim().min(1).max(80),
+  label: z.string().trim().min(1).max(120),
+  type: z.enum(["text", "number", "select", "custom_select", "multi_select", "boolean", "measurement"]),
+  unit: z.string().max(20).optional(),
+  units: z.array(z.string().max(20)).max(12).optional(),
+  options: z.array(z.string().max(80)).max(60).optional(),
+});
+
+const bodySchema = z.object({
+  title: z.string().trim().min(1).max(300),
+  brand: z.string().trim().max(150).nullish(),
+  description: z.string().max(4000).nullish(),
+  features: z.array(z.string().max(300)).max(40).optional(),
+  specifications: z.record(z.string().max(120), z.string().max(500)).optional(),
+  category_slug: z.string().trim().max(120).nullish(),
+  subcategory_slug: z.string().trim().max(120).nullish(),
+  fields: z.array(fieldSchema).max(60),
+});
+
+export async function POST(request: NextRequest) {
+  const requestId = randomUUID();
+  const headers = { "X-Request-ID": requestId };
+
+  const supabase = await getSupabaseServerClient();
+  if (!supabase) return json({ error: "Supabase is not configured.", request_id: requestId }, 503, headers);
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user || !isAuthorizedAdmin(user))
+    return json({ error: "Administrator access required.", request_id: requestId }, 403, headers);
+
+  const apiKey = process.env.NVIDIA_API_KEY?.trim();
+  if (!apiKey)
+    return json(
+      {
+        error: "AI drafting is not configured. Add NVIDIA_API_KEY to the Admin environment and redeploy.",
+        request_id: requestId,
+      },
+      503,
+      headers,
+    );
+
+  let raw: unknown;
+  try {
+    raw = await readBoundedJson(request, {
+      maxBytes: maxBodyBytes,
+      contentType: "application/json",
+      contentTypeMessage: "Send the listing as JSON.",
+      invalidJsonMessage: "Provide valid JSON describing the product.",
+    });
+  } catch (error) {
+    const status = error instanceof BodyLimitError ? error.status : 400;
+    return json(
+      { error: error instanceof Error ? error.message : "Invalid request.", request_id: requestId },
+      status,
+      headers,
+    );
+  }
+
+  const parsed = bodySchema.safeParse(raw);
+  if (!parsed.success)
+    return json({ error: "The product details were not valid.", request_id: requestId }, 400, headers);
+  const input = parsed.data;
+
+  // Throttle with the existing admin counter rather than adding a table: drafting is
+  // a paid third-party call, and an unbounded button is a way to burn a quota.
+  const { data: allowed, error: rateLimitError } = await supabase.rpc("nextvo_consume_import_rate_limit", {
+    p_window_seconds: 60,
+    p_max_requests: 10,
+  });
+  if (rateLimitError)
+    return json(
+      {
+        error: "AI drafting throttling is unavailable, so the request was refused.",
+        request_id: requestId,
+      },
+      503,
+      headers,
+    );
+  if (!allowed)
+    return json(
+      { error: "Too many AI drafts in the last minute. Wait and try again.", request_id: requestId },
+      429,
+      headers,
+    );
+
+  // The template the editor is showing wins: the model may only return those keys.
+  const template: SpecificationField[] =
+    input.fields.length > 0
+      ? (input.fields as SpecificationField[])
+      : templateForSubcategory(input.category_slug, input.subcategory_slug).filter((field) => field.key !== "brand");
+
+  const source = buildSourceBlock({
+    title: input.title,
+    brand: input.brand,
+    description: input.description,
+    features: input.features,
+    specifications: input.specifications,
+  });
+
+  const result = await chatCompletion({
+    apiKey,
+    baseUrl: process.env.NEXTVO_AI_BASE_URL?.trim() || AI_DEFAULT_BASE_URL,
+    model: process.env.NEXTVO_AI_MODEL?.trim() || AI_DEFAULT_MODEL,
+    system: AI_SYSTEM_PROMPT,
+    user: `Available specification fields:\n${describeFields(template)}\n\nSupplier listing:\n${source}`,
+  });
+
+  if (!result.ok) {
+    console.warn(`[ai-draft ${requestId}] provider failure status=${result.status}`);
+    return json({ error: result.message, request_id: requestId }, result.status, headers);
+  }
+
+  const read = readAiDraft(
+    result.text,
+    template.map((field) => field.key),
+  );
+  if (!read.ok) {
+    console.warn(`[ai-draft ${requestId}] unusable reply: ${read.reason}`);
+    return json(
+      { error: "The AI reply could not be used. Nothing was changed — try again.", request_id: requestId },
+      502,
+      headers,
+    );
+  }
+
+  const summary = summariseDraft(read.draft, template, input.description ?? "");
+  return json(
+    {
+      draft: {
+        description: read.draft.description.trim(),
+        whats_in_the_box: summary.boxItems,
+        how_to_use: summary.howToUse,
+        specifications: summary.found,
+      },
+      missing: summary.missing,
+      dropped: read.dropped,
+      request_id: requestId,
+    },
+    200,
+    headers,
+  );
+}

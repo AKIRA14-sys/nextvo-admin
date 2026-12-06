@@ -115,6 +115,56 @@ supabase/migrations/20261205100100_nextvo_control_center_reviews_zones.sql
 | Order dispatch      | `/orders/[id]`         | Rider, 4-digit PIN, balance QR slip, packing alerts, notes                                                                             |
 | Product guides      | `/products/[id]`       | What's in the box, how to use                                                                                                          |
 
+## AI product drafting
+
+`POST /api/products/ai-draft` and the **Draft with AI** button in the product editor
+reorganise imported supplier text into the fields the catalogue actually needs. They do
+not scrape: the extractor has already fetched the listing, and the handoff payload in
+`src/lib/product-handoff.ts` carries `description`, `features` and `specifications`.
+
+### What it does, and what it refuses to do
+
+The model is given the current category template's field list and the supplier text. It
+returns a rewritten description, `how_to_use` steps and `whats_in_the_box` items **only
+when the listing states them**, plus specifications for allowed keys only.
+
+A live Jumia listing for a 2.5 L blender shows why this matters: it carries no wattage,
+no blade material, no speed settings and no model number. The correct output fills one of
+six fields and names the other five as needing manual entry. A model asked to "fill in the
+specs" would otherwise invent a plausible 350 W, and that number would end up on a
+product page a customer can return.
+
+Enforced in code, not just in the prompt:
+
+| Rule                                                                   | Where                                                |
+| ---------------------------------------------------------------------- | ---------------------------------------------------- |
+| Output must satisfy a strict schema; a partial reply is rejected whole | `aiDraftSchema`, `readAiDraft`                       |
+| Spec keys outside the category template are dropped, never applied     | `readAiDraft`                                        |
+| Nothing is saved — the result only fills form state                    | `draftWithAi` in the editor                          |
+| Empty AI answers never overwrite guides the owner typed                | `draftWithAi`                                        |
+| Reasoning traces are disabled so JSON is not truncated                 | `chat_template_kwargs` in `src/lib/server/nvidia.ts` |
+| The provider's response body is never relayed to the browser           | `chatCompletion`                                     |
+
+### Configuration
+
+```
+NVIDIA_API_KEY=nvapi-...
+NEXTVO_AI_BASE_URL=https://integrate.api.nvidia.com/v1
+NEXTVO_AI_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b
+```
+
+Only `NVIDIA_API_KEY` is required. Without it the button returns a 503 explaining what to
+add; no other feature is affected. Any OpenAI-compatible provider works by changing the
+base URL and model, because nothing in the route is provider-specific.
+
+NVIDIA's free endpoints are licensed for prototyping and evaluation, not production
+commerce. That is the store owner's call, not something the code can enforce, so the
+two environment variables exist to make the switch a configuration change.
+
+Requests are throttled through the existing `nextvo_consume_import_rate_limit` counter
+(10 per minute per admin) rather than a new table: a drafting call costs money, and an
+unguarded button is a quota leak.
+
 ### Write model
 
 `store_settings`, `store_reviews` and `shipping_zones` are `SELECT`-only for `anon` and
