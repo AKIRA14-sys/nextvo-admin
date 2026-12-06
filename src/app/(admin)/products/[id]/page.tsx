@@ -15,6 +15,7 @@ import {
   LoaderCircle,
   PackagePlus,
   Plus,
+  Sparkles,
   Save,
   Trash2,
 } from "lucide-react";
@@ -68,6 +69,7 @@ import {
   type HandoffVariation,
   type ProductHandoff,
 } from "@/lib/product-handoff";
+import { draftResultMessage, type DraftFieldSummary } from "@/lib/ai-product-draft";
 import { ProductBackgroundEditor } from "@/components/ProductBackgroundEditor";
 
 const NEW = "new";
@@ -293,6 +295,10 @@ export default function ProductEditorPage() {
   // Stored as textarea text rather than arrays: a half-typed line would otherwise be
   // trimmed away on every keystroke.
   const [guideText, setGuideText] = useState<Record<GuideKey, string>>({ whats_in_the_box: "", how_to_use: "" });
+  // AI drafting state. `aiResult` holds the last summary until the owner saves or runs
+  // again, so the "needs manual entry" count stays visible while they fill the gaps.
+  const [aiDrafting, setAiDrafting] = useState(false);
+  const [aiResult, setAiResult] = useState<{ message: string; missing: string[] } | null>(null);
   const [featureInput, setFeatureInput] = useState("");
   const [variationHints, setVariationHints] = useState<HandoffVariation[]>([]);
   const [variantList, setVariantList] = useState<Variant[]>([]);
@@ -340,6 +346,102 @@ export default function ProductEditorPage() {
   const selectedSubcategory = selectedCategory?.subcategories?.find(
     (subcategory) => subcategory.id === form.subcategory_id,
   );
+  /**
+   * Drafts the guides, description and specifications from the imported supplier text.
+   *
+   * Nothing is written to the database here: the result is placed into the same form
+   * state a human would have typed into, and the normal save path still has to run.
+   * Fields the listing does not state are left untouched and reported by name.
+   */
+  async function draftWithAi() {
+    if (aiDrafting) return;
+    if (!form.name.trim()) {
+      setError("Add the product name before drafting, so the AI has something to work from.");
+      return;
+    }
+    const descriptions = [form.description, form.short_description].filter((value) => value.trim()).length;
+    if (!descriptions && !customSpecifications.some((row) => row.value.trim())) {
+      setError(
+        "There is no supplier text to work from. Import the product again so its description and specifications are available.",
+      );
+      return;
+    }
+    setAiDrafting(true);
+    setError("");
+    try {
+      const response = await fetch("/api/products/ai-draft", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: form.name,
+          brand: form.brand || null,
+          description: form.description || null,
+          specifications: Object.fromEntries(
+            customSpecifications
+              .filter((row) => row.label.trim() && row.value.trim())
+              .map((row) => [row.label, row.value]),
+          ),
+          category_slug: selectedCategory?.slug ?? null,
+          subcategory_slug: selectedSubcategory?.slug ?? null,
+          fields: specificationFields.map((field) => ({
+            key: field.key,
+            label: field.label,
+            type: field.type,
+            unit: field.unit,
+            units: field.units,
+            options: field.options,
+          })),
+        }),
+      });
+      const data = (await response.json()) as {
+        draft?: {
+          description: string;
+          whats_in_the_box: string[];
+          how_to_use: string[];
+          specifications: { key: string; value: string }[];
+        };
+        missing?: string[];
+        error?: string;
+        request_id?: string;
+      };
+      if (!response.ok || !data.draft) {
+        const reference = data.request_id ? ` Reference: ${data.request_id}.` : "";
+        throw new Error((data.error || "The AI draft could not be produced.") + reference);
+      }
+
+      const draft = data.draft;
+      if (draft.description) change("description", draft.description);
+      // Guides are replaced only when the AI found supporting text; an empty answer
+      // must not wipe steps the owner already typed.
+      if (draft.how_to_use.length)
+        setGuideText((current) => ({ ...current, how_to_use: formatGuideList(draft.how_to_use) }));
+      if (draft.whats_in_the_box.length)
+        setGuideText((current) => ({ ...current, whats_in_the_box: formatGuideList(draft.whats_in_the_box) }));
+      if (draft.specifications.length) {
+        setSpecificationValues((current) => ({
+          ...current,
+          ...Object.fromEntries(draft.specifications.map((entry) => [entry.key, entry.value])),
+        }));
+      }
+
+      const summary: DraftFieldSummary = {
+        found: draft.specifications,
+        missing: data.missing ?? [],
+        descriptionChanged: Boolean(draft.description),
+        howToUse: draft.how_to_use,
+        boxItems: draft.whats_in_the_box,
+      };
+      setAiResult({
+        message: draftResultMessage(summary, specificationFields.length),
+        missing: summary.missing,
+      });
+    } catch (caught) {
+      setError(safeError(caught));
+    } finally {
+      setAiDrafting(false);
+    }
+  }
+
   const specificationFields = useMemo(
     () =>
       templateForSubcategory(selectedCategory?.slug, selectedSubcategory?.slug).filter(
@@ -2691,6 +2793,50 @@ export default function ProductEditorPage() {
                 Saved into the product&apos;s attributes and shown on the product page. Existing attribute values are
                 preserved; only these two lists are replaced.
               </p>
+              <div className="ai-draft-bar">
+                <button
+                  className="button ghost"
+                  type="button"
+                  onClick={draftWithAi}
+                  disabled={aiDrafting || saving}
+                  title="Reorganises the imported supplier text into these fields. It never invents specifications."
+                >
+                  {aiDrafting ? <LoaderCircle size={15} className="spin" /> : <Sparkles size={15} />}
+                  {aiDrafting ? "Reading the listing…" : "Draft with AI"}
+                </button>
+                <span className="field-note" style={{ margin: 0 }}>
+                  Reorganises the supplier text into the description, guides and specifications.
+                  {specificationFields.length
+                    ? ` ${specificationFields.length} category field${specificationFields.length === 1 ? "" : "s"} checked.`
+                    : " Choose a category first to fill specifications."}
+                </span>
+              </div>
+              {aiResult && (
+                <div className="notice" role="status" style={{ marginBottom: 12 }}>
+                  <Sparkles size={15} />
+                  <span>
+                    {aiResult.message}
+                    {aiResult.missing.length > 0 && (
+                      <>
+                        {" "}
+                        Still blank:{" "}
+                        {aiResult.missing
+                          .map((key) => specificationFields.find((field) => field.key === key)?.label || key)
+                          .join(", ")}
+                        .
+                      </>
+                    )}
+                  </span>
+                  <button
+                    className="button small ghost"
+                    type="button"
+                    style={{ marginLeft: "auto" }}
+                    onClick={() => setAiResult(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
               {(["whats_in_the_box", "how_to_use"] as GuideKey[]).map((key) => (
                 <div className="field" key={key}>
                   <label htmlFor={`guide-${key}`}>{GUIDE_LABELS[key]}</label>

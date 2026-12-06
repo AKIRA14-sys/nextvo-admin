@@ -1,4 +1,5 @@
 import ipaddr from "ipaddr.js";
+import { dedupeImages } from "./image-hygiene";
 
 export const PRODUCT_HANDOFF_SCHEMA = "com.nextvo.product-draft.v1";
 export const PRODUCT_HANDOFF_TTL_MS = 10 * 60 * 1000;
@@ -135,12 +136,15 @@ function stringList(value: unknown, maxCount: number, maxLength = 200): string[]
   ).slice(0, maxCount);
 }
 
+/**
+ * Marketplace galleries repeat one photo at several sizes. Deduplicating on the raw
+ * URL kept every rendition, which published identical photos under different
+ * resolutions; `dedupeImages` collapses them and keeps the largest of each.
+ */
 function imageList(value: unknown, maxCount: number): string[] {
   if (!Array.isArray(value)) return [];
-  return Array.from(new Set(value.map(safeImageUrl).filter((item): item is string => Boolean(item)))).slice(
-    0,
-    maxCount,
-  );
+  const safe = value.map(safeImageUrl).filter((item): item is string => Boolean(item));
+  return dedupeImages(safe, maxCount);
 }
 
 function imageSources(value: unknown): Record<string, string> {

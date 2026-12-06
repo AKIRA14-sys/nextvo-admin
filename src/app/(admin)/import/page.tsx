@@ -7,6 +7,7 @@ import { AlertTriangle, Check, ExternalLink, ImagePlus, Link2, PackagePlus, Refr
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { STOREFRONT_URL, SUPABASE_CONFIGURED, SUPABASE_URL } from "@/lib/supabase/config";
 import { safeCopiedImagePreviewUrl } from "@/lib/import-image-preview";
+import { dedupeImages, describeImageCleanup, preferProductShots } from "@/lib/image-hygiene";
 import { safeError, slugify } from "@/lib/format";
 import { mergeImportHistory, type ImportHistoryItem } from "@/lib/import-history";
 import { createProductHandoff, PRODUCT_HANDOFF_SESSION_KEY, safeHandoffPayloadBytes } from "@/lib/product-handoff";
@@ -182,8 +183,12 @@ export default function ImportPage() {
           `${data.error || "Could not retrieve this product."}${data.request_id ? ` Reference: ${data.request_id}.` : ""}`,
         );
       const imported = data as Imported;
-      setItem(imported);
-      setSelectedImages(imported.images.slice(0, Math.min(4, imported.images.length)));
+      // The gallery is cleaned before anything is displayed: one photo at several
+      // sizes would otherwise be copied into Storage once per rendition.
+      const cleaned: Imported = { ...imported, images: dedupeImages(imported.images, 16) };
+      setItem(cleaned);
+      setSelectedImages(preferProductShots(cleaned.images, 4));
+      setNotice(describeImageCleanup(imported.images, cleaned.images) || "");
       setForm({
         name: imported.title,
         description: imported.description,
