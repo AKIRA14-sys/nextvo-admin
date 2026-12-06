@@ -227,6 +227,22 @@ test("the request disables reasoning, pins temperature to zero and asks for JSON
   assert.deepEqual(calls[0].body.chat_template_kwargs, { enable_thinking: false });
 });
 
+test("a reply delivered in a reasoning field is recovered instead of reported empty", async () => {
+  const { impl } = fakeFetch({
+    choices: [{ message: { content: "", reasoning_content: reply() }, finish_reason: "stop" }],
+  });
+  const result = await chatCompletion({
+    apiKey: "k",
+    model: AI_DEFAULT_MODEL,
+    baseUrl: AI_DEFAULT_BASE_URL,
+    system: "",
+    user: "",
+    fetchImpl: impl,
+  });
+  assert.ok(result.ok);
+  if (result.ok) assert.match(result.text, /whats_in_the_box/);
+});
+
 test("provider failures map to honest statuses and never leak the provider body", async () => {
   const rateLimited = await chatCompletion({
     apiKey: "k",

@@ -187,12 +187,15 @@ export async function POST(request: NextRequest) {
     template.map((field) => field.key),
   );
   if (!read.ok) {
-    console.warn(`[ai-draft ${requestId}] unusable reply: ${read.reason}`);
-    return json(
-      { error: "The AI reply could not be used. Nothing was changed — try again.", request_id: requestId },
-      502,
-      headers,
+    // Log enough to diagnose a repeat without the reply itself, which can echo the
+    // pasted supplier text back into the platform logs.
+    console.warn(
+      `[ai-draft ${requestId}] unusable reply: failure=${read.failure} reason=${read.reason} ` +
+        `chars=${result.text.length} finish=${result.finishReason ?? "unknown"} model=${process.env.NEXTVO_AI_MODEL || AI_DEFAULT_MODEL}`,
     );
+    // The reason is surfaced rather than replaced with a generic message: "cut off, try
+    // a shorter description" is actionable, "could not be used" is not.
+    return json({ error: `${read.reason} Nothing was changed.`, request_id: requestId }, 502, headers);
   }
 
   const summary = summariseDraft(read.draft, template, input.description ?? "");
