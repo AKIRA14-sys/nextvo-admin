@@ -365,8 +365,11 @@ export default function ProductEditorPage() {
       setError("Add the product name before drafting, so the AI has something to work from.");
       return;
     }
-    if (mode === "paste" && !aiPaste.trim() && !form.description.trim()) {
-      setError("Paste a product description, or add one to the product first.");
+    // Nothing to read at all: paste mode can still write generic guides from the title
+    // and category, which is what "repair an empty product" means.
+    const nothingToRead = !aiPaste.trim() && !form.description.trim() && !form.short_description.trim();
+    if (mode === "paste" && nothingToRead && !specificationFields.length) {
+      setError("Add a description, choose a category, or paste some product text first.");
       return;
     }
     if (mode === "supplier" && !hasSupplierText) {
@@ -383,7 +386,14 @@ export default function ProductEditorPage() {
           mode,
           // Empty means "use the description already on the product", which is what the
           // owner expects after an import has filled it in.
-          pasted_text: mode === "paste" ? aiPaste.trim() || form.description : null,
+          pasted_text:
+            mode === "paste"
+              ? aiPaste.trim() ||
+                form.description ||
+                // No description anywhere: give the model the little that does exist so
+                // it can still produce generic, correct guides for this product type.
+                [form.name, form.brand, selectedSubcategory?.name || selectedCategory?.name].filter(Boolean).join(". ")
+              : null,
           title: form.name,
           brand: form.brand || null,
           description: form.description || null,
@@ -2849,11 +2859,11 @@ export default function ProductEditorPage() {
                       className="button primary"
                       type="button"
                       onClick={() => void draftWithAi("paste")}
-                      disabled={saving || (!aiPaste.trim() && !form.description.trim())}
+                      disabled={saving}
                       title="Reads the description and writes what's in the box, how to use, and the specifications it can support."
                     >
                       <Sparkles size={15} />
-                      Write the guides
+                      {aiPaste.trim() || form.description.trim() ? "Write the guides" : "Repair this product"}
                     </button>
                     {hasSupplierText && (
                       <button

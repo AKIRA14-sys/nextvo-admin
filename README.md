@@ -188,6 +188,35 @@ Requests are throttled through the existing `nextvo_consume_import_rate_limit` c
 (10 per minute per admin) rather than a new table: a drafting call costs money, and an
 unguarded button is a quota leak.
 
+### When a draft fails
+
+Failures are classified, because the right action differs:
+
+| Failure     | Message                      | Action                                 |
+| ----------- | ---------------------------- | -------------------------------------- |
+| `truncated` | "cut off before it finished" | Retry, or paste a shorter description  |
+| `shape`     | "returned the wrong fields"  | Provider ignored the schema; try again |
+| `not_json`  | "did not return usable JSON" | Retry                                  |
+| `empty`     | "returned an empty answer"   | Usually a reasoning model; retry       |
+
+The route logs `failure`, reply length, the provider's `finish_reason` and the model name
+against the request ID, so a repeat can be diagnosed without storing the reply itself —
+which would copy supplier text into platform logs.
+
+`max_tokens` is 3000. It was 1200, which is not enough for a description plus six box
+items, eight steps, a dozen specifications and the assumptions list once a reasoning
+trace is included. A test asserts the largest realistic good reply stays well inside it.
+
+`enable_thinking: false` is a self-hosted NIM parameter. NVIDIA's hosted API may ignore
+it, in which case the answer can arrive in `reasoning_content` with `content` empty —
+both fields are now read.
+
+### Repairing a product with no description
+
+The button reads "Repair this product" when there is no text to read at all. It sends the
+product name, brand and category so generic guides for that product type can still be
+written. This is the normal case for an imported product whose listing was thin.
+
 ### Known limitation
 
 Category selection is what makes both modes precise: the model is told which field keys

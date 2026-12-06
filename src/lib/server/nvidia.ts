@@ -30,7 +30,8 @@ export type NvidiaChatOptions = {
   fetchImpl?: typeof fetch;
 };
 
-export type NvidiaChatResult = { ok: true; text: string } | { ok: false; status: number; message: string };
+export type NvidiaChatResult =
+  { ok: true; text: string; finishReason: string | null } | { ok: false; status: number; message: string };
 
 export const AI_DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1";
 export const AI_DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b";
@@ -60,7 +61,7 @@ export async function chatCompletion(options: NvidiaChatOptions): Promise<Nvidia
         // Greedy decoding: the same listing must produce the same draft twice, otherwise
         // the owner cannot tell an improved result from a rerolled one.
         temperature: 0,
-        max_tokens: options.maxTokens ?? 1200,
+        max_tokens: options.maxTokens ?? 3000,
         response_format: { type: "json_object" },
         chat_template_kwargs: THINKING_OFF,
       }),
@@ -80,13 +81,25 @@ export async function chatCompletion(options: NvidiaChatOptions): Promise<Nvidia
     }
 
     const payload = (await response.json()) as {
-      choices?: Array<{ message?: { content?: unknown } }>;
+      choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }>;
     };
-    const text = payload.choices?.[0]?.message?.content;
+    const message = payload.choices?.[0]?.message as
+      { content?: unknown; reasoning_content?: unknown; reasoning?: unknown } | undefined;
+    // When a reasoning model ignores `enable_thinking`, the answer can arrive in a
+    // separate field with `content` empty. Try the real content first, then the others.
+    const text = [message?.content, message?.reasoning_content, message?.reasoning].find(
+      (candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0,
+    );
+    const finishReason =
+      typeof payload.choices?.[0]?.finish_reason === "string" ? payload.choices[0].finish_reason : null;
     if (typeof text !== "string" || !text.trim()) {
-      return { ok: false, status: 502, message: "The AI service returned an empty answer." };
+      return {
+        ok: false,
+        status: 502,
+        message: "The AI service returned an empty answer. The model may still be thinking — try again.",
+      };
     }
-    return { ok: true, text };
+    return { ok: true, text, finishReason };
   } catch (error) {
     const aborted = error instanceof Error && error.name === "AbortError";
     return {
@@ -171,15 +184,47 @@ export type AiDraft = z.infer<typeof aiDraftSchema>;
  * able to add fields the editor does not render, and a key with a typo would silently
  * vanish from the saved product.
  */
-export function readAiDraft(
-  text: string,
-  allowedSpecKeys: readonly string[],
-): { ok: true; draft: AiDraft; dropped: string[] } | { ok: false; reason: string } {
-  const raw = extractJsonObject(text);
-  if (!raw) return { ok: false, reason: "The AI reply was not valid JSON." };
+export type ParseFailure = "not_json" | "truncated" | "shape" | "empty";
+
+export type ParseOutcome =
+  { ok: true; draft: AiDraft; dropped: string[] } | { ok: false; reason: string; failure: ParseFailure };
+
+/**
+ * Turns a raw model reply into a validated draft.
+ *
+ * The failure is classified rather than reported as one generic message, because the
+ * three cases need different actions from the owner: a truncated reply is worth retrying
+ * (or shortening the paste), a shape mismatch means the provider ignored the schema, and
+ * a genuinely malformed reply means the model did not follow the prompt at all.
+ */
+export function readAiDraft(text: string, allowedSpecKeys: readonly string[]): ParseOutcome {
+  const trimmed = text.trim();
+  if (!trimmed) return { ok: false, reason: "The AI reply was empty.", failure: "empty" };
+
+  const raw = extractJsonObject(trimmed);
+  if (!raw) {
+    // A reply that opens a JSON object but never closes it was cut off by the token
+    // limit. That is a different problem from a model that answered in prose, and the
+    // owner can act on it: retry, or paste a shorter description.
+    const truncationLikely = trimmed.includes("{") && !trimmed.trimEnd().endsWith("}");
+    return {
+      ok: false,
+      reason: truncationLikely
+        ? "The AI reply was cut off before it finished. Try again, or paste a shorter description."
+        : "The AI did not return usable JSON.",
+      failure: truncationLikely ? "truncated" : "not_json",
+    };
+  }
 
   const parsed = aiDraftSchema.safeParse(raw);
-  if (!parsed.success) return { ok: false, reason: "The AI reply did not match the expected shape." };
+  if (!parsed.success) {
+    const keys = Object.keys(raw as Record<string, unknown>).join(", ");
+    return {
+      ok: false,
+      reason: `The AI returned the wrong fields (${keys || "none"}). This usually means the provider ignored the JSON schema.`,
+      failure: "shape",
+    };
+  }
 
   const allowed = new Set(allowedSpecKeys);
   const dropped: string[] = [];
