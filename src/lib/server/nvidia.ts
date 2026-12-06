@@ -153,6 +153,12 @@ export const aiDraftSchema = z.object({
     .max(40),
   /** Field keys the model looked for and could not find. Shown as a "needs manual entry" count. */
   not_found: z.array(z.string().max(80)).max(40),
+  /**
+   * Things the model added that were not written in the source, in its own words.
+   * Paste mode is allowed to make these assumptions; naming them is what keeps the
+   * owner able to correct one before a customer reads it.
+   */
+  assumed: z.array(z.string().max(200)).max(12).default([]),
 });
 
 export type AiDraft = z.infer<typeof aiDraftSchema>;
