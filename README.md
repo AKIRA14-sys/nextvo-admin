@@ -217,6 +217,24 @@ The button reads "Repair this product" when there is no text to read at all. It 
 product name, brand and category so generic guides for that product type can still be
 written. This is the normal case for an imported product whose listing was thin.
 
+### Repairing "permission denied for table product_variants"
+
+Run `supabase/migrations/20261206120000_repair_product_variant_write_access.sql`.
+
+The editor never writes that table directly — it calls `nextvo_admin_save_product()`,
+which is `SECURITY DEFINER`. A 42501 there means the _executing role_ could not write the
+table, which has three possible causes: the function is not a definer function in that
+database, its owner lacks the privilege, or a later script granted inconsistently.
+
+The repair handles all three: it re-creates the function as a definer function, pins the
+owner to `postgres` so it no longer depends on who ran the script, re-asserts the owner's
+table privileges, and then **verifies with `has_table_privilege` that the owner can write
+the table** — failing the transaction instead of leaving the editor broken. It grants
+nothing to `anon` and is safe to re-run.
+
+The file ends with the verification queries to run afterwards, and what to send back if
+the error persists.
+
 ### Known limitation
 
 Category selection is what makes both modes precise: the model is told which field keys
