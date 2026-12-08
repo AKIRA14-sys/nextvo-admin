@@ -4,6 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, ArrowLeft, Loader2, Mic, MicOff, PhoneCall, PhoneOff, Volume2 } from "lucide-react";
 import { CALL_DISCLOSURES, CALL_TRANSPORT_NOTE, MAX_CALL_SECONDS } from "@/lib/server/zenitsu/call";
+import {
+  micAdvice,
+  readPermissionState,
+  requestMicrophone,
+  type MicFailure,
+  type MicPermission,
+} from "@/lib/microphone";
 
 /**
  * The call screen.
@@ -60,7 +67,9 @@ export default function CallPage() {
   const [error, setError] = useState<string | null>(null);
   const [voiceState, setVoiceState] = useState<"unknown" | "on" | "off">("unknown");
   const [speechSupport, setSpeechSupport] = useState<"unknown" | "yes" | "no">("unknown");
-  const [micDenied, setMicDenied] = useState(false);
+  const [micPermission, setMicPermission] = useState<MicPermission>("unknown");
+  const [micFailure, setMicFailure] = useState<MicFailure | null>(null);
+  const [micLabel, setMicLabel] = useState<string | null>(null);
   const [typed, setTyped] = useState("");
   const [elapsed, setElapsed] = useState(0);
 
@@ -70,12 +79,24 @@ export default function CallPage() {
   const sessionRef = useRef<string | null>(null);
   const endedRef = useRef(false);
 
-  // Feature detection, so the UI can be honest before the owner taps anything.
+  // Feature detection, so the UI can be honest before the owner taps anything. The
+  // permission state is read too: a browser that has already blocked the microphone will
+  // not prompt again, and finding that out by tapping a button that silently fails is
+  // worse than reading it here.
   useEffect(() => {
     const candidate = window as unknown as Record<string, unknown>;
     const has =
       typeof candidate.SpeechRecognition === "function" || typeof candidate.webkitSpeechRecognition === "function";
     setSpeechSupport(has ? "yes" : "no");
+
+    void readPermissionState({
+      queryPermission: navigator.permissions?.query
+        ? async () => {
+            const status = await navigator.permissions.query({ name: "microphone" as PermissionName });
+            return status.state;
+          }
+        : undefined,
+    }).then(setMicPermission);
   }, []);
 
   // A call left open would keep billing turns; the clock is visible for that reason.
@@ -202,23 +223,41 @@ export default function CallPage() {
 
   const startCall = useCallback(async () => {
     setError(null);
-    setMicDenied(false);
+    setMicFailure(null);
     setState("starting");
     try {
-      // Microphone permission is requested explicitly and its refusal is surfaced. A call
-      // that "starts" with a dead microphone is the worst of both.
-      if (navigator.mediaDevices?.getUserMedia) {
-        try {
+      // Permission is requested through the classifier rather than a bare try/catch, so a
+      // blocked microphone, an absent one and a busy one produce three different messages
+      // and only one of them has a retry that can work.
+      const mic = await requestMicrophone({
+        hasGetUserMedia: typeof navigator.mediaDevices?.getUserMedia === "function",
+        isSecureContext: window.isSecureContext,
+        request: async () => {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          // The stream is not recorded; stopping the tracks immediately releases the
-          // device while leaving the permission granted for recognition.
+          const label = stream.getAudioTracks()[0]?.label ?? null;
+          // Not recorded; the tracks are released at once and the recogniser opens its own
+          // capture. Holding the device would light the recording indicator for nothing.
           stream.getTracks().forEach((track) => track.stop());
-        } catch {
-          setMicDenied(true);
-          setState("idle");
-          return;
-        }
+          return { label };
+        },
+        queryPermission: navigator.permissions?.query
+          ? async () => {
+              const status = await navigator.permissions.query({ name: "microphone" as PermissionName });
+              return status.state;
+            }
+          : undefined,
+      });
+
+      if (!mic.ok) {
+        setMicPermission(mic.permission);
+        setMicFailure(mic.failure);
+        setState("idle");
+        return;
       }
+
+      setMicPermission("granted");
+      setMicFailure(null);
+      setMicLabel(mic.label);
 
       const response = await fetch("/api/zenitsu/call", {
         method: "POST",
@@ -265,8 +304,15 @@ export default function CallPage() {
         recognition.onerror = (event) => {
           setListening(false);
           if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-            setMicDenied(true);
-            setError("Microphone access was refused. You can still type.");
+            // Recognition can be blocked even when getUserMedia succeeded: Chrome treats
+            // speech recognition as a separate permission from microphone capture.
+            setMicPermission("denied");
+            setMicFailure({
+              kind: "denied",
+              recoverable: false,
+              message:
+                "Speech recognition is blocked for this site. Allow it in your browser's settings, or type instead.",
+            });
           } else if (event.error === "no-speech") {
             setError("Nothing was heard. Tap the microphone and try again.");
           } else if (event.error && event.error !== "aborted") {
@@ -384,11 +430,28 @@ export default function CallPage() {
               can type your side of the call below; Zenitsu&apos;s answers still work.
             </p>
           )}
-          {micDenied && (
+          {micFailure && (
             <p style={{ margin: 0, color: "#f0b443" }}>
-              <AlertTriangle size={13} style={{ verticalAlign: "-2px" }} /> Microphone access was refused. Typing works.
+              <AlertTriangle size={13} style={{ verticalAlign: "-2px" }} /> {micFailure.message}
+              {micFailure.recoverable && (
+                <button
+                  className="button"
+                  style={{ marginLeft: 10, padding: "2px 10px", fontSize: 12 }}
+                  onClick={() => void startCall()}
+                  disabled={state === "starting"}
+                >
+                  Try again
+                </button>
+              )}
             </p>
           )}
+          {state === "idle" && micPermission === "prompt" && <p style={{ margin: 0 }}>{micAdvice("prompt").text}</p>}
+          {micPermission === "denied" && !micFailure && (
+            <p style={{ margin: 0, color: "#f0b443" }}>
+              <AlertTriangle size={13} style={{ verticalAlign: "-2px" }} /> {micAdvice("denied").text}
+            </p>
+          )}
+          {micPermission === "granted" && micLabel && <p style={{ margin: 0 }}>Using {micLabel}.</p>}
           {voiceState === "off" && (
             <p style={{ margin: 0 }}>
               Audio replies are off (no voice configured or the provider declined), so answers appear as text.

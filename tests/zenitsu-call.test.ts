@@ -138,9 +138,12 @@ test("a browser without speech recognition is told so, and can still type", () =
 });
 
 test("a refused microphone is surfaced, not silently dead", () => {
+  // Stage 7 replaced the single `micDenied` boolean with a classified failure, because
+  // "refused", "no device" and "in use elsewhere" need different advice. The requirement
+  // here is unchanged: the situation must be visible.
   const page = callPage();
-  assert.match(page, /micDenied/);
-  assert.match(page, /Microphone access was refused/);
+  assert.match(page, /micFailure/);
+  assert.match(page, /micPermission/);
   assert.match(page, /getUserMedia/, "permission is requested explicitly");
 });
 
