@@ -19,8 +19,6 @@ const ADMIN_B = "d0000000-0000-4000-8000-000000000002";
 const CUSTOMER = "d0000000-0000-4000-8000-000000000003";
 
 const asAdmin = <T>(sql: string, params: unknown[] = []) => h.as<T>("authenticated", ADMIN, sql, params, ADMIN_CLAIMS);
-const asAdminB = <T>(sql: string, params: unknown[] = []) =>
-  h.as<T>("authenticated", ADMIN_B, sql, params, ADMIN_CLAIMS);
 const asCustomer = <T>(sql: string) => h.as<T>("authenticated", CUSTOMER, sql, [], {});
 
 before(async () => {
