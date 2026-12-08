@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { generateBriefing, briefingAsText, type BriefingKind } from "@/lib/server/zenitsu/briefing";
 import { supabaseSink } from "@/lib/server/ai/usage";
 import { readWhatsAppConfig, sendWhatsAppMessage } from "@/lib/server/whatsapp";
+import { readFishConfig, speak } from "@/lib/server/voice/fish";
 import { getSupabaseAdminClient } from "@/lib/supabase/admin";
 
 export const runtime = "nodejs";
@@ -101,6 +102,35 @@ export async function GET(request: NextRequest) {
     message,
   );
 
+  // Voice is attempted only when a key and a chosen voice are both configured. It is
+  // deliberately last and non-fatal: if the text was written, the briefing exists. Audio
+  // is a convenience, and a provider outage must not look like a failed briefing.
+  const fish = readFishConfig(process.env, "FISH_VOICE_ID_ZENITSU");
+  let voice: { generated: boolean; detail?: string } = { generated: false, detail: "No voice is configured." };
+  if (fish?.referenceId) {
+    const spoken = await speak({ text: `${result.header}. ${result.text}`, config: fish });
+    voice = spoken.ok ? { generated: true } : { generated: false, detail: spoken.message };
+    // Returned as a data URL rather than uploaded: there is no audio bucket, and adding
+    // one for a daily clip would be a new storage system for no benefit. The caller can
+    // still play it, and the cron log keeps the outcome.
+    return json({
+      ok: true,
+      kind,
+      header: result.header,
+      text: result.text,
+      provider: result.provider,
+      model: result.model,
+      unavailable: result.unavailable,
+      delivery: outcome.status,
+      detail: outcome.status === "failed" || outcome.status === "skipped" ? outcome.reason : undefined,
+      voice: {
+        ...voice,
+        model: fish.model,
+        audio_base64: spoken.ok ? Buffer.from(spoken.audio).toString("base64") : undefined,
+      },
+    });
+  }
+
   return json({
     ok: true,
     kind,
@@ -111,5 +141,6 @@ export async function GET(request: NextRequest) {
     unavailable: result.unavailable,
     delivery: outcome.status,
     detail: outcome.status === "failed" || outcome.status === "skipped" ? outcome.reason : undefined,
+    voice,
   });
 }

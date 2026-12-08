@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, CornerDownLeft, Loader2, ShieldAlert, Sparkles } from "lucide-react";
+import { AlertTriangle, CornerDownLeft, Loader2, ShieldAlert, Sparkles, Volume2, VolumeX } from "lucide-react";
 
 type Turn = {
   role: "user" | "assistant";
@@ -51,6 +51,8 @@ export default function ZenitsuPage() {
   const [sending, setSending] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [speaking, setSpeaking] = useState<number | null>(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -130,6 +132,40 @@ export default function ZenitsuPage() {
     }
   }
 
+  /**
+   * Reads a reply aloud.
+   *
+   * A browser may block audio that was not triggered by a gesture, so the request is
+   * started by the click and the blob is played immediately. If the provider has no voice
+   * configured the route says so and this shows the reason rather than failing silently.
+   */
+  async function speakTurn(index: number, text: string) {
+    if (speaking !== null) return;
+    setSpeaking(index);
+    setVoiceError(null);
+    try {
+      const response = await fetch("/api/zenitsu/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string };
+        setVoiceError(payload.error || "Audio could not be generated.");
+        return;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+    } catch {
+      setVoiceError("Audio could not be played in this browser.");
+    } finally {
+      setSpeaking(null);
+    }
+  }
+
   return (
     <>
       <div className="page-heading">
@@ -203,6 +239,31 @@ export default function ZenitsuPage() {
             }}
           >
             {turn.content}
+            {turn.role === "assistant" && !turn.failed && (
+              <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
+                <button
+                  onClick={() => void speakTurn(index, turn.content)}
+                  disabled={speaking !== null}
+                  title="Read this aloud"
+                  style={{
+                    background: "transparent",
+                    border: "1px solid rgba(255,255,255,0.16)",
+                    borderRadius: 8,
+                    color: "inherit",
+                    cursor: "pointer",
+                    padding: "3px 8px",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    fontSize: 11.5,
+                    opacity: 0.75,
+                  }}
+                >
+                  {speaking === index ? <Loader2 size={12} className="spin" /> : <Volume2 size={12} />}
+                  {speaking === index ? "Speaking" : "Listen"}
+                </button>
+              </div>
+            )}
             {turn.meta && (
               <div style={{ marginTop: 8, fontSize: 11.5, opacity: 0.6, whiteSpace: "normal" }}>{turn.meta}</div>
             )}
@@ -220,6 +281,13 @@ export default function ZenitsuPage() {
         <div className="notice error" style={{ marginTop: 14 }}>
           <AlertTriangle size={16} />
           <div>{error}</div>
+        </div>
+      )}
+
+      {voiceError && (
+        <div className="notice warn" style={{ marginTop: 14 }} role="status">
+          <VolumeX size={16} />
+          <div>{voiceError} The written reply above is unaffected.</div>
         </div>
       )}
 
