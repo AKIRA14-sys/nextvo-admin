@@ -1,18 +1,64 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, CornerDownLeft, Loader2, ShieldAlert, Sparkles, Volume2, VolumeX } from "lucide-react";
+import {
+  AlertTriangle,
+  Archive,
+  ArchiveRestore,
+  Brain,
+  Check,
+  CornerDownLeft,
+  Download,
+  History,
+  Loader2,
+  Pencil,
+  Plus,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+
+/**
+ * Zenitsu chat with permanent history.
+ *
+ * The important difference from the previous version: the transcript is not React state.
+ * It is loaded from the database whenever a conversation is opened, and the chat endpoint
+ * reads its own history server-side. A page reload now costs nothing, because nothing was
+ * ever only in the browser.
+ */
 
 type Turn = {
+  id?: number;
   role: "user" | "assistant";
   content: string;
-  /* Shown under the reply so the owner can tell which engine answered and how much of it
-     was read from the database rather than written by the model. */
   meta?: string;
   failed?: boolean;
 };
 
 type ToolResult = { tool: string; data_available: boolean; note?: string; read_at?: string };
+
+type ConversationSummary = {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  last_message_at: string | null;
+  message_count: number;
+  archived_at: string | null;
+  snippet: string | null;
+};
+
+type Memory = {
+  id: string;
+  kind: "preference" | "decision" | "pending_task" | "business_note";
+  content: string;
+  confidence: number;
+  created_at: string;
+};
 
 const SUGGESTIONS = [
   "How did today go?",
@@ -21,7 +67,6 @@ const SUGGESTIONS = [
   "Which products earn the most?",
 ];
 
-/** Tools named in plain language, because "orders_needing_attention" is not english. */
 const TOOL_LABELS: Record<string, string> = {
   revenue_summary: "revenue",
   order_status_breakdown: "order statuses",
@@ -32,27 +77,71 @@ const TOOL_LABELS: Record<string, string> = {
   request_approval: "an approval request",
 };
 
+const MEMORY_LABELS: Record<Memory["kind"], string> = {
+  preference: "Preference",
+  decision: "Decision",
+  pending_task: "Unfinished",
+  business_note: "Note",
+};
+
 function describeTools(results: ToolResult[] | undefined): string | undefined {
   if (!results?.length) return undefined;
   const read = results.filter((entry) => entry.data_available);
   const failed = results.filter((entry) => !entry.data_available);
   const parts: string[] = [];
-  if (read.length)
-    parts.push(`Read ${read.map((entry) => TOOL_LABELS[entry.tool] ?? entry.tool).join(", ")} from the store`);
-  if (failed.length) {
+  if (read.length) parts.push(`Read ${read.map((entry) => TOOL_LABELS[entry.tool] ?? entry.tool).join(", ")}`);
+  if (failed.length)
     parts.push(`${failed.map((entry) => TOOL_LABELS[entry.tool] ?? entry.tool).join(", ")} unavailable`);
-  }
   return parts.join(" · ");
 }
 
+function relativeTime(iso: string | null): string {
+  if (!iso) return "";
+  const then = new Date(iso).getTime();
+  const diff = Date.now() - then;
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(iso).toLocaleDateString("en-NG", { day: "numeric", month: "short" });
+}
+
 export default function ZenitsuPage() {
+  // Transcript of the open conversation, loaded from the database.
   const [turns, setTurns] = useState<Turn[]>([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversationTitle, setConversationTitle] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [speaking, setSpeaking] = useState<number | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+
+  // History panel.
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [showArchived, setShowArchived] = useState(false);
+  const [search, setSearch] = useState("");
+  const [searchDebounced, setSearchDebounced] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [storageMissing, setStorageMissing] = useState(false);
+
+  // Memory panel.
+  const [memories, setMemories] = useState<Memory[]>([]);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryText, setMemoryText] = useState("");
+  const [memoryKind, setMemoryKind] = useState<Memory["kind"]>("preference");
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -60,32 +149,138 @@ export default function ZenitsuPage() {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [turns, sending]);
 
+  // Debounce search so typing does not fire a query per keystroke.
+  useEffect(() => {
+    const timer = setTimeout(() => setSearchDebounced(search), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const loadHistory = useCallback(async (options: { archived: boolean; search: string }) => {
+    setHistoryLoading(true);
+    try {
+      const params = new URLSearchParams({
+        archived: String(options.archived),
+        limit: "50",
+      });
+      if (options.search.trim()) params.set("q", options.search.trim());
+      const response = await fetch(`/api/zenitsu/conversations?${params.toString()}`);
+      const payload = (await response.json().catch(() => ({}))) as {
+        conversations?: ConversationSummary[];
+        error?: string;
+      };
+      if (!response.ok) {
+        if (response.status === 503) setStorageMissing(true);
+        throw new Error(payload.error || "Could not load history.");
+      }
+      setStorageMissing(false);
+      setConversations(payload.conversations ?? []);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not load history.");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHistory({ archived: showArchived, search: searchDebounced });
+  }, [loadHistory, showArchived, searchDebounced]);
+
+  const loadMemories = useCallback(async () => {
+    try {
+      const response = await fetch("/api/zenitsu/memories");
+      const payload = (await response.json().catch(() => ({}))) as { memories?: Memory[] };
+      if (response.ok) setMemories(payload.memories ?? []);
+    } catch {
+      // Memory is an enhancement; a failure here must not break the chat.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMemories();
+  }, [loadMemories]);
+
+  /** Opens a conversation and loads its most recent messages from the database. */
+  const openConversation = useCallback(async (id: string) => {
+    setConversationId(id);
+    setError(null);
+    setVoiceError(null);
+    setTurns([]);
+    setHasOlder(false);
+    setHistoryOpen(false);
+    try {
+      const response = await fetch(`/api/zenitsu/conversations/${id}?limit=40`);
+      const payload = (await response.json().catch(() => ({}))) as {
+        conversation?: { title: string };
+        messages?: Array<{ id: number; role: "user" | "assistant"; content: string; provider: string | null }>;
+        has_more?: boolean;
+        error?: string;
+      };
+      if (!response.ok) throw new Error(payload.error || "Could not open that conversation.");
+      setConversationTitle(payload.conversation?.title ?? "");
+      setTurns(
+        (payload.messages ?? []).map((message) => ({
+          id: message.id,
+          role: message.role,
+          content: message.content,
+          failed: message.role === "assistant" && !message.provider,
+        })),
+      );
+      setHasOlder(Boolean(payload.has_more));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not open that conversation.");
+    }
+  }, []);
+
+  /** Pages backwards through a long conversation. */
+  async function loadOlder() {
+    if (!conversationId || loadingOlder || turns.length === 0) return;
+    const oldestId = turns.find((turn) => turn.id !== undefined)?.id;
+    if (oldestId === undefined) return;
+    setLoadingOlder(true);
+    try {
+      const response = await fetch(`/api/zenitsu/conversations/${conversationId}?limit=40&before=${oldestId}`);
+      const payload = (await response.json().catch(() => ({}))) as {
+        messages?: Array<{ id: number; role: "user" | "assistant"; content: string; provider: string | null }>;
+        has_more?: boolean;
+        error?: string;
+      };
+      if (!response.ok) throw new Error(payload.error || "Could not load older messages.");
+      const older = (payload.messages ?? []).map((message) => ({
+        id: message.id,
+        role: message.role,
+        content: message.content,
+        failed: message.role === "assistant" && !message.provider,
+      }));
+      setTurns((current) => [...older, ...current]);
+      setHasOlder(Boolean(payload.has_more));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not load older messages.");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
+
   const send = useCallback(
     async (text: string) => {
       const message = text.trim();
       if (!message || sending) return;
 
-      // History is the transcript before this message; the route caps it again server-side.
-      const history = turns
-        .filter((turn) => !turn.failed)
-        .slice(-8)
-        .map((turn) => ({ role: turn.role, content: turn.content }));
-
+      // The optimistic user bubble has no id; it is replaced on reload by the stored row.
       setTurns((current) => [...current, { role: "user", content: message }]);
       setInput("");
       setSending(true);
       setError(null);
 
       try {
+        // No history is sent. The server reads it from the database.
         const response = await fetch("/api/zenitsu/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message, conversation_id: conversationId, history }),
+          body: JSON.stringify({ message, conversation_id: conversationId }),
         });
         const payload = (await response.json().catch(() => ({}))) as {
           reply?: string;
           error?: string;
-          provider?: string;
           model?: string;
           conversation_id?: string;
           tool_results?: ToolResult[];
@@ -111,6 +306,8 @@ export default function ZenitsuPage() {
             meta: [tools, payload.model ? `answered by ${payload.model}` : null].filter(Boolean).join(" · "),
           },
         ]);
+        // Refresh the list so titles and ordering reflect the new message.
+        void loadHistory({ archived: showArchived, search: searchDebounced });
       } catch {
         setError("Could not reach the server. Check your connection and try again.");
         setTurns((current) => [
@@ -122,23 +319,95 @@ export default function ZenitsuPage() {
         inputRef.current?.focus();
       }
     },
-    [conversationId, sending, turns],
+    [conversationId, sending, loadHistory, showArchived, searchDebounced],
   );
 
-  function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      void send(input);
+  function startNew() {
+    setConversationId(null);
+    setConversationTitle("");
+    setTurns([]);
+    setError(null);
+    setVoiceError(null);
+    setInput("");
+    setHistoryOpen(false);
+    inputRef.current?.focus();
+  }
+
+  /** Renames in the database, not locally, so the list and the title survive a reload. */
+  async function commitRename(id: string) {
+    const title = renameValue.trim();
+    if (!title) {
+      setRenaming(null);
+      return;
+    }
+    setBusyId(id);
+    try {
+      const response = await fetch(`/api/zenitsu/conversations/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title }),
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(payload.error || "Could not rename that conversation.");
+      }
+      if (id === conversationId) setConversationTitle(title);
+      setRenaming(null);
+      await loadHistory({ archived: showArchived, search: searchDebounced });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not rename that conversation.");
+    } finally {
+      setBusyId(null);
     }
   }
 
-  /**
-   * Reads a reply aloud.
-   *
-   * A browser may block audio that was not triggered by a gesture, so the request is
-   * started by the click and the blob is played immediately. If the provider has no voice
-   * configured the route says so and this shows the reason rather than failing silently.
-   */
+  /** Archive or restore. Nothing is deleted either way. */
+  async function setArchived(id: string, archived: boolean) {
+    setBusyId(id);
+    try {
+      const response = await fetch(`/api/zenitsu/conversations/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived }),
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(payload.error || "Could not update that conversation.");
+      }
+      // An archived conversation should not stay open in the reading pane, but it is not
+      // cleared either: the owner can still read it until they choose another.
+      await loadHistory({ archived: showArchived, search: searchDebounced });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not update that conversation.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function saveMemory() {
+    const content = memoryText.trim();
+    if (!content || memorySaving) return;
+    setMemorySaving(true);
+    setMemoryError(null);
+    try {
+      const response = await fetch("/api/zenitsu/memories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: memoryKind, content, conversation_id: conversationId }),
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(payload.error || "Could not save that memory.");
+      }
+      setMemoryText("");
+      await loadMemories();
+    } catch (caught) {
+      setMemoryError(caught instanceof Error ? caught.message : "Could not save that memory.");
+    } finally {
+      setMemorySaving(false);
+    }
+  }
+
   async function speakTurn(index: number, text: string) {
     if (speaking !== null) return;
     setSpeaking(index);
@@ -166,156 +435,442 @@ export default function ZenitsuPage() {
     }
   }
 
+  function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void send(input);
+    }
+  }
+
+  const historyList = (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10, minHeight: 0 }}>
+      <button className="button primary" onClick={startNew} style={{ justifyContent: "center" }}>
+        <Plus size={15} /> New conversation
+      </button>
+
+      <div style={{ position: "relative" }}>
+        <Search size={14} style={{ position: "absolute", left: 10, top: 11, opacity: 0.5 }} />
+        <input
+          className="input"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder="Search conversations…"
+          style={{ paddingLeft: 31 }}
+        />
+      </div>
+
+      <div className="pill-row" style={{ gap: 6 }}>
+        <button
+          className={showArchived ? "pill" : "pill active"}
+          onClick={() => setShowArchived(false)}
+          aria-pressed={!showArchived}
+        >
+          Recent
+        </button>
+        <button
+          className={showArchived ? "pill active" : "pill"}
+          onClick={() => setShowArchived(true)}
+          aria-pressed={showArchived}
+        >
+          Archived
+        </button>
+        <a
+          className="pill"
+          href="/api/zenitsu/export"
+          title="Download every conversation as JSON"
+          style={{ marginLeft: "auto" }}
+        >
+          <Download size={12} /> Backup
+        </a>
+      </div>
+
+      <div style={{ overflowY: "auto", flex: 1, display: "flex", flexDirection: "column", gap: 4, minHeight: 0 }}>
+        {historyLoading ? (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", opacity: 0.6, fontSize: 13, padding: 8 }}>
+            <Loader2 size={14} className="spin" /> Loading…
+          </div>
+        ) : conversations.length === 0 ? (
+          <p style={{ opacity: 0.55, fontSize: 13, padding: "8px 4px", lineHeight: 1.5 }}>
+            {searchDebounced
+              ? "No conversation matches that search."
+              : showArchived
+                ? "Nothing archived. Archiving hides a conversation; it never deletes one."
+                : "No conversations yet. Ask something to start one."}
+          </p>
+        ) : (
+          conversations.map((conversation) => {
+            const active = conversation.id === conversationId;
+            return (
+              <div
+                key={conversation.id}
+                style={{
+                  borderRadius: 10,
+                  padding: "8px 10px",
+                  background: active ? "rgba(75,125,255,0.16)" : "transparent",
+                  border: active ? "1px solid rgba(75,125,255,0.35)" : "1px solid transparent",
+                }}
+              >
+                {renaming === conversation.id ? (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="input"
+                      value={renameValue}
+                      onChange={(event) => setRenameValue(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void commitRename(conversation.id);
+                        if (event.key === "Escape") setRenaming(null);
+                      }}
+                      autoFocus
+                      maxLength={120}
+                      style={{ padding: "5px 8px", fontSize: 13 }}
+                    />
+                    <button
+                      className="button small"
+                      onClick={() => void commitRename(conversation.id)}
+                      disabled={busyId !== null}
+                    >
+                      <Check size={13} />
+                    </button>
+                    <button className="button small ghost" onClick={() => setRenaming(null)}>
+                      <X size={13} />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      onClick={() => void openConversation(conversation.id)}
+                      style={{
+                        background: "transparent",
+                        border: 0,
+                        padding: 0,
+                        textAlign: "left",
+                        cursor: "pointer",
+                        width: "100%",
+                        color: "inherit",
+                        font: "inherit",
+                      }}
+                    >
+                      <div style={{ fontSize: 13.5, fontWeight: active ? 600 : 500, lineHeight: 1.35 }}>
+                        {conversation.title}
+                      </div>
+                      <div style={{ fontSize: 11.5, opacity: 0.5, marginTop: 2 }}>
+                        {relativeTime(conversation.last_message_at ?? conversation.created_at)} ·{" "}
+                        {conversation.message_count} message{conversation.message_count === 1 ? "" : "s"}
+                      </div>
+                      {conversation.snippet && (
+                        <div style={{ fontSize: 11.5, opacity: 0.6, marginTop: 4, lineHeight: 1.4 }}>
+                          {conversation.snippet}
+                        </div>
+                      )}
+                    </button>
+                    <div style={{ display: "flex", gap: 4, marginTop: 6, opacity: 0.55 }}>
+                      <button
+                        title="Rename"
+                        onClick={() => {
+                          setRenaming(conversation.id);
+                          setRenameValue(conversation.title);
+                        }}
+                        style={iconButton}
+                      >
+                        <Pencil size={12} />
+                      </button>
+                      <button
+                        title={conversation.archived_at ? "Restore" : "Archive"}
+                        onClick={() => void setArchived(conversation.id, !conversation.archived_at)}
+                        disabled={busyId !== null}
+                        style={iconButton}
+                      >
+                        {conversation.archived_at ? <ArchiveRestore size={12} /> : <Archive size={12} />}
+                      </button>
+                      <a
+                        title="Export this conversation"
+                        href={`/api/zenitsu/conversations/${conversation.id}/export`}
+                        style={iconButton}
+                      >
+                        <Download size={12} />
+                      </a>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <>
       <div className="page-heading">
         <div>
           <div className="eyebrow">STORE INTELLIGENCE</div>
-          <h1>Zenitsu</h1>
+          <h1>{conversationTitle || "Zenitsu"}</h1>
           <p>
-            Answers come from your own records, read live. If a record cannot be read, he says so instead of guessing a
-            number. He can prepare money actions but never carries them out.
+            Answers come from your own records, read live. Conversations are saved permanently, so you can leave and
+            come back to any of them.
           </p>
         </div>
-        {conversationId && (
-          <button
-            className="button ghost"
-            onClick={() => {
-              setTurns([]);
-              setConversationId(null);
-              setError(null);
-            }}
-          >
-            New conversation
+        <div style={{ display: "flex", gap: 8 }}>
+          <button className="button ghost" onClick={() => setMemoryOpen((open) => !open)} aria-expanded={memoryOpen}>
+            <Brain size={15} /> Memory{memories.length ? ` (${memories.length})` : ""}
           </button>
-        )}
+          <button className="button ghost" onClick={() => setHistoryOpen((open) => !open)} aria-expanded={historyOpen}>
+            <History size={15} /> History
+          </button>
+        </div>
       </div>
 
-      <div
-        ref={scrollRef}
-        style={{
-          border: "1px solid var(--line)",
-          borderRadius: 16,
-          background: "var(--panel)",
-          minHeight: 380,
-          maxHeight: "58vh",
-          overflowY: "auto",
-          padding: 20,
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-        }}
-      >
-        {turns.length === 0 && (
-          <div className="empty-state" style={{ margin: "auto", textAlign: "center" }}>
-            <div className="empty-icon">
-              <Sparkles size={20} />
-            </div>
-            <strong>Ask about the store</strong>
-            <p>Zenitsu reads your orders, payments, stock and customers directly. Nothing is sent to him by hand.</p>
-            <div className="pill-row" style={{ justifyContent: "center", marginTop: 14, flexWrap: "wrap" }}>
-              {SUGGESTIONS.map((suggestion) => (
-                <button key={suggestion} className="pill" onClick={() => void send(suggestion)} disabled={sending}>
-                  {suggestion}
-                </button>
-              ))}
-            </div>
+      {storageMissing && (
+        <div className="notice warn" style={{ marginBottom: 14 }}>
+          <AlertTriangle size={16} />
+          <div>
+            Conversation history is not set up yet. Apply{" "}
+            <code>supabase/migrations/20261207090000_nextvo_zenitsu_history_memory.sql</code>. Chat still works; history
+            will not be listed or reopened until it is applied.
           </div>
-        )}
+        </div>
+      )}
 
-        {turns.map((turn, index) => (
-          <div
-            key={index}
-            style={{
-              alignSelf: turn.role === "user" ? "flex-end" : "flex-start",
-              maxWidth: "86%",
-              background: turn.role === "user" ? "var(--accent, #4b7dff)" : turn.failed ? "#2a1f22" : "#151b2b",
-              color: turn.role === "user" ? "#fff" : turn.failed ? "#ffb3bd" : "inherit",
-              padding: "11px 14px",
-              borderRadius: 14,
-              whiteSpace: "pre-wrap",
-              lineHeight: 1.55,
-              fontSize: 14,
-            }}
-          >
-            {turn.content}
-            {turn.role === "assistant" && !turn.failed && (
-              <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
-                <button
-                  onClick={() => void speakTurn(index, turn.content)}
-                  disabled={speaking !== null}
-                  title="Read this aloud"
+      {memoryOpen && (
+        <section className="card" style={{ marginBottom: 14, padding: 16 }}>
+          <div className="section-title" style={{ marginBottom: 10 }}>
+            <h2 style={{ fontSize: 15 }}>What Zenitsu remembers</h2>
+            <Brain size={16} color="#76a2ff" />
+          </div>
+          <p style={{ fontSize: 12.5, opacity: 0.65, marginTop: 0, lineHeight: 1.5 }}>
+            Only what you record here. Nothing is inferred by the model, and a memory is never treated as a business
+            figure.
+          </p>
+
+          {memories.length > 0 && (
+            <div style={{ display: "grid", gap: 6, marginBottom: 12 }}>
+              {memories.map((memory) => (
+                <div
+                  key={memory.id}
                   style={{
-                    background: "transparent",
-                    border: "1px solid rgba(255,255,255,0.16)",
+                    display: "flex",
+                    gap: 10,
+                    alignItems: "flex-start",
+                    fontSize: 13,
+                    padding: "7px 10px",
                     borderRadius: 8,
-                    color: "inherit",
-                    cursor: "pointer",
-                    padding: "3px 8px",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 5,
-                    fontSize: 11.5,
-                    opacity: 0.75,
+                    background: "rgba(255,255,255,0.03)",
                   }}
                 >
-                  {speaking === index ? <Loader2 size={12} className="spin" /> : <Volume2 size={12} />}
-                  {speaking === index ? "Speaking" : "Listen"}
-                </button>
+                  <span className="pill" style={{ flexShrink: 0, fontSize: 10.5 }}>
+                    {MEMORY_LABELS[memory.kind]}
+                  </span>
+                  <span style={{ lineHeight: 1.45 }}>{memory.content}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <select
+              className="input"
+              value={memoryKind}
+              onChange={(event) => setMemoryKind(event.target.value as Memory["kind"])}
+              style={{ width: 150 }}
+            >
+              <option value="preference">Preference</option>
+              <option value="decision">Decision</option>
+              <option value="pending_task">Unfinished task</option>
+              <option value="business_note">Business note</option>
+            </select>
+            <input
+              className="input"
+              value={memoryText}
+              onChange={(event) => setMemoryText(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void saveMemory();
+              }}
+              placeholder="e.g. Always quote prices in naira, never dollars"
+              maxLength={500}
+              style={{ flex: 1, minWidth: 220 }}
+            />
+            <button className="button" onClick={() => void saveMemory()} disabled={memorySaving || !memoryText.trim()}>
+              {memorySaving ? <Loader2 size={14} className="spin" /> : <Plus size={14} />} Remember
+            </button>
+          </div>
+          {memoryError && (
+            <p style={{ color: "#ffb3bd", fontSize: 12.5, marginTop: 8, marginBottom: 0 }}>{memoryError}</p>
+          )}
+        </section>
+      )}
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: historyOpen ? "minmax(240px, 300px) 1fr" : "1fr",
+          gap: 16,
+          alignItems: "stretch",
+        }}
+      >
+        {historyOpen && (
+          <aside
+            className="card"
+            style={{ padding: 14, display: "flex", flexDirection: "column", maxHeight: "62vh", minHeight: 320 }}
+          >
+            {historyList}
+          </aside>
+        )}
+
+        <div style={{ minWidth: 0 }}>
+          <div
+            ref={scrollRef}
+            style={{
+              border: "1px solid var(--line)",
+              borderRadius: 16,
+              background: "var(--panel)",
+              minHeight: 380,
+              maxHeight: "58vh",
+              overflowY: "auto",
+              padding: 20,
+              display: "flex",
+              flexDirection: "column",
+              gap: 14,
+            }}
+          >
+            {hasOlder && (
+              <button
+                className="button ghost small"
+                onClick={() => void loadOlder()}
+                disabled={loadingOlder}
+                style={{ alignSelf: "center" }}
+              >
+                {loadingOlder ? <Loader2 size={13} className="spin" /> : <History size={13} />} Load earlier messages
+              </button>
+            )}
+
+            {turns.length === 0 && (
+              <div className="empty-state" style={{ margin: "auto", textAlign: "center" }}>
+                <div className="empty-icon">
+                  <Sparkles size={20} />
+                </div>
+                <strong>Ask about the store</strong>
+                <p>
+                  Zenitsu reads your orders, payments, stock and customers directly. Nothing is sent to him by hand.
+                </p>
+                <div className="pill-row" style={{ justifyContent: "center", marginTop: 14, flexWrap: "wrap" }}>
+                  {SUGGESTIONS.map((suggestion) => (
+                    <button key={suggestion} className="pill" onClick={() => void send(suggestion)} disabled={sending}>
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
-            {turn.meta && (
-              <div style={{ marginTop: 8, fontSize: 11.5, opacity: 0.6, whiteSpace: "normal" }}>{turn.meta}</div>
+
+            {turns.map((turn, index) => (
+              <div
+                key={turn.id ?? `local-${index}`}
+                style={{
+                  alignSelf: turn.role === "user" ? "flex-end" : "flex-start",
+                  maxWidth: "86%",
+                  background: turn.role === "user" ? "var(--accent, #4b7dff)" : turn.failed ? "#2a1f22" : "#151b2b",
+                  color: turn.role === "user" ? "#fff" : turn.failed ? "#ffb3bd" : "inherit",
+                  padding: "11px 14px",
+                  borderRadius: 14,
+                  whiteSpace: "pre-wrap",
+                  lineHeight: 1.55,
+                  fontSize: 14,
+                }}
+              >
+                {turn.content}
+                {turn.role === "assistant" && !turn.failed && (
+                  <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
+                    <button
+                      onClick={() => void speakTurn(index, turn.content)}
+                      disabled={speaking !== null}
+                      title="Read this aloud"
+                      style={listenButton}
+                    >
+                      {speaking === index ? <Loader2 size={12} className="spin" /> : <Volume2 size={12} />}
+                      {speaking === index ? "Speaking" : "Listen"}
+                    </button>
+                  </div>
+                )}
+                {turn.meta && (
+                  <div style={{ marginTop: 8, fontSize: 11.5, opacity: 0.6, whiteSpace: "normal" }}>{turn.meta}</div>
+                )}
+              </div>
+            ))}
+
+            {sending && (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", opacity: 0.7, fontSize: 13.5 }}>
+                <Loader2 size={15} className="spin" /> Reading your records…
+              </div>
             )}
           </div>
-        ))}
 
-        {sending && (
-          <div style={{ display: "flex", gap: 8, alignItems: "center", opacity: 0.7, fontSize: 13.5 }}>
-            <Loader2 size={15} className="spin" /> Reading your records…
+          {error && (
+            <div className="notice error" style={{ marginTop: 14 }} role="alert">
+              <AlertTriangle size={16} />
+              <div>{error}</div>
+            </div>
+          )}
+
+          {voiceError && (
+            <div className="notice warn" style={{ marginTop: 14 }} role="status">
+              <VolumeX size={16} />
+              <div>{voiceError} The written reply above is unaffected.</div>
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 10, marginTop: 14, alignItems: "flex-end" }}>
+            <textarea
+              ref={inputRef}
+              className="input"
+              rows={2}
+              value={input}
+              onChange={(event) => setInput(event.target.value)}
+              onKeyDown={onKeyDown}
+              placeholder="Ask Zenitsu anything about the store…"
+              maxLength={2000}
+              style={{ resize: "none", flex: 1, paddingTop: 11 }}
+              disabled={sending}
+            />
+            <button className="button primary" onClick={() => void send(input)} disabled={sending || !input.trim()}>
+              {sending ? <Loader2 size={16} className="spin" /> : <CornerDownLeft size={16} />} Send
+            </button>
           </div>
-        )}
-      </div>
 
-      {error && (
-        <div className="notice error" style={{ marginTop: 14 }}>
-          <AlertTriangle size={16} />
-          <div>{error}</div>
-        </div>
-      )}
-
-      {voiceError && (
-        <div className="notice warn" style={{ marginTop: 14 }} role="status">
-          <VolumeX size={16} />
-          <div>{voiceError} The written reply above is unaffected.</div>
-        </div>
-      )}
-
-      <div style={{ display: "flex", gap: 10, marginTop: 14, alignItems: "flex-end" }}>
-        <textarea
-          ref={inputRef}
-          className="input"
-          rows={2}
-          value={input}
-          onChange={(event) => setInput(event.target.value)}
-          onKeyDown={onKeyDown}
-          placeholder="Ask Zenitsu anything about the store…"
-          maxLength={2000}
-          style={{ resize: "none", flex: 1, paddingTop: 11 }}
-          disabled={sending}
-        />
-        <button className="button primary" onClick={() => void send(input)} disabled={sending || !input.trim()}>
-          {sending ? <Loader2 size={16} className="spin" /> : <CornerDownLeft size={16} />} Send
-        </button>
-      </div>
-
-      <div className="notice" style={{ marginTop: 14 }}>
-        <ShieldAlert size={16} />
-        <div>
-          <b>Approval required.</b> Purchases, refunds, payments, commitments, price changes and publishing are never
-          carried out from this box. Zenitsu can only file a request for you to decide.
+          <div className="notice" style={{ marginTop: 14 }}>
+            <ShieldAlert size={16} />
+            <div>
+              <b>Approval required.</b> Purchases, refunds, payments, commitments, price changes and publishing are
+              never carried out from this box. Zenitsu can only file a request for you to decide.
+            </div>
+          </div>
         </div>
       </div>
     </>
   );
 }
+
+const iconButton: React.CSSProperties = {
+  background: "transparent",
+  border: "1px solid rgba(255,255,255,0.12)",
+  borderRadius: 6,
+  color: "inherit",
+  cursor: "pointer",
+  padding: "3px 6px",
+  display: "inline-flex",
+  alignItems: "center",
+};
+
+const listenButton: React.CSSProperties = {
+  background: "transparent",
+  border: "1px solid rgba(255,255,255,0.16)",
+  borderRadius: 8,
+  color: "inherit",
+  cursor: "pointer",
+  padding: "3px 8px",
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 5,
+  fontSize: 11.5,
+  opacity: 0.75,
+};

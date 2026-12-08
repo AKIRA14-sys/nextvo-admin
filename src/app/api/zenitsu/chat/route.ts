@@ -4,6 +4,8 @@ import { z } from "zod";
 import { BodyLimitError, readBoundedJson } from "@/lib/server/bounded-body";
 import { supabaseSink } from "@/lib/server/ai/usage";
 import { converse } from "@/lib/server/zenitsu/conversation";
+import { deriveTitle, isUuid, loadRecentTurns } from "@/lib/server/zenitsu/history";
+import { loadMemories, memoryPromptBlock } from "@/lib/server/zenitsu/memory";
 import { isAuthorizedAdmin } from "@/lib/supabase/config";
 import { getSupabaseServerClient } from "@/lib/supabase/server";
 
@@ -23,11 +25,15 @@ function json(body: unknown, status = 200, headers: Record<string, string> = {})
 const bodySchema = z.object({
   message: z.string().trim().min(1).max(2000),
   conversation_id: z.string().uuid().nullish(),
-  /** Prior turns, oldest first. Capped so a client cannot replay an enormous transcript. */
-  history: z
-    .array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().max(4000) }))
-    .max(12)
-    .optional(),
+  /**
+   * NOTE: there is deliberately no `history` field.
+   *
+   * The previous version accepted the transcript from the browser, which is why Zenitsu
+   * forgot everything on reload: the page held the turns in React state and posted them
+   * back. History now comes from the database, keyed by conversation_id and scoped to the
+   * signed-in admin. Ignoring a client-supplied transcript also means the browser cannot
+   * put words into the model's memory of its own prior answers.
+   */
 });
 
 /**
@@ -90,15 +96,19 @@ export async function POST(request: NextRequest) {
 
   const parsed = bodySchema.safeParse(raw);
   if (!parsed.success) return json({ error: "The message was not valid.", request_id: requestId }, 400, headers);
-  const { message, history } = parsed.data;
+  const { message } = parsed.data;
 
   // The conversation row is created on the first message and reused afterwards, so the
   // transcript survives a page reload without the client having to manage an id first.
   let conversationId = parsed.data.conversation_id ?? null;
+  if (conversationId && !isUuid(conversationId)) {
+    return json({ error: "That conversation id is not valid.", request_id: requestId }, 400, headers);
+  }
+
   if (!conversationId) {
     const created = await supabase
       .from("nextvo_zenitsu_conversations")
-      .insert({ admin_id: user.id, title: message.slice(0, 80) })
+      .insert({ admin_id: user.id, title: deriveTitle(message), last_message_at: new Date().toISOString() })
       .select("id")
       .single();
     if (created.error) {
@@ -113,7 +123,36 @@ export async function POST(request: NextRequest) {
       );
     }
     conversationId = (created.data as { id: string }).id;
+  } else {
+    // Continuing an existing conversation. Verify ownership before doing any work: a
+    // guessed id must not let one admin append to another's transcript. RLS already
+    // enforces this on the insert below, but failing here gives a clear 404 instead of a
+    // confusing write error after a provider call has already been paid for.
+    const owned = await supabase
+      .from("nextvo_zenitsu_conversations")
+      .select("id")
+      .eq("id", conversationId)
+      .eq("admin_id", user.id)
+      .maybeSingle();
+    if (!owned.data) {
+      return json({ error: "That conversation does not exist.", request_id: requestId }, 404, headers);
+    }
   }
+
+  // History comes from Postgres, not from the request body. This is the fix.
+  let history: Array<{ role: "user" | "assistant"; content: string }> = [];
+  try {
+    history = await loadRecentTurns(supabase, conversationId);
+  } catch (error) {
+    // Continue rather than fail: the owner asked a question and should get an answer.
+    // The reply will simply lack conversational context, which is far better than a 500.
+    console.warn(`[zenitsu ${requestId}] history unavailable: ${error instanceof Error ? error.message : error}`);
+  }
+
+  // Only the *current* conversation's messages go into the prompt. Memories are the
+  // mechanism for carrying anything across conversations.
+  const memories = await loadMemories(supabase);
+  const memoryBlock = memoryPromptBlock(memories);
 
   // The sink writes every attempt to nextvo_ai_usage and reads today's count back, so the
   // daily ceiling survives a cold start instead of resetting with the process.
@@ -121,6 +160,7 @@ export async function POST(request: NextRequest) {
     supabase,
     message,
     history,
+    memoryBlock,
     now: () => new Date(),
     gateway: { sink: supabaseSink(supabase as never) },
   });
