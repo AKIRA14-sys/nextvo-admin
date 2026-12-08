@@ -345,39 +345,16 @@ async function topProducts(args: Record<string, unknown>, context: ToolContext, 
   const limitRaw = Number(args.limit);
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 20) : 10;
 
-  const items = await context.supabase
-    .from("order_items")
-    .select("product_name,quantity,line_total_ngn,order_id")
-    .limit(2000);
-  if (items.error) return failure("top_products", items.error.message, now);
+  // Aggregated in SQL. Paging order_items and summing here would undercount once the
+  // store passes the page size, and the answer would get quietly worse as it grew.
+  const result = await context.supabase.rpc("nextvo_admin_top_products", {
+    p_start: start.toISOString(),
+    p_end: end.toISOString(),
+    p_limit: limit,
+  });
+  if (result.error) return failure("top_products", result.error.message, now);
 
-  const orders = await context.supabase
-    .from("orders")
-    .select("id")
-    .gte("created_at", start.toISOString())
-    .lt("created_at", end.toISOString());
-  if (orders.error) return failure("top_products", orders.error.message, now);
-  const inPeriod = new Set((orders.data ?? []).map((row) => (row as { id: string }).id));
-
-  const tally = new Map<string, { units: number; revenue_ngn: number }>();
-  for (const row of (items.data ?? []) as Array<{
-    product_name?: string;
-    quantity?: number;
-    line_total_ngn?: number;
-    order_id?: string;
-  }>) {
-    if (!row.order_id || !inPeriod.has(row.order_id)) continue;
-    const key = row.product_name?.trim() || "Unknown product";
-    const entry = tally.get(key) ?? { units: 0, revenue_ngn: 0 };
-    entry.units += Number(row.quantity ?? 0);
-    entry.revenue_ngn += Number(row.line_total_ngn ?? 0);
-    tally.set(key, entry);
-  }
-
-  const ranked = [...tally.entries()]
-    .sort((left, right) => right[1].units - left[1].units)
-    .slice(0, limit)
-    .map(([product_name, figures]) => ({ product_name, ...figures }));
+  const rows = (result.data ?? []) as Array<{ product_name?: string; units_sold?: number; gross_ngn?: number }>;
 
   return {
     tool: "top_products",
@@ -385,11 +362,17 @@ async function topProducts(args: Record<string, unknown>, context: ToolContext, 
     read_at: readAt(now),
     period: period(start, end),
     data: {
-      top: ranked,
+      top: rows.map((row) => ({
+        product_name: row.product_name ?? "Unknown product",
+        units_sold: Number(row.units_sold ?? 0),
+        gross_ngn: Number(row.gross_ngn ?? 0),
+      })),
+      revenue_basis: "gross",
+      excludes: "cancelled orders",
       note:
-        (items.data ?? []).length >= 2000
-          ? "Order items were read up to a 2000-row page; the ranking may omit the least recent sales."
-          : undefined,
+        rows.length === 0
+          ? "No sales were recorded in this period. That is a real zero, not a failed read."
+          : "Gross line value of ordered items. This is not verified revenue - an order can be placed and never paid for.",
     },
   };
 }

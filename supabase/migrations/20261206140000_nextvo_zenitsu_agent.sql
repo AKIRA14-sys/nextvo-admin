@@ -104,6 +104,41 @@ create index if not exists nextvo_ai_usage_budget_idx
   on public.nextvo_ai_usage(task, created_at) where ok = true;
 
 -- -------------------------------------------------------------------------------------
+-- Product sales, aggregated in the database
+--
+-- The chat tool used to page through order_items and stop at 2,000 rows, which silently
+-- undercounts as the store grows - the same class of bug the analytics page had before
+-- nextvo_admin_order_totals. Aggregating in SQL means the answer does not depend on how
+-- much data fits in one response.
+--
+-- Counted by units and gross line value, not by verified payment: an item that was
+-- ordered and not yet paid for still moved out of stock. The caller labels it as gross.
+-- -------------------------------------------------------------------------------------
+create or replace function public.nextvo_admin_top_products(p_start timestamptz, p_end timestamptz, p_limit integer)
+returns table(product_name text, units_sold bigint, gross_ngn numeric)
+language plpgsql
+stable
+security invoker
+set search_path = pg_catalog, public
+as $$
+begin
+  if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
+  return query
+    select i.product_name, sum(i.quantity)::bigint, sum(i.line_total_ngn)::numeric
+    from public.order_items i
+    join public.orders o on o.id = i.order_id
+    where o.created_at >= p_start and o.created_at < p_end
+      -- Cancelled orders are not sales. Everything else counts, and the response says so.
+      and coalesce(o.status, '') <> 'cancelled'
+    group by i.product_name
+    order by 3 desc, 2 desc
+    limit greatest(coalesce(p_limit, 10), 1);
+end;
+$$;
+revoke all on function public.nextvo_admin_top_products(timestamptz,timestamptz,integer) from public, anon;
+grant execute on function public.nextvo_admin_top_products(timestamptz,timestamptz,integer) to authenticated;
+
+-- -------------------------------------------------------------------------------------
 -- Row level security
 -- -------------------------------------------------------------------------------------
 alter table public.nextvo_zenitsu_conversations enable row level security;

@@ -321,3 +321,37 @@ test("formatLagos renders the store's local time, not UTC", async () => {
   assert.match(text, /10:30/);
   assert.match(text, /2026/);
 });
+
+test("top products is aggregated in SQL, not paged in JavaScript", async () => {
+  const { runTool } = await import("../src/lib/server/zenitsu/tools");
+  const rpcs: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const stub = {
+    rpc: async (name: string, args: Record<string, unknown>) => {
+      rpcs.push({ name, args });
+      return { data: [{ product_name: "KETECH Blender", units_sold: 12, gross_ngn: 540000 }], error: null };
+    },
+  } as never;
+
+  const result = await runTool(
+    { name: "top_products", args: {} },
+    { supabase: stub, now: () => new Date("2026-12-06T09:00:00Z") },
+  );
+
+  assert.equal(result.data_available, true);
+  assert.equal(rpcs[0].name, "nextvo_admin_top_products");
+  // The limit must be passed down, so the database decides what "top" means.
+  assert.equal(typeof rpcs[0].args.p_limit, "number");
+  const data = result.data as { top: unknown[]; revenue_basis: string };
+  assert.equal(data.top.length, 1);
+  // Gross must be labelled gross: this figure is not verified revenue.
+  assert.equal(data.revenue_basis, "gross");
+});
+
+test("an empty product ranking says it is a real zero", async () => {
+  const { runTool } = await import("../src/lib/server/zenitsu/tools");
+  const stub = { rpc: async () => ({ data: [], error: null }) } as never;
+  const result = await runTool({ name: "top_products", args: {} }, { supabase: stub });
+  assert.equal(result.data_available, true);
+  const data = result.data as { note: string };
+  assert.match(data.note, /real zero/);
+});
