@@ -42,6 +42,25 @@ export async function POST(request: NextRequest) {
   const requestId = randomUUID();
   const headers = { "X-Request-ID": requestId };
 
+  // Cheapest check first, and deliberately before Supabase is even constructed. An
+  // unconfigured deployment should answer in one line without opening a session, reading
+  // a body, or leaving an empty conversation row behind every time it is tried. Wording
+  // matches the drafting route so one setup mistake has one explanation.
+  const anyProvider = ["NVIDIA_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"].some((name) =>
+    Boolean(process.env[name]?.trim()),
+  );
+  if (!anyProvider) {
+    return json(
+      {
+        error:
+          "Zenitsu is not configured. Add NVIDIA_API_KEY (or GEMINI_API_KEY / OPENROUTER_API_KEY) to the Admin environment and redeploy.",
+        request_id: requestId,
+      },
+      503,
+      headers,
+    );
+  }
+
   const supabase = await getSupabaseServerClient();
   if (!supabase) return json({ error: "Supabase is not configured.", request_id: requestId }, 503, headers);
 
@@ -133,15 +152,25 @@ export async function POST(request: NextRequest) {
 
   if (!result.ok) {
     console.warn(`[zenitsu ${requestId}] turn failed: ${result.failure}`);
+    // A missing key is a setup problem, not a server fault. Telling the owner to check
+    // their connection would send them looking in the wrong place, so this one gets its
+    // own status and its own wording.
+    const status = result.failure === "no_provider" ? 503 : 502;
+    const setupHint =
+      result.failure === "no_provider"
+        ? "Add NVIDIA_API_KEY (or GEMINI_API_KEY / OPENROUTER_API_KEY) to the project's environment variables, then redeploy."
+        : null;
+    // Reachable only if the keys disappear between the guard above and the call, which
+    // means the deployment changed underneath a warm function.
     return json(
       {
-        error: result.message,
+        error: setupHint ? `${result.message} ${setupHint}` : result.message,
         failure: result.failure,
         tool_results: result.toolResults,
         conversation_id: conversationId,
         request_id: requestId,
       },
-      502,
+      status,
       headers,
     );
   }
