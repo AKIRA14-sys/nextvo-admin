@@ -129,7 +129,7 @@ create policy "nextvo admins read own messages" on public.nextvo_zenitsu_message
     public.nextvo_is_admin()
     and exists (
       select 1 from public.nextvo_zenitsu_conversations c
-      where c.id = conversation_id and c.admin_id = auth.uid()
+      where c.id = nextvo_zenitsu_messages.conversation_id and c.admin_id = auth.uid()
     )
   );
 
@@ -140,7 +140,7 @@ create policy "nextvo admins append own messages" on public.nextvo_zenitsu_messa
     public.nextvo_is_admin()
     and exists (
       select 1 from public.nextvo_zenitsu_conversations c
-      where c.id = conversation_id and c.admin_id = auth.uid()
+      where c.id = nextvo_zenitsu_messages.conversation_id and c.admin_id = auth.uid()
     )
   );
 
