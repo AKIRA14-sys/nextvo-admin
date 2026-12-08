@@ -4,6 +4,12 @@ import { supabaseSink } from "@/lib/server/ai/usage";
 import { readWhatsAppConfig, sendWhatsAppMessage } from "@/lib/server/whatsapp";
 import { readFishConfig, speak } from "@/lib/server/voice/fish";
 import { getSupabaseAdminClient } from "@/lib/supabase/admin";
+import {
+  buildDedupKey,
+  checkNotificationGate,
+  outcomeToStatus,
+  recordNotificationOutcome,
+} from "@/lib/server/zenitsu/notifications";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -96,11 +102,42 @@ export async function GET(request: NextRequest) {
   // Delivered to the operator's own WhatsApp, the same channel the stock digest uses.
   // A briefing with nowhere to go still returns its text, so the cron log carries it.
   const config = readWhatsAppConfig();
+
+  // The rules gate the delivery, not the generation: the briefing was already written and
+  // costs nothing more to hold. A Vercel retry produces the same text and therefore the
+  // same dedup key, so the second attempt is a no-op instead of a second 07:00 message.
+  const kindSlug = kind === "morning" ? "morning_briefing" : "evening_briefing";
+  const dedupKey = buildDedupKey(kindSlug, message);
+  const gate = await checkNotificationGate(admin, { kind: kindSlug, dedupKey, now });
+
+  if (!gate.allowed) {
+    return json({
+      ok: true,
+      kind,
+      header: result.header,
+      text: result.text,
+      provider: result.provider,
+      model: result.model,
+      unavailable: result.unavailable,
+      delivery: "suppressed",
+      suppressed_because: gate.reason,
+      detail: gate.explanation,
+    });
+  }
+
   const outcome = await sendWhatsAppMessage(
     config,
     process.env.BRIEFING_ALERT_PHONE || process.env.LOW_STOCK_ALERT_PHONE,
     message,
   );
+
+  await recordNotificationOutcome(admin, {
+    kind: kindSlug,
+    dedupKey,
+    status: outcomeToStatus(outcome.status),
+    detail: outcome.status === "sent" ? result.provider : outcome.reason,
+    now,
+  });
 
   // Voice is attempted only when a key and a chosen voice are both configured. It is
   // deliberately last and non-fatal: if the text was written, the briefing exists. Audio

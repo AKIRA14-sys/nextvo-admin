@@ -147,6 +147,10 @@ export async function createHarness(): Promise<Harness> {
     await db.query(`select set_config('request.jwt.claims', $1, false)`, [
       JSON.stringify({ sub: userId ?? "", role, app_metadata: appMetadata ?? {} }),
     ]);
+    /* Supabase PostgREST also sets the singular claim GUCs, and auth.role() in this
+       project's shim reads request.jwt.claim.role. Setting it here is what makes a
+       service_role call look like a service_role call to the SQL as well as to the JWT. */
+    await db.query(`select set_config('request.jwt.claim.role', $1, false)`, [role]);
     try {
       const result = await db.query<T>(sql, params);
       return result.rows;
@@ -154,6 +158,7 @@ export async function createHarness(): Promise<Harness> {
       await db.exec(`reset role;`);
       await db.query(`select set_config('request.jwt.claim.sub', '', false)`);
       await db.query(`select set_config('request.jwt.claims', '', false)`);
+      await db.query(`select set_config('request.jwt.claim.role', '', false)`);
     }
   }
 
