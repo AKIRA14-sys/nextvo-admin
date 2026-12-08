@@ -24,6 +24,8 @@ export const PROTECTED_PATHS = [
   "/shipping-zones",
   "/reviews",
   "/account",
+  "/zenitsu",
+  "/approvals",
 ] as const;
 
 // Pages reachable without a session. They must not perform an auth round-trip:

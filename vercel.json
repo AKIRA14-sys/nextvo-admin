@@ -3,6 +3,14 @@
     {
       "path": "/api/cron/low-stock",
       "schedule": "0 6 * * *"
+    },
+    {
+      "path": "/api/cron/briefing?kind=morning",
+      "schedule": "0 6 * * *"
+    },
+    {
+      "path": "/api/cron/briefing?kind=evening",
+      "schedule": "0 19 * * *"
     }
   ]
 }
