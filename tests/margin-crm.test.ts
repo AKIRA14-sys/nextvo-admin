@@ -12,6 +12,7 @@ import {
   validateBulkStock,
   type MarginAssessment,
 } from "../src/lib/margin";
+import { lagosDayKey, startOfDay } from "../src/lib/crm";
 import {
   MAX_NOTE_LENGTH,
   describeFollowUp,
@@ -129,18 +130,40 @@ test("a datetime-local value is read as local wall-clock time, not UTC", () => {
 });
 
 test("follow-up state distinguishes overdue, today and upcoming", () => {
-  const now = new Date(2026, 11, 5, 15, 0, 0);
+  // 14:00 UTC on 5 Dec is 15:00 in Lagos — the same day either way.
+  const now = new Date("2026-12-05T14:00:00Z");
   assert.equal(followUpState(null, now), "none");
   // Earlier today is still "today", not overdue.
-  assert.equal(followUpState(new Date(2026, 11, 5, 8, 0), now), "today");
-  assert.equal(followUpState(new Date(2026, 11, 4, 23, 0), now), "overdue");
-  assert.equal(followUpState(new Date(2026, 11, 8, 9, 0), now), "upcoming");
+  assert.equal(followUpState(new Date("2026-12-05T08:00:00Z"), now), "today");
+  // 22:00 UTC on the 4th is 23:00 in Lagos — late on the 4th, so genuinely overdue.
+  assert.equal(followUpState(new Date("2026-12-04T22:00:00Z"), now), "overdue");
+  assert.equal(followUpState(new Date("2026-12-08T09:00:00Z"), now), "upcoming");
   assert.equal(followUpState("not a date", now), "none");
   assert.ok(followUpRank("overdue") < followUpRank("today"));
   assert.ok(followUpRank("today") < followUpRank("upcoming"));
   assert.ok(followUpRank("upcoming") < followUpRank("none"));
-  assert.match(describeFollowUp("overdue", new Date(2026, 11, 4)), /Follow up overdue/);
+  assert.match(describeFollowUp("overdue", new Date("2026-12-04T00:00:00Z")), /Follow up overdue/);
   assert.equal(describeFollowUp("none", null), "");
+});
+
+test("follow-up windows use the Lagos day, not the browser's", () => {
+  // 22:30 UTC on 4 Dec is 23:30 in Lagos — still the 4th.
+  const lateOnThe4th = new Date("2026-12-04T22:30:00Z");
+  // 23:30 UTC on 4 Dec is 00:30 in Lagos — already the 5th there.
+  const justAfterLagosMidnight = new Date("2026-12-04T23:30:00Z");
+
+  assert.equal(lagosDayKey(lateOnThe4th), "2026-12-04");
+  assert.equal(lagosDayKey(justAfterLagosMidnight), "2026-12-05", "Lagos has already rolled over");
+
+  // A follow-up at 23:45 Lagos time on the 4th (22:45 UTC) is overdue the moment Lagos
+  // passes midnight, even though a UTC clock still reads 4 Dec.
+  assert.equal(followUpState(new Date("2026-12-04T22:45:00Z"), justAfterLagosMidnight), "overdue");
+
+  // startOfDay returns Lagos midnight as an instant.
+  assert.equal(startOfDay(new Date("2026-12-05T09:00:00Z")).toISOString(), "2026-12-04T23:00:00.000Z");
+
+  // The label renders in store time regardless of the machine's timezone.
+  assert.match(describeFollowUp("upcoming", new Date("2026-12-08T09:00:00Z")), /Follow up 8 Dec/);
 });
 
 test("nudges are blocked with a reason before the request is sent", () => {

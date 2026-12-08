@@ -137,16 +137,10 @@ create table if not exists public.order_items (
 
 -- Verified payments are the source of truth for money actually received. Column names are
 -- taken from the functions that read them (status, currency_code, verified_at, amount).
-create table if not exists public.nextvo_verified_payments (
-  id uuid primary key default gen_random_uuid(),
-  order_id uuid,
-  amount numeric(12,2) not null default 0,
-  currency_code text not null default 'NGN',
-  status text not null default 'verified',
-  reference text,
-  verified_at timestamptz,
-  created_at timestamptz not null default now()
-);
+-- nextvo_verified_payments is NOT stubbed. supabase/admin-setup.sql creates it, and a
+-- `create table if not exists` here would shadow the real definition so the migrations
+-- would be tested against the wrong schema. It is created by the bootstrap, not by this
+-- fixture file.
 
 -- Customers are auth.users plus a profile row in this project.
 create table if not exists public.profiles (

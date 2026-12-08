@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { lagosDayRange } from "@/lib/lagos-time";
+import { isForwardLooking, parseRange } from "./dates";
 
 /**
  * Zenitsu's tool layer.
@@ -35,8 +36,16 @@ const TZ = "Africa/Lagos";
 
 export { lagosDayRange, lagosDayStart } from "@/lib/lagos-time";
 
-function period(start: Date, end: Date) {
-  return { start: start.toISOString(), end: end.toISOString(), timezone: TZ };
+function period(start: Date, end: Date, now?: Date) {
+  const partial = now ? end.getTime() > now.getTime() : false;
+  return {
+    start: start.toISOString(),
+    end: end.toISOString(),
+    timezone: TZ,
+    // True when the window has not finished yet. A partial day's revenue is a running
+    // total, and saying "revenue today" without that word overstates the day.
+    partial,
+  };
 }
 
 function failure(tool: string, note: string, now: Date): ToolResult {
@@ -133,10 +142,23 @@ export type ToolCall = {
   args?: Record<string, unknown>;
 };
 
-function readDate(value: unknown, fallback: Date): Date {
-  if (typeof value !== "string" || !value.trim()) return fallback;
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? fallback : parsed;
+/**
+ * Resolves the period a time-bounded tool should report on.
+ *
+ * Returns the caller's dates when they parse, and a failure when they do not. It must
+ * never fall back to the default silently: an unparseable date that becomes "today"
+ * produces an answer about the wrong day that reads exactly like the right one.
+ */
+function resolvePeriod(
+  args: Record<string, unknown>,
+  now: Date,
+  tool: string,
+  defaults?: { start: Date; end: Date },
+): { ok: true; start: Date; end: Date; partial: boolean } | { ok: false; result: ToolResult } {
+  const base = defaults ?? lagosDayRange(now);
+  const parsed = parseRange(args, { ...base, asOf: now });
+  if (!parsed.ok) return { ok: false, result: failure(tool, parsed.reason, now) };
+  return { ok: true, start: parsed.start, end: parsed.end, partial: isForwardLooking(parsed.end, now) };
 }
 
 /**
@@ -148,7 +170,6 @@ function readDate(value: unknown, fallback: Date): Date {
  */
 export async function runTool(call: ToolCall, context: ToolContext): Promise<ToolResult> {
   const now = context.now?.() ?? new Date();
-  const readAt = now.toISOString();
 
   try {
     switch (call.name) {
@@ -176,9 +197,9 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
 }
 
 async function revenueSummary(args: Record<string, unknown>, context: ToolContext, now: Date): Promise<ToolResult> {
-  const { start: defaultStart, end: defaultEnd } = lagosDayRange(now);
-  const start = readDate(args.start, defaultStart);
-  const end = readDate(args.end, defaultEnd);
+  const window = resolvePeriod(args, now, "revenue_summary");
+  if (!window.ok) return window.result;
+  const { start, end } = window;
   const supabase = context.supabase;
 
   // Verified revenue: the only figure treated as received money.
@@ -195,6 +216,14 @@ async function revenueSummary(args: Record<string, unknown>, context: ToolContex
     p_end: end.toISOString(),
   });
   if (totals.error) return failure("revenue_summary", `Order totals could not be read: ${totals.error.message}`, now);
+
+  // The settlement split needs its migration applied. If it is missing, revenue is still
+  // correct and complete; only the pending/owed breakdown is unavailable, so the turn is
+  // not failed — but the gap is named rather than shown as zeroes.
+  const split = await supabase.rpc("nextvo_admin_revenue_split", {
+    p_start: start.toISOString(),
+    p_end: end.toISOString(),
+  });
 
   // Payment state as recorded on the order. Explicitly labelled as NOT proof of payment.
   const orders = await supabase
@@ -220,20 +249,37 @@ async function revenueSummary(args: Record<string, unknown>, context: ToolContex
     statusCounts[String(row.status ?? "unknown")] = Number(row.order_count ?? 0);
   }
 
+  const splitRow = split.error ? null : (split.data as Record<string, unknown>[] | null)?.[0];
+
   return {
     tool: "revenue_summary",
     data_available: true,
     read_at: readAt(now),
-    period: period(start, end),
+    period: period(start, end, now),
     data: {
       verified_paid_revenue_ngn: Number(revenue.data ?? 0),
       orders_by_fulfilment_status: statusCounts,
       orders_by_payment_status_not_proof_of_payment: byPaymentStatus,
+      settlement: splitRow
+        ? {
+            pending_ngn: Number(splitRow.pending_ngn ?? 0),
+            failed_ngn: Number(splitRow.failed_ngn ?? 0),
+            refunded_ngn: Number(splitRow.refunded_ngn ?? 0),
+            order_value_ngn: Number(splitRow.order_value_ngn ?? 0),
+            outstanding_ngn: Number(splitRow.outstanding_ngn ?? 0),
+            cash_on_delivery_orders_awaiting: Number(splitRow.cod_orders_awaiting ?? 0),
+          }
+        : null,
+      settlement_unavailable: splitRow
+        ? undefined
+        : "The settlement split is not available; ask the owner to apply the revenue_accuracy migration.",
       definitions: {
         verified_paid_revenue_ngn:
           "Money confirmed by a payment provider webhook in this period. This is the only revenue figure.",
         orders_by_payment_status_not_proof_of_payment:
           "The status recorded on the order row. Do not treat 'paid' here as verified revenue.",
+        settlement:
+          "Order value is what was ordered, not what was paid. outstanding_ngn is money still owed. Cash-on-delivery orders are never revenue until a human confirms the cash.",
       },
     },
   };
@@ -244,9 +290,9 @@ async function orderStatusBreakdown(
   context: ToolContext,
   now: Date,
 ): Promise<ToolResult> {
-  const { start: defaultStart, end: defaultEnd } = lagosDayRange(now);
-  const start = readDate(args.start, defaultStart);
-  const end = readDate(args.end, defaultEnd);
+  const window = resolvePeriod(args, now, "order_status_breakdown");
+  if (!window.ok) return window.result;
+  const { start, end } = window;
 
   const totals = await context.supabase.rpc("nextvo_admin_order_totals", {
     p_start: start.toISOString(),
@@ -266,7 +312,7 @@ async function orderStatusBreakdown(
     tool: "order_status_breakdown",
     data_available: true,
     read_at: readAt(now),
-    period: period(start, end),
+    period: period(start, end, now),
     data: {
       by_status: totals.data ?? [],
       orders_with_balance_due: (unpaid.data ?? []).length,
@@ -279,9 +325,9 @@ async function customerRegistrations(
   context: ToolContext,
   now: Date,
 ): Promise<ToolResult> {
-  const { start: defaultStart, end: defaultEnd } = lagosDayRange(now);
-  const start = readDate(args.start, defaultStart);
-  const end = readDate(args.end, defaultEnd);
+  const window = resolvePeriod(args, now, "customer_registrations");
+  if (!window.ok) return window.result;
+  const { start, end } = window;
 
   // The admin RPC pages auth.users through a definer function; there is no direct read.
   const customers = await context.supabase.rpc("nextvo_admin_list_customers", {
@@ -301,7 +347,7 @@ async function customerRegistrations(
     tool: "customer_registrations",
     data_available: true,
     read_at: readAt(now),
-    period: period(start, end),
+    period: period(start, end, now),
     data: {
       registrations_in_period: inPeriod.length,
       // Named so the model can offer a warm acknowledgement without exposing more than needed.
@@ -340,8 +386,12 @@ async function lowStockProducts(args: Record<string, unknown>, context: ToolCont
 }
 
 async function topProducts(args: Record<string, unknown>, context: ToolContext, now: Date): Promise<ToolResult> {
-  const end = readDate(args.end, now);
-  const start = readDate(args.start, new Date(end.getTime() - 30 * 24 * 60 * 60 * 1000));
+  const window = resolvePeriod(args, now, "top_products", {
+    start: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000),
+    end: now,
+  });
+  if (!window.ok) return window.result;
+  const { start, end } = window;
   const limitRaw = Number(args.limit);
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 20) : 10;
 
@@ -360,7 +410,7 @@ async function topProducts(args: Record<string, unknown>, context: ToolContext, 
     tool: "top_products",
     data_available: true,
     read_at: readAt(now),
-    period: period(start, end),
+    period: period(start, end, now),
     data: {
       top: rows.map((row) => ({
         product_name: row.product_name ?? "Unknown product",
