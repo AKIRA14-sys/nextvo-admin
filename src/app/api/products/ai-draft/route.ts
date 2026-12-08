@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { BodyLimitError, readBoundedJson } from "@/lib/server/bounded-body";
-import { AI_DEFAULT_BASE_URL, AI_DEFAULT_MODEL, chatCompletion, readAiDraft } from "@/lib/server/nvidia";
+import { readAiDraft } from "@/lib/server/nvidia";
+import { generate } from "@/lib/server/ai/gateway";
 import {
   assessSource,
   buildBriefBlock,
@@ -90,11 +91,16 @@ export async function POST(request: NextRequest) {
   if (!user || !isAuthorizedAdmin(user))
     return json({ error: "Administrator access required.", request_id: requestId }, 403, headers);
 
-  const apiKey = process.env.NVIDIA_API_KEY?.trim();
-  if (!apiKey)
+  // Any configured provider is enough: the gateway falls back across all of them. The
+  // message names the variables so an unconfigured deployment is self-explanatory.
+  const anyProvider = ["NVIDIA_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"].some((name) =>
+    Boolean(process.env[name]?.trim()),
+  );
+  if (!anyProvider)
     return json(
       {
-        error: "AI drafting is not configured. Add NVIDIA_API_KEY to the Admin environment and redeploy.",
+        error:
+          "AI drafting is not configured. Add NVIDIA_API_KEY (or GEMINI_API_KEY / OPENROUTER_API_KEY) to the Admin environment and redeploy.",
         request_id: requestId,
       },
       503,
@@ -169,17 +175,29 @@ export async function POST(request: NextRequest) {
   // want the little it can give. The editor warns before the click; this repeats it.
   const assessment = mode === "supplier" ? assessSource(input as never) : { thin: false, reason: "", advice: "" };
 
-  const result = await chatCompletion({
-    apiKey,
-    baseUrl: process.env.NEXTVO_AI_BASE_URL?.trim() || AI_DEFAULT_BASE_URL,
-    model: process.env.NEXTVO_AI_MODEL?.trim() || AI_DEFAULT_MODEL,
-    system: systemPromptFor(mode),
-    user: `Available specification fields:\n${describeFields(template)}\n\nSupplier listing:\n${source}`,
+  const result = await generate({
+    // Reorganising supplier text into typed fields. NVIDIA is the preferred model for
+    // this because it follows the "do not invent" instruction most reliably.
+    task: "product_draft",
+    agent: "system",
+    json: true,
+    messages: [
+      { role: "system", content: systemPromptFor(mode) },
+      {
+        role: "user",
+        // The paste mode sends the owner's text; supplier mode sends the imported listing.
+        content:
+          mode === "brief"
+            ? `Available specification fields:\n${describeFields(template)}\n\n${source}`
+            : `Available specification fields:\n${describeFields(template)}\n\nSupplier listing:\n${source}`,
+      },
+    ],
   });
 
   if (!result.ok) {
-    console.warn(`[ai-draft ${requestId}] provider failure status=${result.status}`);
-    return json({ error: result.message, request_id: requestId }, result.status, headers);
+    console.warn(`[ai-draft ${requestId}] gateway failure=${result.failure} attempts=${result.attempts.length}`);
+    const status = result.failure === "budget_exhausted" ? 429 : 502;
+    return json({ error: result.message, request_id: requestId }, status, headers);
   }
 
   const read = readAiDraft(
@@ -191,7 +209,8 @@ export async function POST(request: NextRequest) {
     // pasted supplier text back into the platform logs.
     console.warn(
       `[ai-draft ${requestId}] unusable reply: failure=${read.failure} reason=${read.reason} ` +
-        `chars=${result.text.length} finish=${result.finishReason ?? "unknown"} model=${process.env.NEXTVO_AI_MODEL || AI_DEFAULT_MODEL}`,
+        `chars=${result.text.length} provider=${result.provider} model=${result.model} ` +
+        `attempts=${result.attempts.length}`,
     );
     // The reason is surfaced rather than replaced with a generic message: "cut off, try
     // a shorter description" is actionable, "could not be used" is not.

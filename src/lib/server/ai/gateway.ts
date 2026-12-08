@@ -1,0 +1,293 @@
+import { candidatesFor, paidModelsAllowed } from "./registry";
+import { checkBudget, DEFAULT_BUDGETS, nullSink, type BudgetConfig, type UsageSink } from "./usage";
+import type {
+  AiAttempt,
+  AiFailure,
+  AiRequest,
+  AiResult,
+  ModelSpec,
+  ProviderAdapter,
+  ProviderId,
+  ProviderResult,
+} from "./types";
+import { geminiAdapter } from "./providers/gemini";
+import { groqAdapter, nvidiaAdapter, openRouterAdapter } from "./providers/nvidia";
+
+/**
+ * The NEXTVO AI gateway.
+ *
+ * One server-side entry point that both agents use. It owns the decisions that must be
+ * identical everywhere: which model, whether it may be used, what happens when it fails,
+ * and what gets recorded.
+ *
+ * Design rules enforced here rather than trusted to callers:
+ *
+ * 1. **Free only, by default.** A model marked `paid` is never selected unless
+ *    `NEXTVO_AI_ALLOW_PAID=true`. There is no code path that escalates to paid to make a
+ *    request succeed.
+ * 2. **Genuine fallback.** Every eligible model is tried in order until one answers. A
+ *    broken NVIDIA key does not take the assistant offline while Gemini is healthy.
+ * 3. **Bounded everything.** Each attempt has its own timeout, and the total number of
+ *    attempts is capped, so a provider that hangs cannot hold a serverless function open.
+ * 4. **Every attempt is recorded**, including failures, because "why is this slow" is
+ *    answered by the failed attempts, not by the one that worked.
+ */
+
+export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
+  nvidia: nvidiaAdapter,
+  openrouter: openRouterAdapter,
+  gemini: geminiAdapter,
+  groq: groqAdapter,
+};
+
+export type GatewayOptions = {
+  env?: NodeJS.ProcessEnv;
+  sink?: UsageSink;
+  budgets?: BudgetConfig;
+  adapters?: Partial<Record<ProviderId, ProviderAdapter>>;
+  fetchImpl?: typeof fetch;
+  now?: () => Date;
+  /** Caps total attempts, so one request cannot walk the whole catalogue. */
+  maxAttempts?: number;
+  /** Retries for a *retryable* failure on the same model before moving on. */
+  retriesPerModel?: number;
+};
+
+function adapterFor(provider: ProviderId, options: GatewayOptions): ProviderAdapter {
+  return options.adapters?.[provider] ?? ADAPTERS[provider];
+}
+
+function apiKeyFor(provider: ProviderId, env: NodeJS.ProcessEnv): string | null {
+  const name = adapterFor(provider, {}).keyEnv;
+  const value = env[name]?.trim();
+  return value ? value : null;
+}
+
+/**
+ * Which providers this deployment can actually reach.
+ *
+ * A provider with no key is not "available", which means the gateway will not waste an
+ * attempt on it and the control panel can show an honest readiness state.
+ */
+export function availableProviders(env: NodeJS.ProcessEnv = process.env): ProviderId[] {
+  return (Object.keys(ADAPTERS) as ProviderId[]).filter((provider) => {
+    const name = ADAPTERS[provider].keyEnv;
+    return Boolean(env[name]?.trim());
+  });
+}
+
+/** Default token ceiling per task. Briefings and analyses are longer than a classification. */
+const DEFAULT_MAX_TOKENS: Record<AiRequest["task"], number> = {
+  product_draft: 3000,
+  product_copy: 2000,
+  briefing: 1800,
+  analysis: 1800,
+  classification: 120,
+  conversation: 900,
+  translation: 600,
+};
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+/**
+ * Runs a request through the provider chain.
+ *
+ * Returns a result for every outcome. Nothing here throws: a caller in a route handler
+ * needs a status code and a sentence it can show, not a stack trace.
+ */
+export async function generate(request: AiRequest, options: GatewayOptions = {}): Promise<AiResult> {
+  const env = options.env ?? process.env;
+  const sink = options.sink ?? nullSink;
+  const budgets = options.budgets ?? DEFAULT_BUDGETS;
+  const now = options.now ?? (() => new Date());
+  const maxAttempts = options.maxAttempts ?? 4;
+
+  if (request.messages.length === 0) {
+    return { ok: false, failure: "invalid_output", message: "The request had no messages.", attempts: [] };
+  }
+
+  // 1. Budget. Checked before any provider is contacted, because the point of a budget
+  //    is to prevent the call rather than to explain it afterwards.
+  const budget = await checkBudget(request.task, sink, budgets, now);
+  if (!budget.allowed) {
+    return { ok: false, failure: budget.failure, message: budget.reason, attempts: [] };
+  }
+
+  // 2. Eligibility. `availableProviders` is injected rather than read from the environment
+  //    directly inside the registry, so a test can present a provider that does not exist.
+  const available = availableProviders(env);
+  const candidates = candidatesFor(request.task, {
+    providerAvailable: (provider) => available.includes(provider),
+    allowPaid: paidModelsAllowed(env),
+    task: request.task,
+  });
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      failure: available.length === 0 ? "no_eligible_model" : "no_eligible_model",
+      message:
+        available.length === 0
+          ? "No AI provider is configured. Add an API key for NVIDIA, OpenRouter or Gemini."
+          : "No free AI model is available for this task. Nothing was sent.",
+      attempts: [],
+    };
+  }
+
+  const attempts: AiAttempt[] = [];
+  const maxTokens = request.maxTokens ?? DEFAULT_MAX_TOKENS[request.task];
+  const temperature = request.temperature ?? 0;
+  const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const retriesPerModel = options.retriesPerModel ?? 1;
+
+  // 3. Walk the chain.
+  for (const model of candidates.slice(0, maxAttempts)) {
+    const apiKey = apiKeyFor(model.provider, env);
+    if (!apiKey) continue;
+
+    for (let attemptIndex = 0; attemptIndex <= retriesPerModel; attemptIndex += 1) {
+      if (attempts.length >= maxAttempts) break;
+      const startedAt = Date.now();
+      const result = await callModel(model, apiKey, request, { maxTokens, temperature, timeoutMs, options });
+      const latencyMs = Date.now() - startedAt;
+
+      const attempt: AiAttempt = {
+        provider: model.provider,
+        model: model.id,
+        latencyMs,
+        ok: result.ok,
+        status: result.ok ? undefined : result.status,
+        failure: result.ok ? undefined : failureFor(result),
+      };
+      attempts.push(attempt);
+
+      void sink.record({
+        agent: request.agent,
+        task: request.task,
+        provider: model.provider,
+        model: model.id,
+        cost: model.cost,
+        latencyMs,
+        ok: result.ok,
+        failure: attempt.failure,
+        status: attempt.status,
+        at: now().toISOString(),
+      });
+
+      if (result.ok) {
+        return {
+          ok: true,
+          text: result.text,
+          provider: model.provider,
+          model: model.id,
+          latencyMs,
+          attempts,
+          fallbackUsed: attempts.length > 1,
+        };
+      }
+
+      // A non-retryable failure will fail identically on the same model, so move on to
+      // the next provider rather than burning the retry budget.
+      if (!result.retryable) break;
+    }
+  }
+
+  const timedOut = attempts.length > 0 && attempts.every((attempt) => attempt.failure === "timeout");
+  return {
+    ok: false,
+    failure: timedOut ? "timeout" : "all_unavailable",
+    message: timedOut
+      ? "Every AI provider timed out. Try again in a moment."
+      : "All free AI providers are unavailable right now. Nothing was charged and nothing was changed.",
+    attempts,
+  };
+}
+
+function failureFor(result: Extract<ProviderResult, { ok: false }>): AiFailure {
+  return result.status === 504 ? "timeout" : "provider_error";
+}
+
+async function callModel(
+  model: ModelSpec,
+  apiKey: string,
+  request: AiRequest,
+  run: { maxTokens: number; temperature: number; timeoutMs: number; options: GatewayOptions },
+): Promise<ProviderResult> {
+  const adapter = adapterFor(model.provider, run.options);
+  return adapter.call({
+    apiKey,
+    model: model.id,
+    messages: request.messages,
+    maxTokens: run.maxTokens,
+    temperature: run.temperature,
+    // JSON mode is only requested where the model supports it; otherwise the prompt
+    // itself must ask for JSON and the caller validates the result.
+    json: Boolean(request.json) && model.jsonMode,
+    timeoutMs: run.timeoutMs,
+    fetchImpl: run.options.fetchImpl,
+  });
+}
+
+/**
+ * Provider health, for the control panel.
+ *
+ * Sends a deliberately tiny request per provider and reports what came back. It does not
+ * verify a *model* — that is `checkModel` — because a provider can be reachable while the
+ * configured model id has been retired, which is the failure that actually happens.
+ */
+export async function checkProviders(
+  options: GatewayOptions = {},
+): Promise<
+  Array<{ provider: ProviderId; configured: boolean; reachable: boolean; detail: string; latencyMs: number | null }>
+> {
+  const env = options.env ?? process.env;
+  const results: Array<{
+    provider: ProviderId;
+    configured: boolean;
+    reachable: boolean;
+    detail: string;
+    latencyMs: number | null;
+  }> = [];
+
+  for (const provider of Object.keys(ADAPTERS) as ProviderId[]) {
+    const adapter = adapterFor(provider, options);
+    const apiKey = env[adapter.keyEnv]?.trim();
+    if (!apiKey) {
+      results.push({
+        provider,
+        configured: false,
+        reachable: false,
+        detail: `${adapter.keyEnv} is not set.`,
+        latencyMs: null,
+      });
+      continue;
+    }
+    const startedAt = Date.now();
+    // A one-token request: enough to prove the key and endpoint, cheap enough to run on
+    // demand from a settings screen.
+    const result = await adapter.call({
+      apiKey,
+      model:
+        provider === "nvidia"
+          ? "nvidia/nemotron-3.5-lightning-30b-a3b"
+          : provider === "gemini"
+            ? "gemini-3.1-flash-lite"
+            : "openrouter/free",
+      messages: [{ role: "user", content: "Reply with the single word: ready" }],
+      maxTokens: 8,
+      temperature: 0,
+      json: false,
+      timeoutMs: 15_000,
+      fetchImpl: options.fetchImpl,
+    });
+    results.push({
+      provider,
+      configured: true,
+      reachable: result.ok,
+      detail: result.ok ? "Responded." : result.message,
+      latencyMs: Date.now() - startedAt,
+    });
+  }
+
+  return results;
+}
