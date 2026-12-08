@@ -6,6 +6,7 @@ import { useState } from "react";
 import {
   BarChart3,
   Bell,
+  Bot,
   Boxes,
   ChevronLeft,
   ChevronRight,
@@ -46,6 +47,7 @@ const nav = [
   { label: "Delivery Zones", href: "/shipping-zones", icon: Truck, group: "MANAGE" },
   { label: "Customer Reviews", href: "/reviews", icon: Star, group: "MANAGE" },
   { label: "Store Settings", href: "/settings", icon: Settings, group: "MANAGE" },
+  { label: "Zenitsu", href: "/zenitsu", icon: Bot, group: "MANAGE" },
   { label: "Admin Account", href: "/account", icon: ShieldCheck, group: "MANAGE" },
 ];
 const bottomNav = [nav[0], nav[1], nav[5], nav[6]];

@@ -1,7 +1,8 @@
 # NEXTVO AI Gateway — integration contract
 
-**Version:** 1.0.0
-**Status:** Gateway core implemented and tested. HTTP endpoints for Nezuko are **not yet
+**Version:** 1.1.0
+**Status:** Gateway core implemented and tested. Zenitsu's admin chat endpoint is built
+(**admin-only, not for the storefront**). HTTP endpoints for Nezuko are **not yet
 deployed** — see §8.
 **Audience:** the coding agent working on `AKIRA14-sys/dropshipping-storefront`, and any
 future integrator.
@@ -212,10 +213,12 @@ is a suggestion; a tool that does not exist is a guarantee.
 
 ## 8. Endpoints — current state and plan
 
-**Today, the only live AI endpoint is admin-only:**
+**Today, the live AI endpoints are all admin-only.** A customer session will be rejected
+by every one of them:
 
 ```
-POST /api/products/ai-draft      admin session required
+POST /api/products/ai-draft      admin session required   product copy
+POST /api/zenitsu/chat           admin session required   owner's assistant, tool-using
 ```
 
 **Planned for Phase 2, not yet built.** The storefront agent should not integrate against
@@ -228,7 +231,10 @@ POST /api/ai/voice/session       short-lived voice token
 ```
 
 When they are built, their request shape will be exactly §4.1 and their response exactly
-§4.3 or §4.4, with `agent` fixed server-side.
+§4.3 or §4.4, with `agent` fixed server-side. `POST /api/zenitsu/chat` is the same gateway
+with different tools, and is the closest working example of the loop a Nezuko endpoint
+would use — though it is not a drop-in template, because Zenitsu's tools read business
+records that a customer must never reach.
 
 ---
 
@@ -265,3 +271,12 @@ The storefront needs **none** of these. It calls the gateway over HTTP.
 This contract is versioned in its header. A breaking change to request or response shape
 must increment the major version and be announced in the PR that makes it. Additive
 fields do not require a version bump, and clients must ignore unknown fields.
+
+---
+
+## 10. Changelog
+
+| Version | Change                                                                                                                                                      |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1.1.0   | Zenitsu admin chat endpoint documented as live. Storage schema for conversations, approvals and AI usage added. No change to the request or response shape. |
+| 1.0.0   | First published. Gateway core, provider order, failure classes, environment variables.                                                                      |

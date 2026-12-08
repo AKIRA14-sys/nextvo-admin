@@ -1,0 +1,189 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { generate, type GatewayOptions } from "../ai/gateway";
+import type { AiMessage } from "../ai/types";
+import { ZENITSU_CHAT_TASK, ZENITSU_SYSTEM_PROMPT } from "./agent";
+import { describeTools, runTool, TOOL_DEFINITIONS, type ToolCall, type ToolName, type ToolResult } from "./tools";
+
+/**
+ * The Zenitsu conversation loop.
+ *
+ * A turn may require several model calls: the model asks for a tool, the tool answers,
+ * the model asks for another. This loop bounds that, because an unbounded tool loop is
+ * how a chat message becomes twenty provider requests.
+ *
+ * The important design decision is that **tool results are appended as
+ * `assistant`/`tool` turns containing JSON, not prose**. The model is then answering
+ * from a record it cannot rewrite. If a tool failed, the model sees
+ * `data_available: false` and a reason, which is harder to turn into a confident
+ * fabrication than an empty array.
+ */
+
+/** Tools the chat surface may use. Approval raising is included; nothing destructive is. */
+export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
+  "revenue_summary",
+  "order_status_breakdown",
+  "customer_registrations",
+  "low_stock_products",
+  "top_products",
+  "orders_needing_attention",
+  "request_approval",
+]);
+
+export const MAX_TOOL_ROUNDS = 4;
+
+export type ConversationTurn = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+export type ConversationResult =
+  | {
+      ok: true;
+      reply: string;
+      toolResults: ToolResult[];
+      provider: string;
+      model: string;
+      rounds: number;
+    }
+  | { ok: false; message: string; failure: string; toolResults: ToolResult[] };
+
+/**
+ * Parses a tool call out of a model reply.
+ *
+ * Models are inconsistent about the shape even when told exactly what to produce, so
+ * three forms are accepted: a fenced JSON block, a bare JSON object with a `tool` key,
+ * and the same object nested under `tool_call`. Anything else is treated as the final
+ * answer, which is the safe default — a reply that merely mentions a tool name is
+ * prose, not a call.
+ */
+export function parseToolCall(text: string): ToolCall | null {
+  const candidate = extractFirstJsonObject(text);
+  if (!candidate) return null;
+  const record = candidate as Record<string, unknown>;
+  const nested = (record.tool_call ?? record.toolCall ?? record) as Record<string, unknown>;
+  const name = nested.tool ?? nested.name;
+  if (typeof name !== "string") return null;
+  if (!TOOL_DEFINITIONS.some((tool) => tool.name === name)) return null;
+  const argsRaw = nested.args ?? nested.arguments;
+  const args =
+    argsRaw && typeof argsRaw === "object" && !Array.isArray(argsRaw)
+      ? (argsRaw as Record<string, unknown>)
+      : undefined;
+  return { name: name as ToolName, args };
+}
+
+function extractFirstJsonObject(text: string): unknown | null {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  const candidates = [fenced?.[1], text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)].filter(
+    (value): value is string => typeof value === "string" && value.trim().length > 0,
+  );
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      /* next candidate */
+    }
+  }
+  return null;
+}
+
+/** The instruction block telling the model how to ask for a tool. */
+export function toolProtocol(allowed: ReadonlySet<ToolName>): string {
+  return [
+    "## Using tools",
+    "When you need business data, reply with ONLY a JSON object and nothing else:",
+    '  {"tool": "<name>", "args": {...}}',
+    "You will receive the result, then continue. You may call at most 4 tools per reply.",
+    "When you have what you need, reply in plain prose to the owner. Do not wrap a final",
+    "answer in JSON.",
+    "",
+    "Available tools:",
+    describeTools(allowed),
+  ].join("\n");
+}
+
+export type ConversationOptions = {
+  supabase: SupabaseClient;
+  history?: ConversationTurn[];
+  /** The owner's new message. */
+  message: string;
+  gateway?: GatewayOptions;
+  now?: () => Date;
+  maxRounds?: number;
+};
+
+/**
+ * Runs one owner turn.
+ *
+ * `history` is the prior conversation as plain text. It is deliberately not sent as a
+ * provider-native history structure because the tool turns would have to be replayed
+ * too, and replaying stale tool output invites the model to quote yesterday's revenue
+ * as today's. Each turn re-reads what it needs.
+ */
+export async function converse(options: ConversationOptions): Promise<ConversationResult> {
+  const allowed = CHAT_TOOLS;
+  const now = options.now ?? (() => new Date());
+  const maxRounds = options.maxRounds ?? MAX_TOOL_ROUNDS;
+
+  const messages: AiMessage[] = [{ role: "system", content: `${ZENITSU_SYSTEM_PROMPT}\n\n${toolProtocol(allowed)}` }];
+
+  // Recent history only: long transcripts dilute the instructions and cost tokens.
+  for (const turn of (options.history ?? []).slice(-8)) {
+    messages.push({ role: turn.role, content: turn.content });
+  }
+  messages.push({ role: "user", content: options.message });
+
+  const toolResults: ToolResult[] = [];
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    const result = await generate(
+      { task: ZENITSU_CHAT_TASK, agent: "zenitsu", messages, temperature: 0 },
+      options.gateway,
+    );
+
+    if (!result.ok) {
+      return { ok: false, failure: result.failure, message: result.message, toolResults };
+    }
+
+    const call = parseToolCall(result.text);
+    if (!call) {
+      // No tool requested: this is the answer.
+      return {
+        ok: true,
+        reply: result.text.trim(),
+        toolResults,
+        provider: result.provider,
+        model: result.model,
+        rounds: round + 1,
+      };
+    }
+
+    // Record the model's request so the transcript stays coherent for the next round.
+    messages.push({ role: "assistant", content: result.text });
+
+    const outcome = await runTool(call, { supabase: options.supabase, now });
+    toolResults.push(outcome);
+
+    messages.push({
+      role: "user",
+      content: [
+        `Tool result for ${call.name}:`,
+        JSON.stringify(outcome, null, 2),
+        "",
+        outcome.data_available
+          ? "Continue. Use only these figures."
+          : "This data could not be read. Tell the owner what is unavailable and why. Do not estimate.",
+      ].join("\n"),
+    });
+  }
+
+  // The loop hit its ceiling. Returning the last tool data is honest; inventing a summary is not.
+  return {
+    ok: false,
+    failure: "invalid_output",
+    message:
+      "Zenitsu kept requesting data without reaching an answer. The data it did read is below; try asking a narrower question.",
+    toolResults,
+  };
+}

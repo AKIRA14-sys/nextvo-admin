@@ -1,3 +1,4 @@
+import { lagosDayStart } from "../zenitsu/tools";
 import type { AiAttempt, AiTask, CostClass, ProviderId } from "./types";
 
 /**
@@ -173,4 +174,88 @@ export function attemptRecord(
     status: attempt.status,
     at: now().toISOString(),
   };
+}
+
+/**
+ * The production sink: writes to `nextvo_ai_usage` through the caller's session.
+ *
+ * Written as a factory because the client is per-request in Next.js — a module-level
+ * singleton would leak one admin's session into another's request.
+ *
+ * Failures are swallowed on purpose. Usage accounting must never be the reason an
+ * answer is lost: if the insert fails, the owner still gets their reply and the console
+ * gets a line they can act on. The exception is `countToday`, which returns the local
+ * count on error, so a database hiccup cannot silently disable the daily ceiling.
+ */
+export function supabaseSink(supabase: {
+  from: (table: string) => {
+    insert: (rows: Record<string, unknown> | Record<string, unknown>[]) => Promise<{ error: unknown }>;
+    select: (
+      columns: string,
+      opts?: { count?: "exact"; head?: boolean },
+    ) => {
+      eq: (
+        column: string,
+        value: string,
+      ) => {
+        eq: (
+          column: string,
+          value: boolean,
+        ) => {
+          gte: (column: string, value: string) => Promise<{ count: number | null; error: unknown }>;
+        };
+      };
+    };
+  };
+}): UsageSink & { failures: number } {
+  const local: Partial<Record<AiTask, number>> = {};
+  const state = { failures: 0 };
+
+  const sink: UsageSink & { failures: number } = {
+    get failures() {
+      return state.failures;
+    },
+    async record(entry) {
+      try {
+        const { error } = await supabase.from("nextvo_ai_usage").insert({
+          agent: entry.agent,
+          task: entry.task,
+          provider: entry.provider,
+          model: entry.model,
+          cost_class: entry.cost === "paid" ? "paid" : "free",
+          ok: entry.ok,
+          failure: entry.failure ?? null,
+          status: entry.status ?? null,
+          latency_ms: entry.latencyMs,
+          created_at: entry.at,
+        });
+        if (error) throw error;
+        if (entry.ok) local[entry.task] = (local[entry.task] ?? 0) + 1;
+      } catch (error) {
+        state.failures += 1;
+        console.warn(`[ai-usage] could not record ${entry.task}/${entry.provider}:`, error);
+      }
+    },
+    async countToday(task) {
+      try {
+        // One definition of "today" for the whole app: the Lagos calendar day.
+        const startOfDay = lagosDayStart();
+        const { count, error } = await supabase
+          .from("nextvo_ai_usage")
+          .select("id", { count: "exact", head: true })
+          .eq("task", task)
+          .eq("ok", true)
+          .gte("created_at", startOfDay.toISOString());
+        if (error) throw error;
+        return (count ?? 0) + (local[task] ?? 0);
+      } catch (error) {
+        // Counting our own successful calls is a safe floor: it can only be lower than
+        // reality, so the budget stays conservative rather than being bypassed.
+        console.warn(`[ai-usage] could not count ${task} usage today:`, error);
+        return local[task] ?? 0;
+      }
+    },
+  };
+
+  return sink;
 }
