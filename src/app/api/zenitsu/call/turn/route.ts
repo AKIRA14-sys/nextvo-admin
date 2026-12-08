@@ -1,0 +1,163 @@
+import type { NextRequest } from "next/server";
+import { z } from "zod";
+import { isDenied, json, requireAdmin } from "@/lib/server/zenitsu/guard";
+import { isUuid } from "@/lib/server/zenitsu/history";
+import { readFishConfig, speak } from "@/lib/server/voice/fish";
+import { MAX_CALL_SECONDS, MAX_TURN_CHARS, voiceForCall } from "@/lib/server/zenitsu/call";
+import { runZenitsuTurn } from "@/lib/server/zenitsu/conversation";
+import { getSupabaseAdminClient } from "@/lib/supabase/admin";
+import type { ToolName } from "@/lib/server/zenitsu/tools";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+/**
+ * One turn of a call: the owner says something, Zenitsu answers, and the answer comes
+ * back with audio when a voice is configured.
+ *
+ * Two things are deliberate and worth naming.
+ *
+ * **The transcript is not trusted further than it is labelled.** Speech-to-text happens in
+ * the browser, because this project has no server-side transcription provider. So the
+ * text arrives from the client, exactly like the `history` field that Stage 1 removed
+ * from the chat route, and it is stored with `origin = 'browser'`. What it may NOT do is
+ * steer the assistant: the database is still the history, so a browser cannot inject
+ * prior turns, and the model only ever sees what the server assembled.
+ *
+ * **Audio is optional and its absence is stated.** If no Fish key or no chosen voice is
+ * configured, the turn returns prose plus `voice: { generated: false, reason }`. The call
+ * UI shows the text and says audio is unavailable rather than showing a dead speaker
+ * icon and letting the owner think the microphone is broken.
+ */
+
+const bodySchema = z.object({
+  sessionId: z.string().uuid(),
+  text: z.string().trim().min(1).max(MAX_TURN_CHARS),
+  /** Seconds since the call started, for the transcript timeline. */
+  atSeconds: z
+    .number()
+    .finite()
+    .min(0)
+    .max(24 * 60 * 60)
+    .optional(),
+});
+
+export async function POST(request: NextRequest) {
+  const context = await requireAdmin();
+  if (isDenied(context)) return context.response;
+
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch {
+    return json({ error: "Provide valid JSON." }, 400);
+  }
+
+  const parsed = bodySchema.safeParse(raw);
+  if (!parsed.success) return json({ error: parsed.error.issues[0]?.message ?? "That turn was not valid." }, 400);
+  if (!isUuid(parsed.data.sessionId)) return json({ error: "That call id is not valid." }, 400);
+
+  const { sessionId, text, atSeconds } = parsed.data;
+
+  // The session must be live and belong to this admin. Reading it here rather than
+  // trusting the client also gives us the cap check.
+  const { data: session, error: sessionError } = await context.supabase
+    .from("nextvo_call_sessions")
+    .select("id,status,started_at,ended_at,conversation_id")
+    .eq("id", sessionId)
+    .maybeSingle();
+
+  if (sessionError) return json({ error: "Could not read that call." }, 500);
+  if (!session) return json({ error: "That call does not exist." }, 404);
+
+  const row = session as {
+    status: string;
+    started_at: string;
+    ended_at: string | null;
+    conversation_id: string | null;
+  };
+  if (row.ended_at) return json({ error: "That call has ended." }, 409);
+
+  const elapsed = (Date.now() - new Date(row.started_at).getTime()) / 1000;
+  if (elapsed > MAX_CALL_SECONDS) {
+    await context.supabase.rpc("nextvo_call_end", { p_id: sessionId, p_reason: "timeout" });
+    return json(
+      { error: `This call reached its ${Math.round(MAX_CALL_SECONDS / 60)}-minute limit.`, ended: true },
+      409,
+    );
+  }
+
+  // Record what the owner said, with its honest origin.
+  const ownerTurn = await context.supabase.rpc("nextvo_call_add_turn", {
+    p_session_id: sessionId,
+    p_role: "owner",
+    p_content: text,
+    p_origin: "browser",
+    p_at_seconds: atSeconds ?? null,
+  });
+  if (ownerTurn.error) return json({ error: ownerTurn.error.message }, 409);
+
+  // The answer comes from the same engine as chat — same tools, same permissions, same
+  // memory — because a call is a different channel, not a different assistant.
+  let answer: { text: string; provider: string | null; dataAvailable: boolean; unavailable: string[] };
+  try {
+    answer = await runZenitsuTurn({
+      supabase: context.supabase,
+      message: text,
+      conversationId: row.conversation_id,
+      allowed: new Set<ToolName>([
+        "revenue_summary",
+        "order_status_breakdown",
+        "customer_registrations",
+        "low_stock_products",
+        "top_products",
+        "orders_needing_attention",
+      ]),
+    });
+  } catch (error) {
+    // A failed answer ends the call rather than leaving a half-open session behind.
+    await context.supabase.rpc("nextvo_call_end", { p_id: sessionId, p_reason: "error" });
+    return json({ error: error instanceof Error ? error.message.slice(0, 300) : "Zenitsu could not answer." }, 502);
+  }
+
+  // Zenitsu's own answer is recorded with origin 'server', which only a service-role
+  // connection may set — an admin session deliberately cannot, so a browser can never
+  // claim a transcription it did not produce. If the service client is unavailable the
+  // turn is still recorded, but honestly: as browser-origin text the owner is shown.
+  const serviceClient = getSupabaseAdminClient();
+  const writer = serviceClient ?? context.supabase;
+  const serverOrigin = Boolean(serviceClient);
+
+  await writer.rpc("nextvo_call_add_turn", {
+    p_session_id: sessionId,
+    p_role: "zenitsu",
+    p_content: answer.text.slice(0, 8000),
+    // Computed here, never accepted from the request body.
+    p_origin: serverOrigin ? "server" : "typed",
+    p_at_seconds: atSeconds ?? null,
+  });
+
+  // Audio is generated after the text is safely stored. A TTS failure must not lose the
+  // answer, so it degrades to "no audio, here is the text".
+  const fish = readFishConfig(process.env, voiceForCall());
+  let voice: { generated: boolean; audioBase64?: string; reason?: string } = {
+    generated: false,
+    reason: "No voice is configured.",
+  };
+
+  if (fish?.referenceId) {
+    const spoken = await speak({ text: answer.text, config: fish });
+    voice = spoken.ok
+      ? { generated: true, audioBase64: Buffer.from(spoken.audio).toString("base64") }
+      : { generated: false, reason: spoken.message };
+  }
+
+  return json({
+    reply: answer.text,
+    provider: answer.provider,
+    dataAvailable: answer.dataAvailable,
+    unavailable: answer.unavailable,
+    voice,
+  });
+}

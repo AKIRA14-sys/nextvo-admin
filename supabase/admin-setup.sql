@@ -626,7 +626,7 @@ as $$
 declare v_count integer;
 begin
   if not public.nextvo_is_admin() then raise exception 'Administrator access required' using errcode = '42501'; end if;
-  if p_percent is null or p_percent = 0 or abs(p_percent) > 90 then raise exception 'Enter a price change between -90% and 90%'; end if;
+  if p_percent is null or p_percent = 0 or abs(p_percent) > 90 then raise exception 'Enter a price change between -90%% and 90%%'; end if;
   if coalesce(array_length(p_ids,1),0) = 0 then raise exception 'Select at least one product'; end if;
   if p_round_to is null or p_round_to < 1 then p_round_to := 1; end if;
 

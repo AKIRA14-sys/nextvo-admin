@@ -14,32 +14,67 @@ import { RecentSignupsCard } from "@/components/RecentSignupsCard";
 
 type Order = OrderRow;
 type DailyRevenue = { revenue_date: string; revenue_ngn: number | string };
-function dateFieldValue(date: Date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+/**
+ * Calendar arithmetic in the store's timezone.
+ *
+ * These used the browser's local timezone. In Lagos that happens to agree; opened from
+ * anywhere else — a laptop in London during a trip, a phone set to UTC — "today" shifted
+ * by an hour and the dashboard's day boundaries stopped matching the books. Every helper
+ * below works from the Lagos date string and converts back to an instant explicitly.
+ */
+const LAGOS_OFFSET_MS = 60 * 60 * 1000;
+
+/** The Lagos calendar date (YYYY-MM-DD) for an instant. */
+function lagosDateString(date: Date): string {
+  const shifted = new Date(date.getTime() + LAGOS_OFFSET_MS);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
 }
+
+/** Midnight at the start of a Lagos date string, as an instant. */
+function lagosMidnight(dateString: string): Date {
+  const [year, month, day] = dateString.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, day) - LAGOS_OFFSET_MS);
+}
+
+/** Adds whole days to a Lagos date string, correctly across month and year ends. */
+function addDaysToDateString(dateString: string, days: number): string {
+  const [year, month, day] = dateString.split("-").map(Number);
+  return lagosDateString(new Date(Date.UTC(year, month - 1, day + days, 12)));
+}
+
+/** The value shown in a <input type="date">, in Lagos. */
+function dateFieldValue(date: Date) {
+  return lagosDateString(date);
+}
+
 function rangeBounds(range: string, from: string, to: string) {
   const now = new Date();
+  const today = lagosDateString(now);
   let start: Date;
   let end: Date;
   if (range === "Today") {
-    start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    start = lagosMidnight(today);
     end = now;
   } else if (range === "7 days" || range === "30 days") {
-    const days = range === "7 days" ? 7 : 30;
-    start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1);
+    start = lagosMidnight(addDaysToDateString(today, range === "7 days" ? -6 : -29));
     end = now;
   } else if (range === "This month") {
-    start = new Date(now.getFullYear(), now.getMonth(), 1);
+    start = lagosMidnight(`${today.slice(0, 7)}-01`);
     end = now;
   } else if (range === "Last month") {
-    start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    end = new Date(now.getFullYear(), now.getMonth(), 1);
+    const thisMonth = lagosMidnight(`${today.slice(0, 7)}-01`);
+    const previousMonthString = lagosDateString(new Date(thisMonth.getTime() - 24 * 60 * 60 * 1000)).slice(0, 7);
+    start = lagosMidnight(`${previousMonthString}-01`);
+    end = thisMonth;
   } else {
-    start = new Date(`${from}T00:00:00`);
-    const last = new Date(`${to}T00:00:00`);
-    if (!from || !to || !Number.isFinite(start.getTime()) || !Number.isFinite(last.getTime()) || last < start)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
       throw new Error("Choose a valid custom date range.");
-    end = new Date(last.getFullYear(), last.getMonth(), last.getDate() + 1);
+    }
+    start = lagosMidnight(from);
+    end = lagosMidnight(addDaysToDateString(to, 1));
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end < start) {
+      throw new Error("Choose a valid custom date range.");
+    }
   }
   return { start, end };
 }
@@ -163,21 +198,32 @@ export default function DashboardPage() {
         verifiedByDay.error,
       ].filter(Boolean);
       if (failures.length) throw failures[0];
+      // Buckets are keyed by the Lagos date the database grouped on, then labelled for
+      // display. Parsing a bare date with `new Date(...)` treats it as UTC midnight and
+      // can render as the day before once the browser applies its own offset.
       const dailyRows = (verifiedByDay.data || []) as DailyRevenue[];
-      const chartStart = new Date(start.getFullYear(), start.getMonth(), start.getDate());
-      const chartEnd = new Date(end.getFullYear(), end.getMonth(), end.getDate());
-      const chartDays = Math.min(90, Math.max(1, Math.ceil((chartEnd.getTime() - chartStart.getTime()) / 86400000)));
-      const buckets = new Map<string, number>();
-      for (let i = 0; i < chartDays; i++) {
-        const day = new Date(chartStart.getFullYear(), chartStart.getMonth(), chartStart.getDate() + i);
-        buckets.set(day.toLocaleDateString("en-GB", { day: "2-digit", month: "short" }), 0);
-      }
-      dailyRows.forEach((o) => {
-        const label = new Date(`${o.revenue_date}T00:00:00`).toLocaleDateString("en-GB", {
+      const firstDay = lagosDateString(start);
+      const lastDay = lagosDateString(new Date(end.getTime() - 1));
+      const chartDays = Math.min(
+        90,
+        Math.max(1, Math.round((lagosMidnight(lastDay).getTime() - lagosMidnight(firstDay).getTime()) / 86400000) + 1),
+      );
+      const label = (dateString: string) => {
+        const [year, month, day] = dateString.split("-").map(Number);
+        return new Date(Date.UTC(year, month - 1, day)).toLocaleDateString("en-GB", {
           day: "2-digit",
           month: "short",
+          timeZone: "UTC",
         });
-        if (buckets.has(label)) buckets.set(label, Number(o.revenue_ngn || 0));
+      };
+      const buckets = new Map<string, number>();
+      for (let i = 0; i < chartDays; i += 1) {
+        buckets.set(label(addDaysToDateString(firstDay, i)), 0);
+      }
+      dailyRows.forEach((o) => {
+        const dateString = String(o.revenue_date).slice(0, 10);
+        const bucketLabel = label(dateString);
+        if (buckets.has(bucketLabel)) buckets.set(bucketLabel, Number(o.revenue_ngn || 0));
       });
       setTrend(Array.from(buckets, ([date, revenue]) => ({ date, revenue })));
       setMetrics({

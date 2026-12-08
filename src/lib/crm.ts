@@ -38,7 +38,13 @@ export function parseLocalDateTime(input: string | null | undefined, now = new D
   return date.getTime() < now.getTime() ? null : date;
 }
 
-/** Formats a Date for the value of an <input type="datetime-local"> in local time. */
+/**
+ * Formats a Date for an <input type="datetime-local"> value, in the operator's own clock.
+ *
+ * This one is deliberately local: the input round-trips through `parseLocalDateTime`, so
+ * display and edit agree with each other. It is a data-entry convenience, not a report —
+ * every figure and label elsewhere uses Africa/Lagos.
+ */
 export function toLocalInputValue(date: Date | null): string {
   if (!date || Number.isNaN(date.getTime())) return "";
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -47,14 +53,31 @@ export function toLocalInputValue(date: Date | null): string {
   )}`;
 }
 
-export function startOfDay(date: Date): Date {
-  const copy = new Date(date);
-  copy.setHours(0, 0, 0, 0);
-  return copy;
+/**
+ * Day boundaries for follow-ups, in the store's timezone rather than the browser's.
+ *
+ * `setHours(0,0,0,0)` uses the operator's local clock. An admin checking orders from
+ * London late in the evening is an hour behind Lagos, so at 23:30 UTC Lagos has already
+ * rolled over to tomorrow while the browser still says today — and a follow-up due
+ * "today" silently reads as still upcoming. These helpers take the Lagos calendar day,
+ * which is the day the shop and its customers actually live in.
+ */
+const LAGOS_OFFSET_MS = 60 * 60 * 1000;
+
+/** The Lagos calendar day (YYYY-MM-DD) an instant falls in. */
+export function lagosDayKey(date: Date): string {
+  return new Date(date.getTime() + LAGOS_OFFSET_MS).toISOString().slice(0, 10);
 }
 
+/** Midnight at the start of the Lagos day containing `date`, as an instant. */
+export function startOfDay(date: Date): Date {
+  const key = lagosDayKey(date);
+  return new Date(Date.parse(`${key}T00:00:00Z`) - LAGOS_OFFSET_MS);
+}
+
+/** True when two instants fall on the same Lagos calendar day. */
 export function isSameDay(a: Date, b: Date): boolean {
-  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  return lagosDayKey(a) === lagosDayKey(b);
 }
 
 export function followUpState(followUpAt: string | Date | null | undefined, now = new Date()): FollowUpState {
@@ -73,7 +96,9 @@ export function followUpRank(state: FollowUpState): number {
 export function describeFollowUp(state: FollowUpState, followUpAt: string | Date | null | undefined): string {
   const date = followUpAt ? (followUpAt instanceof Date ? followUpAt : new Date(followUpAt)) : null;
   const when =
-    date && !Number.isNaN(date.getTime()) ? date.toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "";
+    date && !Number.isNaN(date.getTime())
+      ? date.toLocaleDateString("en-NG", { day: "numeric", month: "short", timeZone: "Africa/Lagos" })
+      : "";
   switch (state) {
     case "overdue":
       return `Follow up overdue (${when})`;

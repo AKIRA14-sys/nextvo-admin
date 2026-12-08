@@ -19,6 +19,7 @@ import {
   LogOut,
   Menu,
   Package,
+  Phone,
   Plus,
   Settings,
   ShieldCheck,
@@ -49,6 +50,7 @@ const nav = [
   { label: "Customer Reviews", href: "/reviews", icon: Star, group: "MANAGE" },
   { label: "Store Settings", href: "/settings", icon: Settings, group: "MANAGE" },
   { label: "Zenitsu", href: "/zenitsu", icon: Bot, group: "MANAGE" },
+  { label: "Call Zenitsu", href: "/zenitsu/call", icon: Phone, group: "MANAGE" },
   { label: "Approvals", href: "/approvals", icon: ClipboardCheck, group: "MANAGE" },
   { label: "Admin Account", href: "/account", icon: ShieldCheck, group: "MANAGE" },
 ];

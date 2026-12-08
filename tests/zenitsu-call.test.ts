@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  CALL_DISCLOSURES,
+  CALL_TRANSPORT_NOTE,
+  MAX_CALL_SECONDS,
+  MAX_TURN_CHARS,
+  speechRecognitionFeature,
+  voiceForCall,
+} from "../src/lib/server/zenitsu/call";
+
+/**
+ * STEP 6 — calling.
+ *
+ * The brief asks for a real-time call experience. What this project can honestly provide
+ * is a voice call whose microphone and speaker live in the page, with the transcript
+ * stored and labelled. These tests pin the parts that must not be fudged: the limits, the
+ * disclosures the UI is required to show, and the fact that no surface claims audio was
+ * verified when it was produced by a browser recogniser.
+ */
+
+const callPage = () =>
+  readFileSync(join(process.cwd(), "src", "app", "(admin)", "zenitsu", "call", "page.tsx"), "utf8");
+const turnRoute = () =>
+  readFileSync(join(process.cwd(), "src", "app", "api", "zenitsu", "call", "turn", "route.ts"), "utf8");
+const sessionRoute = () =>
+  readFileSync(join(process.cwd(), "src", "app", "api", "zenitsu", "call", "route.ts"), "utf8");
+
+// -------------------------------------------------------------------------------------
+// Limits
+// -------------------------------------------------------------------------------------
+
+test("a call is bounded so an abandoned tab cannot bill turns forever", () => {
+  assert.ok(MAX_CALL_SECONDS > 0);
+  assert.ok(MAX_CALL_SECONDS <= 60 * 60, "an hour is already generous for a voice session");
+  assert.match(callPage(), /MAX_CALL_SECONDS/, "the page enforces the same number as the server");
+});
+
+test("a spoken turn is shorter than a written one, because it is heard", () => {
+  assert.ok(MAX_TURN_CHARS > 0 && MAX_TURN_CHARS <= 1500);
+  assert.ok(MAX_TURN_CHARS < 1500, "the chat limit would be nearly two minutes of speech");
+});
+
+test("the turn route and the page agree on the limit", () => {
+  assert.match(turnRoute(), /MAX_TURN_CHARS/);
+  assert.match(turnRoute(), /MAX_CALL_SECONDS/);
+});
+
+// -------------------------------------------------------------------------------------
+// Honesty about the audio path
+// -------------------------------------------------------------------------------------
+
+test("the transport note says where the audio is processed", () => {
+  assert.match(CALL_TRANSPORT_NOTE, /browser/i);
+  assert.match(CALL_TRANSPORT_NOTE, /not independently verified|not by a server/i);
+  // It must not claim server-side transcription, because there is none.
+  assert.ok(!/server-side transcription is used/i.test(CALL_TRANSPORT_NOTE));
+});
+
+test("the page shows the transport note, not just holds it", () => {
+  assert.match(callPage(), /CALL_TRANSPORT_NOTE/);
+});
+
+test("the disclosures cover microphone use, transcript storage and permissions", () => {
+  const joined = CALL_DISCLOSURES.join(" ");
+  assert.match(joined, /microphone/i);
+  assert.match(joined, /transcribed in your browser/i);
+  assert.match(joined, /cannot spend money/i);
+  assert.match(callPage(), /CALL_DISCLOSURES/, "and the page renders them before the call");
+});
+
+test("no surface claims the transcript was verified server-side", () => {
+  const page = callPage();
+  // The page may say "not ... verified"; it must not claim verification.
+  assert.ok(!/transcript (is|was) verified/i.test(page));
+  // The footer explains that origin is recorded. Match on collapsed whitespace so JSX
+  // line-wrapping cannot make a true statement look absent.
+  const flat = page.replace(/\s+/g, " ");
+  assert.match(flat, /stored with their origin/i);
+  assert.match(flat, /never presented as server-verified/i);
+});
+
+// -------------------------------------------------------------------------------------
+// Voice configuration is never guessed
+// -------------------------------------------------------------------------------------
+
+test("no voice id means no voice, rather than a default", () => {
+  assert.equal(voiceForCall({}), undefined);
+  assert.equal(voiceForCall({ FISH_VOICE_ID_ZENITSU: "   " }), undefined);
+  assert.equal(voiceForCall({ FISH_VOICE_ID_ZENITSU: "abc123" }), "abc123");
+});
+
+test("the turn route degrades to text rather than losing the answer", () => {
+  const source = turnRoute();
+  // Audio is generated after the text is stored, and a TTS failure is reported in the
+  // response instead of thrown.
+  const storeAt = source.indexOf('p_role: "zenitsu"');
+  const speakAt = source.indexOf("await speak(");
+  assert.ok(storeAt !== -1 && speakAt !== -1);
+  assert.ok(storeAt < speakAt, "the answer is stored before audio is attempted");
+  assert.match(source, /generated: false/, "and the absence of audio is stated");
+});
+
+// -------------------------------------------------------------------------------------
+// The transcript origin rule
+// -------------------------------------------------------------------------------------
+
+test("only the server sets a server origin", () => {
+  const source = turnRoute();
+  assert.match(source, /p_origin: serverOrigin \? "server" : "typed"/);
+  // And the origin is computed, never read from the request body.
+  assert.ok(!/p_origin:\s*parsed\.data\./.test(source), "origin must never come from the client");
+});
+
+test("the owner's speech is recorded as browser origin", () => {
+  assert.match(turnRoute(), /p_origin: "browser"/);
+});
+
+test("a call runs the same engine as chat, with the same tools", () => {
+  const source = turnRoute();
+  assert.match(source, /runZenitsuTurn/, "a call is a channel, not a different assistant");
+  // Read-only tools only: a call must not be able to request an approval it then approves.
+  assert.match(source, /"revenue_summary"/);
+  assert.ok(!/request_approval/.test(source), "a voice call must not be able to raise approvals");
+});
+
+// -------------------------------------------------------------------------------------
+// The page's failure states are real states
+// -------------------------------------------------------------------------------------
+
+test("a browser without speech recognition is told so, and can still type", () => {
+  const page = callPage();
+  assert.match(page, /speechSupport === "no"/);
+  assert.match(page, /no speech recognition/i);
+  assert.match(page, /Type instead/);
+});
+
+test("a refused microphone is surfaced, not silently dead", () => {
+  // Stage 7 replaced the single `micDenied` boolean with a classified failure, because
+  // "refused", "no device" and "in use elsewhere" need different advice. The requirement
+  // here is unchanged: the situation must be visible.
+  const page = callPage();
+  assert.match(page, /micFailure/);
+  assert.match(page, /micPermission/);
+  assert.match(page, /getUserMedia/, "permission is requested explicitly");
+});
+
+test("leaving the page closes the session", () => {
+  const page = callPage();
+  // A session left open is a session that keeps billing.
+  assert.match(page, /keepalive: true/);
+  assert.match(page, /reason: "network"/);
+});
+
+test("the session routes are admin-only", () => {
+  assert.match(sessionRoute(), /requireAdmin/);
+  assert.match(turnRoute(), /requireAdmin/);
+});
+
+test("feature detection is done at runtime, not assumed", () => {
+  // Server-side there is no window, so the helper must say so rather than throw.
+  assert.equal(speechRecognitionFeature(), null);
+});

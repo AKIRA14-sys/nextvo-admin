@@ -3,6 +3,12 @@ import { DEFAULT_LOW_STOCK_THRESHOLD, lowStockThresholdFromRows } from "@/lib/st
 import { getSupabaseAdminClient } from "@/lib/supabase/admin";
 import { readWhatsAppConfig, sendWhatsAppMessage } from "@/lib/server/whatsapp";
 import { buildDigestMessage, type StockRow } from "@/lib/server/stock-digest";
+import {
+  buildDedupKey,
+  checkNotificationGate,
+  outcomeToStatus,
+  recordNotificationOutcome,
+} from "@/lib/server/zenitsu/notifications";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -62,7 +68,35 @@ export async function GET(request: NextRequest) {
   // The digest goes to the operator's own WhatsApp, configured separately from the
   // customer-facing number so alerts never land in a customer chat.
   const config = readWhatsAppConfig();
+
+  // Nothing at all to report: sending "no low stock" every morning trains the owner to
+  // ignore the channel. The day's silence is the message.
+  if (rows.length === 0) {
+    return json({ ok: true, threshold, count: 0, delivery: "nothing-to-send" });
+  }
+
+  // The rules are applied before the send. A retried cron produces the same digest, the
+  // same dedup key, and is therefore a no-op rather than a second WhatsApp.
+  const dedupKey = buildDedupKey("low_stock_digest", message, { threshold, count: rows.length });
+  const gate = await checkNotificationGate(admin, { kind: "low_stock_digest", dedupKey });
+  if (!gate.allowed) {
+    return json({
+      ok: true,
+      threshold,
+      count: rows.length,
+      delivery: "suppressed",
+      suppressed_because: gate.reason,
+      detail: gate.explanation,
+    });
+  }
+
   const outcome = await sendWhatsAppMessage(config, process.env.LOW_STOCK_ALERT_PHONE, message);
+  await recordNotificationOutcome(admin, {
+    kind: "low_stock_digest",
+    dedupKey,
+    status: outcomeToStatus(outcome.status),
+    detail: outcome.status === "sent" ? `count=${rows.length}` : outcome.reason,
+  });
 
   return json({
     ok: true,

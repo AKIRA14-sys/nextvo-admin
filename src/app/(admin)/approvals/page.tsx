@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Check, Clock, Loader2, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, Clock, Loader2, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { useToast } from "@/components/Toast";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
@@ -35,6 +35,9 @@ type Approval = {
   decision_note: string | null;
   executed_at: string | null;
   execution_result: string | null;
+  /** From nextvo_zenitsu_action_registry: how this action is meant to be carried out. */
+  execution_mode?: "automatic" | "manual" | "unregistered";
+  description?: string;
 };
 
 /** Plain-language names, because `change_payment_settings` is not english. */
@@ -70,6 +73,12 @@ export default function ApprovalsPage() {
   const [error, setError] = useState("");
   const [missingSetup, setMissingSetup] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  /** The row being marked done, and what the owner typed. */
+  const [executing, setExecuting] = useState<string | null>(null);
+  const [executionNote, setExecutionNote] = useState("");
+  const [registry, setRegistry] = useState<Record<string, { execution_mode: string; description: string }>>({});
+  /** Requests past this age are offered for expiry rather than left to rot. */
+  const [sweeping, setSweeping] = useState(false);
   const toast = useToast();
 
   const load = useCallback(async (status: Status) => {
@@ -104,6 +113,17 @@ export default function ApprovalsPage() {
       }
       setMissingSetup(false);
       setRows((data ?? []) as Approval[]);
+
+      // Which actions have code behind them. Best-effort: if this table is missing the
+      // page still works, every card simply says "not registered".
+      const reg = await supabase.from("nextvo_zenitsu_action_registry").select("action,execution_mode,description");
+      if (!reg.error && reg.data) {
+        const map: Record<string, { execution_mode: string; description: string }> = {};
+        for (const entry of reg.data as Array<{ action: string; execution_mode: string; description: string }>) {
+          map[entry.action] = { execution_mode: entry.execution_mode, description: entry.description };
+        }
+        setRegistry(map);
+      }
     } catch (caught) {
       setError(`${safeError(caught)} Apply ${MIGRATION} to enable the approval queue.`);
     } finally {
@@ -151,6 +171,61 @@ export default function ApprovalsPage() {
     }
   }
 
+  /**
+   * Records that an approved action was carried out.
+   *
+   * Goes through the API rather than a direct update because there is no UPDATE grant on
+   * the approvals table — deliberately. The definer function behind the route checks the
+   * caller is an admin, that the request is approved, and that it has not already been
+   * recorded.
+   */
+  async function markExecuted(row: Approval) {
+    const note = executionNote.trim();
+    if (!note) {
+      toast.show("Record what you did, so there is a record of it.", "error");
+      return;
+    }
+    setBusy(row.id);
+    try {
+      const response = await fetch(`/api/zenitsu/approvals/${row.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ result: note }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as { error?: string };
+      if (!response.ok) throw new Error(payload.error ?? "Could not record that.");
+      toast.show("Recorded. Nothing was performed by the system.");
+      setExecuting(null);
+      setExecutionNote("");
+      await load(tab);
+    } catch (caught) {
+      toast.show(safeError(caught), "error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** Marks stale pending requests expired. Nothing is deleted. */
+  async function expireStale() {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return;
+    if (!window.confirm("Mark requests older than 14 days as expired? Nothing is deleted.")) return;
+    setSweeping(true);
+    try {
+      const { data, error: sweepError } = await supabase.rpc("nextvo_zenitsu_expire_approvals", {
+        p_older_than_days: 14,
+      });
+      if (sweepError) throw sweepError;
+      const count = Number(data ?? 0);
+      toast.show(count === 0 ? "Nothing was older than 14 days." : `${count} request(s) marked expired.`);
+      await load(tab);
+    } catch (caught) {
+      toast.show(safeError(caught), "error");
+    } finally {
+      setSweeping(false);
+    }
+  }
+
   const pendingCount = tab === "pending" ? rows.length : null;
 
   return (
@@ -164,9 +239,14 @@ export default function ApprovalsPage() {
             published until you decide it.
           </p>
         </div>
-        <button className="button" onClick={() => void load(tab)} disabled={loading}>
-          <RefreshCw size={16} className={loading ? "spin" : ""} /> Refresh
-        </button>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button className="button" onClick={() => void expireStale()} disabled={sweeping}>
+            {sweeping ? <Loader2 size={16} className="spin" /> : <Clock size={16} />} Expire stale
+          </button>
+          <button className="button" onClick={() => void load(tab)} disabled={loading}>
+            <RefreshCw size={16} className={loading ? "spin" : ""} /> Refresh
+          </button>
+        </div>
       </div>
 
       <div className="pill-row" style={{ marginBottom: 16 }}>
@@ -239,11 +319,22 @@ export default function ApprovalsPage() {
                   )}
                   {row.status === "approved" && !row.executed_at && (
                     <p style={{ margin: "8px 0 0", fontSize: 12.5, color: "#f0b443" }}>
-                      Approved, but not yet carried out.
+                      {registry[row.action]?.execution_mode === "automatic"
+                        ? "Approved. The system has not carried this out yet."
+                        : "Approved, but not yet carried out. Perform it outside this system, then record it below."}
                     </p>
                   )}
-                  {row.execution_result && (
-                    <p style={{ margin: "6px 0 0", fontSize: 12.5, opacity: 0.75 }}>{row.execution_result}</p>
+                  {registry[row.action]?.execution_mode === "unregistered" || (!registry[row.action] && !loading) ? (
+                    <p style={{ margin: "6px 0 0", fontSize: 12.5, opacity: 0.7 }}>
+                      This action has no executor registered, so it cannot be carried out from here.
+                    </p>
+                  ) : null}
+                  {row.executed_at && (
+                    <p style={{ margin: "6px 0 0", fontSize: 12.5, opacity: 0.85 }}>
+                      <CheckCircle2 size={13} style={{ verticalAlign: "-2px" }} /> Carried out{" "}
+                      {formatLagos(new Date(row.executed_at))}
+                      {row.execution_result ? `: ${row.execution_result}` : ""}
+                    </p>
                   )}
                 </div>
 
@@ -257,6 +348,49 @@ export default function ApprovalsPage() {
                     </button>
                   </div>
                 )}
+
+                {row.status === "approved" &&
+                  !row.executed_at &&
+                  registry[row.action]?.execution_mode !== "automatic" && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 240 }}>
+                      {executing === row.id ? (
+                        <>
+                          <textarea
+                            className="input"
+                            rows={2}
+                            maxLength={2000}
+                            placeholder="What did you do? e.g. Paid supplier invoice #2214 by transfer."
+                            value={executionNote}
+                            onChange={(event) => setExecutionNote(event.target.value)}
+                            aria-label="What was done"
+                          />
+                          <div style={{ display: "flex", gap: 8 }}>
+                            <button
+                              className="button primary"
+                              onClick={() => void markExecuted(row)}
+                              disabled={busy !== null || !executionNote.trim()}
+                            >
+                              {busy === row.id ? <Loader2 size={16} className="spin" /> : <CheckCircle2 size={16} />}{" "}
+                              Record
+                            </button>
+                            <button
+                              className="button"
+                              onClick={() => {
+                                setExecuting(null);
+                                setExecutionNote("");
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <button className="button" onClick={() => setExecuting(row.id)} disabled={busy !== null}>
+                          <CheckCircle2 size={16} /> Record that this was carried out
+                        </button>
+                      )}
+                    </div>
+                  )}
               </div>
             </section>
           ))}

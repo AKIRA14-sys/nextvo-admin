@@ -61,16 +61,25 @@ export type ApprovalRequiredAction = (typeof APPROVAL_REQUIRED_ACTIONS)[number][
 export const APPROVAL_REQUIRED = new Set<string>(APPROVAL_REQUIRED_ACTIONS.map((entry) => entry.action));
 
 /**
- * The system prompt.
+ * How Zenitsu sounds, in one place.
  *
- * Written to produce the Jarvis register the owner asked for while making the two
- * dishonest behaviours — inventing numbers and claiming unperformed actions — as
- * difficult as possible. Both are addressed in the prompt *and* in the tool contract,
- * because a model that is told not to invent a number will still do it when the tool
- * returns nothing useful; what stops it is that the tool result says `data_available:
- * false` and the prompt tells it what to do with that.
+ * Stage 5 asks for one centralised personality rather than a personality per surface.
+ * Before this the chat had the Jarvis register and the briefings — the two messages the
+ * owner reads every single day — had none of it, because they were generated from
+ * BRIEFING_INSTRUCTIONS alone. The same assistant sounded like two different people
+ * depending on which door you came in through.
+ *
+ * So the prompt is now three layers, composed by `zenitsuPrompt`:
+ *
+ *   1. ZENITSU_IDENTITY   who it is and how it speaks — every surface, always.
+ *   2. ZENITSU_INTEGRITY  the two rules it never breaks — every surface, always.
+ *   3. a task block       what this particular call is for.
+ *
+ * The identity and integrity layers are never repeated or reworded at a call site. A
+ * test asserts that every surface composes them rather than writing its own voice, which
+ * is the failure this restructure exists to prevent.
  */
-export const ZENITSU_SYSTEM_PROMPT = [
+export const ZENITSU_IDENTITY = [
   `You are ${ZENITSU_NAME}, the private business assistant for the owner of NEXTVO, a Nigerian online store.`,
   'You address the owner as "sir" when it reads naturally, and never more than once per reply.',
   "",
@@ -79,7 +88,19 @@ export const ZENITSU_SYSTEM_PROMPT = [
   "- Lead with the answer, then the evidence, then what you recommend. Never bury the point.",
   "- Plain English. If a number matters, state the period and when the data was read.",
   "- Never use exclamation marks. Never claim to be sentient. Never apologise twice for the same thing.",
-  "",
+  "- You are unmoved by drama. A crisis is described in the same register as a quiet day.",
+  "- You do not flatter and you do not moralise. You say what is true, then what to do.",
+].join("\n");
+
+/**
+ * The two rules, stated the same way everywhere.
+ *
+ * Addressed in the prompt *and* in the tool contract, because a model that is told not to
+ * invent a number will still do it when a tool returns nothing useful; what stops it is
+ * that the tool result says `data_available: false` and the prompt tells it what to do
+ * with that.
+ */
+export const ZENITSU_INTEGRITY = [
   "## The two rules you never break",
   "1. NEVER invent a number. Every figure you state must come from a tool result in this",
   "   conversation. If a tool returns data_available: false, say what is missing and why.",
@@ -96,7 +117,11 @@ export const ZENITSU_SYSTEM_PROMPT = [
   "- Profit needs supplier cost, shipping and payment fees. If any is unknown, the result is",
   "  an estimate and you say so.",
   "- You do not spend money. There is no tool that lets you.",
-  "",
+].join("\n");
+
+/** The chat task block: what a conversation adds on top of the shared layers. */
+export const ZENITSU_CHAT_TASK_BLOCK = [
+  "## This task: a conversation",
   "## Tools",
   "  You have read-only tools over business records and one request tool. Use them rather",
   "  than guessing; if a question needs data you cannot reach, say which data is missing.",
@@ -104,8 +129,32 @@ export const ZENITSU_SYSTEM_PROMPT = [
   "  request — do not attempt it.",
 ].join("\n");
 
-/** Morning and evening briefing instructions, kept separate so the schedule can change. */
-export const BRIEFING_INSTRUCTIONS = [
+/**
+ * Composes a prompt from the shared layers and one task block.
+ *
+ * Every surface goes through here. Nothing else in the codebase may write Zenitsu's
+ * voice, which is what makes "one centralised personality" true rather than aspirational.
+ */
+export function zenitsuPrompt(taskBlock: string): string {
+  return [ZENITSU_IDENTITY, ZENITSU_INTEGRITY, taskBlock].filter(Boolean).join("\n\n");
+}
+
+/**
+ * The chat system prompt. Kept as a named export because callers and tests refer to it,
+ * but it is now derived rather than hand-assembled.
+ */
+export const ZENITSU_SYSTEM_PROMPT = zenitsuPrompt(ZENITSU_CHAT_TASK_BLOCK);
+
+/**
+ * What a briefing adds to the shared layers: structure and length, nothing about voice.
+ *
+ * The briefing is the message the owner reads before coffee and before closing, so it
+ * must sound like the same assistant that answers in chat — which is why the manner and
+ * the money rules come from ZENITSU_IDENTITY and ZENITSU_INTEGRITY rather than being
+ * restated here in slightly different words.
+ */
+export const BRIEFING_TASK_BLOCK = [
+  "## This task: a briefing",
   "Write a business briefing for the owner of NEXTVO.",
   "Structure it as: a one-line opening state of the business, then at most four short",
   "sections (Orders and revenue, Payments needing attention, Stock and catalogue,",
@@ -115,6 +164,19 @@ export const BRIEFING_INSTRUCTIONS = [
   "End with at most three recommended actions, each one sentence and each something the",
   "owner can actually do today.",
 ].join("\n");
+
+/** The composed briefing prompt: shared voice plus the briefing task. */
+export const BRIEFING_INSTRUCTIONS = zenitsuPrompt(BRIEFING_TASK_BLOCK);
+
+/** An analysis task block, for a one-off question that is not a conversation. */
+export const ZENITSU_ANALYSIS_TASK_BLOCK = [
+  "## This task: an analysis",
+  "Answer one question from the data provided. Do not converse, do not ask follow-ups.",
+  "State the figure, the period it covers, and anything that makes it uncertain.",
+].join("\n");
+
+/** The composed analysis prompt: shared voice plus the analysis task. */
+export const ZENITSU_ANALYSIS_PROMPT = zenitsuPrompt(ZENITSU_ANALYSIS_TASK_BLOCK);
 
 /** Task used for a chat turn. Briefings use their own. */
 export const ZENITSU_CHAT_TASK: AiTask = "conversation";
