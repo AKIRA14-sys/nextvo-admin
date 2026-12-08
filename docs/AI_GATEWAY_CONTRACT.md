@@ -1,6 +1,6 @@
 # NEXTVO AI Gateway — integration contract
 
-**Version:** 1.1.0
+**Version:** 1.2.0
 **Status:** Gateway core implemented and tested. Zenitsu's admin chat endpoint is built
 (**admin-only, not for the storefront**). HTTP endpoints for Nezuko are **not yet
 deployed** — see §8.
@@ -219,6 +219,7 @@ by every one of them:
 ```
 POST /api/products/ai-draft      admin session required   product copy
 POST /api/zenitsu/chat           admin session required   owner's assistant, tool-using
+GET  /api/cron/briefing          CRON_SECRET bearer only  scheduled briefing, no session
 ```
 
 **Planned for Phase 2, not yet built.** The storefront agent should not integrate against
@@ -276,7 +277,8 @@ fields do not require a version bump, and clients must ignore unknown fields.
 
 ## 10. Changelog
 
-| Version | Change                                                                                                                                                      |
-| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1.1.0   | Zenitsu admin chat endpoint documented as live. Storage schema for conversations, approvals and AI usage added. No change to the request or response shape. |
-| 1.0.0   | First published. Gateway core, provider order, failure classes, environment variables.                                                                      |
+| Version | Change                                                                                                                                                                                    |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1.2.0   | Morning and evening briefing cron documented. Reports the previous Lagos day (morning) or the day in progress (evening). Every briefing states its period and the time its data was read. |
+| 1.1.0   | Zenitsu admin chat endpoint documented as live. Storage schema for conversations, approvals and AI usage added. No change to the request or response shape.                               |
+| 1.0.0   | First published. Gateway core, provider order, failure classes, environment variables.                                                                                                    |

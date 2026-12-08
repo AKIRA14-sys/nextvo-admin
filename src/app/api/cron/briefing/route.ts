@@ -1,0 +1,115 @@
+import { NextResponse, type NextRequest } from "next/server";
+import { generateBriefing, briefingAsText, type BriefingKind } from "@/lib/server/zenitsu/briefing";
+import { supabaseSink } from "@/lib/server/ai/usage";
+import { readWhatsAppConfig, sendWhatsAppMessage } from "@/lib/server/whatsapp";
+import { getSupabaseAdminClient } from "@/lib/supabase/admin";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+/**
+ * Morning and evening briefings, triggered by the Vercel crons in vercel.json.
+ *
+ * One route, two schedules, because the two briefings differ only in which window they
+ * report and how they address the owner. Duplicating the route would have meant two
+ * places to keep the auth check and the delivery logic correct.
+ *
+ * Same security posture as the low-stock digest it sits beside:
+ *
+ * - Vercel signs cron requests with `Authorization: Bearer $CRON_SECRET`. An unset secret
+ *   means the route refuses to run, rather than running open. A public endpoint that
+ *   spends AI budget and sends WhatsApp messages is an abuse vector.
+ * - It uses the service-role client because no admin is signed in at 07:00. That is the
+ *   one place in Zenitsu where a session is not available, so it is the one place the
+ *   service key appears, and it is never sent anywhere but Supabase.
+ *
+ * `?kind=morning|evening` selects the briefing. Anything else is refused rather than
+ * guessed, so a typo in vercel.json surfaces as a 400 in the cron log instead of
+ * silently sending the wrong briefing twice a day.
+ *
+ * Note on the schedule: Vercel crons run in UTC, and Lagos is UTC+1 with no DST. So
+ * "0 6 * * *" is 07:00 in Lagos and "0 19 * * *" is 20:00. Changing the Lagos times means
+ * changing the UTC hours here, not the other way round.
+ */
+
+const noStore = { "Cache-Control": "private, no-store, max-age=0" };
+
+function json(body: unknown, status = 200) {
+  return NextResponse.json(body, { status, headers: noStore });
+}
+
+function readKind(request: NextRequest): BriefingKind | null {
+  const raw = request.nextUrl.searchParams.get("kind")?.trim().toLowerCase();
+  if (raw === "morning" || raw === "evening") return raw;
+  return null;
+}
+
+export async function GET(request: NextRequest) {
+  const cronSecret = process.env.CRON_SECRET?.trim();
+  if (!cronSecret) {
+    return json({ ok: false, error: "CRON_SECRET is not configured; refusing to run unauthenticated." }, 503);
+  }
+  if (request.headers.get("authorization") !== `Bearer ${cronSecret}`) {
+    return json({ ok: false, error: "Unauthorized." }, 401);
+  }
+
+  const kind = readKind(request);
+  if (!kind) {
+    return json({ ok: false, error: "Pass ?kind=morning or ?kind=evening." }, 400);
+  }
+
+  const anyProvider = ["NVIDIA_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"].some((name) =>
+    Boolean(process.env[name]?.trim()),
+  );
+  if (!anyProvider) {
+    return json({ ok: false, kind, error: "No AI provider is configured." }, 503);
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin) return json({ ok: false, kind, error: "SUPABASE_SERVICE_ROLE_KEY is not configured." }, 503);
+
+  const now = new Date();
+  const result = await generateBriefing({
+    context: { supabase: admin, now: () => now },
+    kind,
+    now,
+    // The service-role client still records usage through the same table, so a briefing
+    // counts against the same daily budget as a chat turn.
+    sink: supabaseSink(admin as never),
+  });
+
+  if (!result.ok) {
+    // A failed briefing is not retried here. Retrying inside a cron would multiply the
+    // provider calls that just failed; the budget exists to stop exactly that.
+    console.warn(`[cron] ${kind} briefing failed: ${result.failure} — ${result.message}`);
+    return json(
+      { ok: false, kind, failure: result.failure, error: result.message, unavailable: result.unavailable },
+      502,
+    );
+  }
+
+  const storeName = process.env.NEXT_PUBLIC_STORE_NAME || "NEXTVO";
+  const message = briefingAsText(result, storeName);
+
+  // Delivered to the operator's own WhatsApp, the same channel the stock digest uses.
+  // A briefing with nowhere to go still returns its text, so the cron log carries it.
+  const config = readWhatsAppConfig();
+  const outcome = await sendWhatsAppMessage(
+    config,
+    process.env.BRIEFING_ALERT_PHONE || process.env.LOW_STOCK_ALERT_PHONE,
+    message,
+  );
+
+  return json({
+    ok: true,
+    kind,
+    header: result.header,
+    text: result.text,
+    provider: result.provider,
+    model: result.model,
+    unavailable: result.unavailable,
+    delivery: outcome.status,
+    detail: outcome.status === "failed" || outcome.status === "skipped" ? outcome.reason : undefined,
+  });
+}
