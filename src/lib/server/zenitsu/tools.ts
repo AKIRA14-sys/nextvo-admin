@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { lagosDayRange } from "@/lib/lagos-time";
 
 /**
  * Zenitsu's tool layer.
@@ -32,18 +33,7 @@ export type ToolResult = {
 
 const TZ = "Africa/Lagos";
 
-/** Start of "today" in Lagos, as a UTC instant. Lagos is UTC+1 year-round with no DST. */
-export function lagosDayStart(now: Date = new Date()): Date {
-  // Shift into Lagos local time, take the date, shift back.
-  const lagosNow = new Date(now.getTime() + 60 * 60 * 1000);
-  const localMidnight = Date.UTC(lagosNow.getUTCFullYear(), lagosNow.getUTCMonth(), lagosNow.getUTCDate());
-  return new Date(localMidnight - 60 * 60 * 1000);
-}
-
-export function lagosDayRange(now: Date = new Date()): { start: Date; end: Date } {
-  const start = lagosDayStart(now);
-  return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
-}
+export { lagosDayRange, lagosDayStart } from "@/lib/lagos-time";
 
 function period(start: Date, end: Date) {
   return { start: start.toISOString(), end: end.toISOString(), timezone: TZ };

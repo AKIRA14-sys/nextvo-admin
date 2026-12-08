@@ -313,3 +313,11 @@ test("an unreadable count falls back to the known floor, never to zero-by-defaul
   }
   assert.equal(await sink.countToday("conversation"), 3);
 });
+
+test("formatLagos renders the store's local time, not UTC", async () => {
+  const { formatLagos } = await import("../src/lib/lagos-time");
+  // 09:30 UTC is 10:30 in Lagos.
+  const text = formatLagos(new Date("2026-12-06T09:30:00Z"));
+  assert.match(text, /10:30/);
+  assert.match(text, /2026/);
+});

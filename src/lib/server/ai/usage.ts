@@ -1,4 +1,4 @@
-import { lagosDayStart } from "../zenitsu/tools";
+import { lagosDayStart } from "@/lib/lagos-time";
 import type { AiAttempt, AiTask, CostClass, ProviderId } from "./types";
 
 /**
