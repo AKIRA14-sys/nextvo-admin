@@ -16,7 +16,6 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
-  Trash2,
   Volume2,
   VolumeX,
   X,
