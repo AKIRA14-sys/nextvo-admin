@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { AlertTriangle, ArrowLeft, Loader2, Mic, MicOff, PhoneCall, PhoneOff, Volume2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, History, Loader2, Mic, MicOff, PhoneCall, PhoneOff, Volume2 } from "lucide-react";
 import { CALL_DISCLOSURES, CALL_TRANSPORT_NOTE, MAX_CALL_SECONDS } from "@/lib/server/zenitsu/call";
 import {
   micAdvice,
@@ -355,9 +355,14 @@ export default function CallPage() {
           <h1>Call</h1>
           <p>Speak to Zenitsu. Same assistant, same data, same limits.</p>
         </div>
-        <Link className="button" href="/zenitsu">
-          <ArrowLeft size={16} /> Back to chat
-        </Link>
+        <div style={{ display: "flex", gap: 8 }}>
+          <Link className="button" href="/zenitsu/call/history">
+            <History size={16} /> Past calls
+          </Link>
+          <Link className="button" href="/zenitsu">
+            <ArrowLeft size={16} /> Back to chat
+          </Link>
+        </div>
       </div>
 
       <div className="card" style={{ marginBottom: 16 }}>

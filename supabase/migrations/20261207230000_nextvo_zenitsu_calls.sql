@@ -60,7 +60,12 @@ create policy "nextvo admins own their call sessions" on public.nextvo_call_sess
   with check (public.nextvo_is_admin() and admin_id = auth.uid());
 
 revoke all on public.nextvo_call_sessions from anon;
-grant select, insert, update on public.nextvo_call_sessions to authenticated;
+-- Column-scoped on purpose. A table-wide UPDATE grant would let a signed-in client rewrite
+-- started_at, admin_id or status — which is to say, falsify the record of when a call
+-- happened, who made it and whether it completed. Only the human-authored note is
+-- writable; everything else moves through the definer functions, which set them.
+grant select on public.nextvo_call_sessions to authenticated;
+grant update (note) on public.nextvo_call_sessions to authenticated;
 
 -- -------------------------------------------------------------------------------------
 -- Turns
