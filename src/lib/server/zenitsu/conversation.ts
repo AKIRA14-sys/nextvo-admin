@@ -218,3 +218,69 @@ export async function converse(options: ConversationOptions): Promise<Conversati
     toolResults,
   };
 }
+
+/**
+ * A whole answer for one input, with history and memory loaded here rather than by the
+ * caller.
+ *
+ * This exists so the call route does not reimplement "load the recent turns, load the
+ * memories, run the loop" — a second copy of that assembly is how a channel quietly ends
+ * up with a different assistant. It is deliberately the same engine as chat: same prompt,
+ * same tools, same permission set. A call is a different way in, not a different Zenitsu.
+ *
+ * Returns a flattened answer. Failures are returned as text rather than thrown, because
+ * on a call the owner is listening: an exception would reach them as silence.
+ */
+export async function runZenitsuTurn(options: {
+  supabase: SupabaseClient;
+  message: string;
+  conversationId?: string | null;
+  allowed?: ReadonlySet<ToolName>;
+  gateway?: GatewayOptions;
+  now?: () => Date;
+}): Promise<{ text: string; provider: string | null; dataAvailable: boolean; unavailable: string[] }> {
+  const { loadRecentTurns } = await import("./history");
+  const { loadMemories, memoryPromptBlock } = await import("./memory");
+
+  const unavailable: string[] = [];
+
+  let history: ConversationTurn[] = [];
+  if (options.conversationId) {
+    try {
+      history = await loadRecentTurns(options.supabase, options.conversationId, HISTORY_TURN_LIMIT);
+    } catch {
+      // History failing must not fail the answer: the owner asked a question and the
+      // recent transcript is a convenience, not the evidence.
+      unavailable.push("recent conversation history");
+    }
+  }
+
+  let memoryBlock = "";
+  try {
+    const memories = await loadMemories(options.supabase);
+    memoryBlock = memoryPromptBlock(memories);
+  } catch {
+    unavailable.push("stored memories");
+  }
+
+  const result = await converse({
+    supabase: options.supabase,
+    message: options.message,
+    history,
+    memoryBlock,
+    gateway: options.gateway,
+    now: options.now,
+  });
+
+  if (!result.ok) {
+    return { text: result.message, provider: null, dataAvailable: false, unavailable };
+  }
+
+  const failedReads = result.toolResults.filter((entry) => !entry.data_available).map((entry) => entry.tool);
+  return {
+    text: result.reply,
+    provider: result.provider ?? null,
+    dataAvailable: failedReads.length === 0,
+    unavailable: [...unavailable, ...failedReads],
+  };
+}
