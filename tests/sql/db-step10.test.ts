@@ -28,9 +28,16 @@ before(async () => {
   // same kind). These tests dispatch a dozen calls inside a second, so the gap would mask
   // every behaviour after the first. Stage 4 already proves the gap; the dedicated test
   // below restores it and proves it applies here too.
+  // Quiet hours are disabled for the suite by setting start = end, which the schema
+  // documents as "no window". Without this the suite is time-dependent: it passes at 15:00
+  // Lagos and fails at 23:00, because the gate is correctly refusing to ring inside
+  // 22:00-07:00. A test that depends on the wall clock is a test that will fail at 3am for
+  // whoever runs CI. The dedicated test below restores the window and proves it applies.
   await h.raw(
     `update public.nextvo_notification_rules
-     set min_minutes_between = 0, max_per_day = 500 where kind = 'product_published'`,
+     set min_minutes_between = 0, max_per_day = 500,
+         quiet_from_hour = 0, quiet_to_hour = 0
+     where kind = 'product_published'`,
   );
   await h.raw(
     `insert into auth.users (id, email) values ($1,'a@nextvo.test'), ($2,'b@nextvo.test'), ($3,'c@nextvo.test')`,
@@ -441,9 +448,9 @@ test("quiet hours suppress the call and say so", async () => {
   assert.equal(result.outcome, "suppressed");
   assert.equal(result.reason, "skipped_quiet");
 
-  // Restore so later tests are not affected.
+  // Restore to "no window" so later tests stay independent of the wall clock.
   await h.raw(
-    "update public.nextvo_notification_rules set quiet_from_hour = 22, quiet_to_hour = 7 where kind = 'product_published'",
+    "update public.nextvo_notification_rules set quiet_from_hour = 0, quiet_to_hour = 0 where kind = 'product_published'",
   );
 });
 
