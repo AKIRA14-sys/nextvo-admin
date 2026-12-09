@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { AlertTriangle, ArrowLeft, History, Loader2, Mic, MicOff, PhoneCall, PhoneOff, Volume2 } from "lucide-react";
 import { CALL_DISCLOSURES, CALL_TRANSPORT_NOTE, MAX_CALL_SECONDS } from "@/lib/server/zenitsu/call";
 import {
@@ -75,6 +76,9 @@ export default function CallPage() {
 
   const recognitionRef = useRef<Recognition | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const searchParams = useSearchParams();
+  const acceptId = searchParams.get("accept");
+
   const startedAtRef = useRef<number>(0);
   const sessionRef = useRef<string | null>(null);
   const endedRef = useRef(false);
@@ -221,43 +225,171 @@ export default function CallPage() {
     }
   }, []);
 
+  /**
+   * Requests the microphone through the classifier and reports the outcome on screen.
+   *
+   * Extracted so answering an incoming call reuses it. A second copy would be the place a
+   * future permission fix forgets to land.
+   */
+  const ensureMicrophone = useCallback(async () => {
+    const mic = await requestMicrophone({
+      hasGetUserMedia: typeof navigator.mediaDevices?.getUserMedia === "function",
+      isSecureContext: window.isSecureContext,
+      request: async () => {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const label = stream.getAudioTracks()[0]?.label ?? null;
+        // Not recorded; the tracks are released at once and the recogniser opens its own
+        // capture. Holding the device would light the recording indicator for nothing.
+        stream.getTracks().forEach((track) => track.stop());
+        return { label };
+      },
+      queryPermission: navigator.permissions?.query
+        ? async () => {
+            const status = await navigator.permissions.query({ name: "microphone" as PermissionName });
+            return status.state;
+          }
+        : undefined,
+    });
+
+    if (!mic.ok) {
+      setMicPermission(mic.permission);
+      setMicFailure(mic.failure);
+      setState("idle");
+      return false;
+    }
+
+    setMicPermission("granted");
+    setMicFailure(null);
+    setMicLabel(mic.label);
+    return true;
+  }, []);
+
+  /**
+   * Wires speech recognition to the current session.
+   *
+   * Extracted because an incoming call and an outgoing one both need it, and two copies
+   * of a recognition handler is how one of them quietly stops working.
+   */
+  const startRecognition = useCallback(() => {
+    // Speech recognition is wired after the session exists, so a transcript cannot
+    // arrive before there is somewhere to put it.
+    const candidate = window as unknown as Record<string, unknown>;
+    const Ctor = (candidate.SpeechRecognition ?? candidate.webkitSpeechRecognition) as
+      (new () => Recognition) | undefined;
+    if (Ctor) {
+      const recognition = new Ctor();
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.lang = "en-NG";
+      recognition.onresult = (event) => {
+        let finalText = "";
+        let partial = "";
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const result = event.results[i];
+          if (result.isFinal) finalText += result[0].transcript;
+          else partial += result[0].transcript;
+        }
+        setInterim(partial);
+        if (finalText.trim()) {
+          setInterim("");
+          void say(finalText);
+        }
+      };
+      recognition.onerror = (event) => {
+        setListening(false);
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          // Recognition can be blocked even when getUserMedia succeeded: Chrome treats
+          // speech recognition as a separate permission from microphone capture.
+          setMicPermission("denied");
+          setMicFailure({
+            kind: "denied",
+            recoverable: false,
+            message:
+              "Speech recognition is blocked for this site. Allow it in your browser's settings, or type instead.",
+          });
+        } else if (event.error === "no-speech") {
+          setError("Nothing was heard. Tap the microphone and try again.");
+        } else if (event.error && event.error !== "aborted") {
+          setError(`Speech recognition stopped: ${event.error}. You can type instead.`);
+        }
+      };
+      recognition.onend = () => setListening(false);
+      recognitionRef.current = recognition;
+    }
+  }, [say]);
+
+  /**
+   * Joins a call that Zenitsu initiated.
+   *
+   * The session already exists and is already ringing, so this must NOT create another one
+   * — it answers the existing call and adopts it. The opening message is written by the
+   * database as the first transcript turn, which is why the transcript is loaded rather
+   * than emptied.
+   */
+  const acceptIncoming = useCallback(
+    async (callId: string) => {
+      setError(null);
+      setMicFailure(null);
+      setState("starting");
+      try {
+        // Microphone first: an answered call with a dead microphone is worse than a
+        // declined one, and the owner is not left on a silent line.
+        const mic = await ensureMicrophone();
+        if (!mic) return;
+
+        const response = await fetch("/api/zenitsu/call/ring", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callId, action: "answer" }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          call?: { id: string; openingMessage?: string | null };
+          error?: string;
+        };
+        if (!response.ok || !payload.call) {
+          throw new Error(payload.error ?? "That call is no longer ringing.");
+        }
+
+        sessionRef.current = payload.call.id;
+        setSessionId(payload.call.id);
+        startedAtRef.current = Date.now();
+        endedRef.current = false;
+        setElapsed(0);
+
+        // The server wrote the opening line as turn 1; show it before listening.
+        setTurns(payload.call.openingMessage ? [{ role: "zenitsu", text: payload.call.openingMessage, at: 0 }] : []);
+        setState("live");
+
+        // Speak the reason for the call, using the same voice path as any reply.
+        if (payload.call.openingMessage) await speakReply(payload.call.openingMessage);
+
+        startRecognition();
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "The call could not be answered.");
+        setState("idle");
+      }
+    },
+    [ensureMicrophone, speakReply, startRecognition],
+  );
+
+  // An incoming call arrives here as ?accept=<id>. The overlay already answered it, so
+  // this only adopts the session; guarding on the id being plausible keeps a malformed URL
+  // from reaching the API at all.
+  const acceptedRef = useRef(false);
+  useEffect(() => {
+    if (!acceptId || acceptedRef.current) return;
+    if (!/^[0-9a-f-]{36}$/i.test(acceptId)) return;
+    acceptedRef.current = true;
+    void acceptIncoming(acceptId);
+  }, [acceptId, acceptIncoming]);
+
   const startCall = useCallback(async () => {
     setError(null);
     setMicFailure(null);
     setState("starting");
     try {
-      // Permission is requested through the classifier rather than a bare try/catch, so a
-      // blocked microphone, an absent one and a busy one produce three different messages
-      // and only one of them has a retry that can work.
-      const mic = await requestMicrophone({
-        hasGetUserMedia: typeof navigator.mediaDevices?.getUserMedia === "function",
-        isSecureContext: window.isSecureContext,
-        request: async () => {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          const label = stream.getAudioTracks()[0]?.label ?? null;
-          // Not recorded; the tracks are released at once and the recogniser opens its own
-          // capture. Holding the device would light the recording indicator for nothing.
-          stream.getTracks().forEach((track) => track.stop());
-          return { label };
-        },
-        queryPermission: navigator.permissions?.query
-          ? async () => {
-              const status = await navigator.permissions.query({ name: "microphone" as PermissionName });
-              return status.state;
-            }
-          : undefined,
-      });
-
-      if (!mic.ok) {
-        setMicPermission(mic.permission);
-        setMicFailure(mic.failure);
-        setState("idle");
-        return;
-      }
-
-      setMicPermission("granted");
-      setMicFailure(null);
-      setMicLabel(mic.label);
+      const mic = await ensureMicrophone();
+      if (!mic) return;
 
       const response = await fetch("/api/zenitsu/call", {
         method: "POST",
@@ -277,56 +409,12 @@ export default function CallPage() {
       setTurns([]);
       setState("live");
 
-      // Speech recognition is wired after the session exists, so a transcript cannot
-      // arrive before there is somewhere to put it.
-      const candidate = window as unknown as Record<string, unknown>;
-      const Ctor = (candidate.SpeechRecognition ?? candidate.webkitSpeechRecognition) as
-        (new () => Recognition) | undefined;
-      if (Ctor) {
-        const recognition = new Ctor();
-        recognition.continuous = false;
-        recognition.interimResults = true;
-        recognition.lang = "en-NG";
-        recognition.onresult = (event) => {
-          let finalText = "";
-          let partial = "";
-          for (let i = event.resultIndex; i < event.results.length; i += 1) {
-            const result = event.results[i];
-            if (result.isFinal) finalText += result[0].transcript;
-            else partial += result[0].transcript;
-          }
-          setInterim(partial);
-          if (finalText.trim()) {
-            setInterim("");
-            void say(finalText);
-          }
-        };
-        recognition.onerror = (event) => {
-          setListening(false);
-          if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-            // Recognition can be blocked even when getUserMedia succeeded: Chrome treats
-            // speech recognition as a separate permission from microphone capture.
-            setMicPermission("denied");
-            setMicFailure({
-              kind: "denied",
-              recoverable: false,
-              message:
-                "Speech recognition is blocked for this site. Allow it in your browser's settings, or type instead.",
-            });
-          } else if (event.error === "no-speech") {
-            setError("Nothing was heard. Tap the microphone and try again.");
-          } else if (event.error && event.error !== "aborted") {
-            setError(`Speech recognition stopped: ${event.error}. You can type instead.`);
-          }
-        };
-        recognition.onend = () => setListening(false);
-        recognitionRef.current = recognition;
-      }
+      startRecognition();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not start the call.");
       setState("idle");
     }
-  }, [say]);
+  }, [ensureMicrophone, startRecognition]);
 
   // Leaving the page must not leave a session open.
   useEffect(() => {
