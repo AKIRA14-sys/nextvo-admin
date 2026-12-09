@@ -9,6 +9,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { JSDOM } from "jsdom";
+import { ensureBundle } from "./ensure-bundle.mjs";
 
 const out = join(process.cwd(), "scripts", "preview", "out");
 
@@ -84,7 +85,7 @@ window.AudioContext = class {
 
 // Load the CJS bundle against the globals above.
 const require = createRequire(import.meta.url);
-const bundlePath = join(out, "overlay.bundle.js");
+const bundlePath = ensureBundle();
 delete require.cache?.[bundlePath];
 require(bundlePath);
 

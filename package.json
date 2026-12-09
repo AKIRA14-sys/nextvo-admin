@@ -3,16 +3,17 @@
   "version": "0.1.0",
   "description": "Standalone mobile-first NEXTVO Admin dashboard PWA",
   "scripts": {
-    "dev": "next dev",
     "build": "node scripts/check-runtime.mjs && next build",
-    "start": "next start",
-    "lint": "eslint src tests scripts",
-    "lint:fix": "eslint src tests scripts --fix",
+    "check:sw": "node --check public/sw.js",
+    "dev": "next dev",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "typecheck": "tsc --noEmit",
-    "check:sw": "node --check public/sw.js",
+    "lint": "eslint src tests scripts",
+    "lint:fix": "eslint src tests scripts --fix",
+    "preview:build": "node scripts/preview/build-overlay.mts",
+    "start": "next start",
     "test": "node --import tsx --test tests/*.test.ts tests/sql/*.test.ts",
+    "typecheck": "tsc --noEmit",
     "verify": "npm run check:sw && npm run format:check && npm run lint && npm run typecheck && npm test && npm run build"
   },
   "keywords": [

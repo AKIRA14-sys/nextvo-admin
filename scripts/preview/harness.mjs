@@ -5,12 +5,11 @@
  * loop alive, so mounting twice in one process leaves the first instance running and the
  * second never commits. One process per case is the simple honest fix.
  */
-import { join } from "node:path";
 import { createRequire } from "node:module";
 import { JSDOM } from "jsdom";
+import { ensureBundle } from "./ensure-bundle.mjs";
 
 export async function mountOverlay() {
-  const out = join(process.cwd(), "scripts", "preview", "out");
   const dom = new JSDOM(
     `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div></body></html>`,
     { pretendToBeVisual: true, url: "http://localhost/zenitsu" },
@@ -97,7 +96,7 @@ export async function mountOverlay() {
   }
 
   const require = createRequire(import.meta.url);
-  require(join(out, "overlay.bundle.js"));
+  require(ensureBundle());
 
   for (let i = 0; i < 15; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
   return { window, seen, navigate };
