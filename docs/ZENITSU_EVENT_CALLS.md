@@ -142,11 +142,42 @@ disclosure line. Runs were made against the live server:
 - `POST /api/zenitsu/call/dispatch` unauthenticated → `503`, never reaching the
   service-role client
 
-**The limit, stated plainly:** this was verified at the database and HTTP layers, and the
-components compile into the production bundle. It has **not** been driven by a real browser
-against a configured Supabase project, because this sandbox has no Supabase credentials and
-no admin session. Someone must publish a product on the deployed app and watch the phone
-ring. Claiming the visual ring was observed would be false.
+### The component was rendered, not just compiled
+
+The sandbox has no browser — Playwright's CDN and the Debian package mirrors are both
+blocked, and the bundled Chromium from npm could not find libnss3. So the overlay was
+rendered the harder way: **esbuild bundles the real `IncomingCallHost`, jsdom mounts it, and
+the tests assert on the resulting DOM.**
+
+```
+DOM length: 4032
+PASS  dialog with aria-label          PASS  green Answer button
+PASS  role=dialog, aria-modal        PASS  red Decline button
+PASS  ZENITSU name                   PASS  labels beneath buttons
+PASS  INCOMING VOICE CALL            PASS  avatar present
+PASS  reason names the product       PASS  disclosure line
+PASS  opening sentence shown
+ALL CHECKS PASSED
+```
+
+The buttons were then **clicked**, and what reached the network observed:
+
+```
+decline: posted=["decline"] dismissed=true
+answer:  posted=["answer"] navigated=/zenitsu/call?accept=…
+```
+
+The bundle was also searched for `getUserMedia` and it is absent — the overlay does not touch
+the microphone, which is the promise the disclosure line makes.
+
+A rendered copy is checked in at `docs/preview/incoming-call-overlay.html`, and a picture of
+the same screen at `docs/preview/incoming-call-overlay.png`. Both are generated from the real
+render by `scripts/preview/`.
+
+**What that still does not prove:** that Supabase Realtime delivers the ring to a live
+browser, that the tone plays past the autoplay policy, or that a real microphone transcribes.
+Those need a configured project and a human. The difference from before is that the markup,
+the interaction and the hand-off are now demonstrated rather than assumed.
 
 ## 9. Does the voice conversation work?
 
