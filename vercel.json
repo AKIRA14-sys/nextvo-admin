@@ -11,6 +11,10 @@
     {
       "path": "/api/cron/briefing?kind=evening",
       "schedule": "0 19 * * *"
+    },
+    {
+      "path": "/api/cron/event-calls",
+      "schedule": "*/5 * * * *"
     }
   ]
 }

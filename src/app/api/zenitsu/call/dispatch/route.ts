@@ -1,0 +1,40 @@
+import { isDenied, json, requireAdmin } from "@/lib/server/zenitsu/guard";
+import { dispatchPendingEventCalls, sweepMissedCalls } from "@/lib/server/zenitsu/event-calls";
+
+/**
+ * Drains the event outbox.
+ *
+ * Called by the admin's own browser on a timer while the dashboard is open, and by the
+ * cron route as a backstop. Both reach the same function, so there is one definition of
+ * what "dispatch" means.
+ *
+ * Why the browser is allowed to trigger it at all: dispatch decides whether to ring based
+ * on events that are already committed and a gate that is already authoritative. The
+ * caller cannot name an event, cannot choose a recipient and cannot force a ring — it can
+ * only ask the server to look at the queue sooner. The database still refuses the call
+ * unless the connection is service-role, which this route's client is.
+ */
+
+export const dynamic = "force-dynamic";
+
+export async function POST() {
+  const context = await requireAdmin();
+  if (isDenied(context)) return context.response;
+
+  try {
+    const [dispatched, missed] = await Promise.all([dispatchPendingEventCalls(), sweepMissedCalls()]);
+    return json({
+      dispatched: dispatched.filter((result) => result.outcome === "ringing").length,
+      deferred: dispatched.filter((result) => result.outcome === "deferred").length,
+      suppressed: dispatched.filter((result) => result.outcome === "suppressed").length,
+      missed,
+      // Only this admin's own results are returned; the caller is one signed-in owner.
+      results: dispatched
+        .filter((result) => result.callId !== null)
+        .map((result) => ({ callId: result.callId, productName: result.productName })),
+    });
+  } catch (error) {
+    console.error("[zenitsu/call/dispatch] failed", { message: (error as Error).message });
+    return json({ error: "Event dispatch could not run." }, 500);
+  }
+}

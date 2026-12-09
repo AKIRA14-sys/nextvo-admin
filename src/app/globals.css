@@ -1856,3 +1856,30 @@ textarea:focus-visible {
   flex: 1 1 260px;
   line-height: 1.5;
 }
+
+/* Incoming-call avatar pulse. Two rings at different offsets so the rhythm reads as a
+   phone ringing rather than a loading spinner. */
+@keyframes nextvo-ring {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.85;
+  }
+  70% {
+    transform: scale(1.24);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.24);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  @keyframes nextvo-ring {
+    0%,
+    100% {
+      transform: none;
+      opacity: 0.6;
+    }
+  }
+}

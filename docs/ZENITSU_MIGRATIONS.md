@@ -30,7 +30,7 @@ application tests instead, not by these.
 | 6   | `20261207233000_nextvo_call_history_security.sql`   | 8     | additive               |
 
 Everything earlier than these is already in `main` and should already be applied. These
-six files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
+seven files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
 and each assumes the one before it.
 
 **One amendment, not a rewrite.** File 5 (`calls`) and file 6 (`call_history_security`)
@@ -342,6 +342,65 @@ update public.nextvo_call_sessions set status = 'ended' where id = '<id>';
 -- expect: permission denied for table nextvo_call_sessions
 select public.nextvo_call_export('<someone-elses-id>');          -- expect: That call does not exist.
 ```
+
+---
+
+## Stage 10 — `20261208090000_nextvo_zenitsu_product_event_calls.sql`
+
+Event-triggered calls: a product is published, so Zenitsu rings the owner. This is the
+first time the system initiates a call rather than answering one.
+
+**What it adds**
+
+| Object                                                                   | Purpose                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nextvo_capture_product_publication()` + trigger on `products`           | Writes an event **inside the publisher's transaction** when `active` goes false→true. Rolled-back publications leave no event; every publication path is covered without any of them knowing this exists.                   |
+| `nextvo_zenitsu_events`                                                  | The outbox: one row per event, with its own processing state (`pending`/`dispatched`/`suppressed`/`no_recipient`/`failed`), attempt count, error, and the call it produced.                                                 |
+| `nextvo_zenitsu_call_preferences`                                        | Per-owner switches: `event_calls_enabled`, `ringtone_enabled`, `max_calls_per_day` (default 3), `ring_seconds` (default 45).                                                                                                |
+| `nextvo_dispatch_event_call(uuid)`                                       | **service_role only.** Claims the event atomically, checks preferences, runs the existing `nextvo_notification_gate`, applies the per-owner ceiling, defers if a call is already ringing, then creates a `ringing` session. |
+| `nextvo_call_answer` / `nextvo_call_decline` / `nextvo_call_mark_missed` | The three transitions, each enforcing who may make them and from which state. Answering writes the opening line as transcript turn 1 with `origin='server'`.                                                                |
+| `nextvo_incoming_calls` (view)                                           | `security_invoker`, so it inherits RLS. What the browser polls.                                                                                                                                                             |
+
+**One constraint widened, nothing removed.** `nextvo_call_sessions.status` previously
+allowed `connecting/active/ended/failed` — states that assume someone already answered. An
+unanswered ring needs `ringing`, and its outcomes need `declined` and `missed`. The
+constraint is dropped and recreated with the wider set; every value that was valid before
+is still valid. Columns added: `direction`, `event_id`, `ring_reason`, `opening_message`,
+`ring_expires_at`. All nullable or defaulted.
+
+**Why the trigger rather than a webhook.** Supabase database webhooks fire outside the
+transaction and need a public endpoint plus a shared secret. Both reintroduce the
+inconsistency the outbox exists to prevent: an event for a publication that later rolled
+back, or a lost event with no record. The trigger costs one indexed partial scan.
+
+**Destructive?** No. No drop table, no drop column, no delete. The only `drop` is
+`drop constraint if exists` followed immediately by the widened `add constraint`, which is
+the standard way to widen a check in Postgres.
+
+**Verify after applying**
+
+```sql
+-- publishing creates exactly one event
+select count(*) from public.nextvo_zenitsu_events where product_id = '<id>';  -- expect 1
+
+-- a rolled-back publish leaves none
+begin; select public.nextvo_admin_set_product_status('<id>','published'); rollback;
+select count(*) from public.nextvo_zenitsu_events where product_id = '<id>';  -- expect unchanged
+
+-- a browser cannot dispatch
+select public.nextvo_dispatch_event_call('<event>');  -- expect: Service role required
+
+-- a browser cannot fabricate an event
+insert into public.nextvo_zenitsu_events (event_type, dedup_key) values ('product.published','x');
+-- expect: permission denied
+```
+
+**Operational note.** The cron backstop runs every five minutes and the owner's own browser
+drains the queue every twenty seconds. If neither is present when a product is published,
+the event waits — and after 30 minutes the dispatcher suppresses it as stale rather than
+ringing about old news. A call dispatched while no browser is open rings and then expires as
+`missed`. A website cannot wake a closed browser without service-worker push, which this
+does not implement.
 
 ---
 
