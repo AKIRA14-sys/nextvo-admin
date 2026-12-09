@@ -11,3 +11,4 @@ public/offline.html
 *.min.js
 *.min.css
 scripts/preview/out/
+docs/preview/

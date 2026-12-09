@@ -12,10 +12,13 @@ import { JSDOM } from "jsdom";
 
 const out = join(process.cwd(), "scripts", "preview", "out");
 
-const dom = new JSDOM(`<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div></body></html>`, {
-  pretendToBeVisual: true,
-  url: "http://localhost/zenitsu",
-});
+const dom = new JSDOM(
+  `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div></body></html>`,
+  {
+    pretendToBeVisual: true,
+    url: "http://localhost/zenitsu",
+  },
+);
 
 const { window } = dom;
 
@@ -71,8 +74,12 @@ window.AudioContext = class {
   createOscillator() {
     return { type: "", frequency: { value: 0 }, connect() {}, start() {}, stop() {} };
   }
-  resume() { return Promise.resolve(); }
-  close() { return Promise.resolve(); }
+  resume() {
+    return Promise.resolve();
+  }
+  close() {
+    return Promise.resolve();
+  }
 };
 
 // Load the CJS bundle against the globals above.

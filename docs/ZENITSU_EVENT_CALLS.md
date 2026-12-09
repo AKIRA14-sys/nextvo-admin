@@ -81,7 +81,7 @@ were extracted from `startCall` so an incoming call adopts the same engine via `
 - `src/app/(admin)/layout.tsx` — mounts the overlay inside the auth boundary
 - `src/app/(admin)/zenitsu/call/page.tsx` — accepts an incoming call, extracted two helpers
 - `src/app/globals.css` — ring animation, with a reduced-motion fallback
-- `vercel.json` — the cron backstop, every five minutes
+- `vercel.json` — the cron reconciler, once daily (Hobby plan limit; see below)
 - `docs/ZENITSU_MIGRATIONS.md` — Stage 10 section
 
 ## 6. Database migration

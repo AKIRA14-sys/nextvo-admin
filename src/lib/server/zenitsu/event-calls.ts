@@ -133,9 +133,11 @@ export async function dispatchPendingEventCalls(supabase?: SupabaseClient): Prom
       continue;
     }
 
-    const row = (Array.isArray(data) ? data[0] : data) as
-      | { outcome?: string; call_id?: string | null; reason?: string | null }
-      | null;
+    const row = (Array.isArray(data) ? data[0] : data) as {
+      outcome?: string;
+      call_id?: string | null;
+      reason?: string | null;
+    } | null;
 
     results.push({
       eventId: event.id,

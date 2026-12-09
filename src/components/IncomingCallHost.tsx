@@ -67,7 +67,8 @@ function useRingtone(enabled: boolean) {
     const ring = () => {
       if (cancelled) return;
       try {
-        const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        const Ctor =
+          window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!Ctor) return;
         if (!contextRef.current) contextRef.current = new Ctor();
         const context = contextRef.current;

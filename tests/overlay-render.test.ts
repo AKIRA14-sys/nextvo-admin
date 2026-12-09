@@ -79,10 +79,23 @@ test("no microphone is requested while the overlay is merely ringing", () => {
   assert.ok(!bundle.includes("getUserMedia"), "requesting a microphone while ringing is the thing this avoids");
 });
 
-test("the standalone preview file is the rendered component, not a mock-up", () => {
-  // It is generated from rendered-dom.html by emit-html.mjs, so the two must agree.
-  const emitted = readFileSync(join(process.cwd(), "docs", "preview", "incoming-call-overlay.html"), "utf8");
+test("the standalone preview is generated from the real render", () => {
+  // The HTML is a build artifact, not a checked-in file: a committed copy drifts, and
+  // prettier reflows it until it no longer contains the render verbatim. So the generator is
+  // run here and its output checked in-session.
+  node("emit-html.mjs");
+
+  const emitted = readFileSync(join(OUT, "incoming-call-overlay.html"), "utf8");
   const rendered = readFileSync(join(OUT, "rendered-dom.html"), "utf8");
+
   assert.ok(emitted.includes(rendered.trim()), "the preview must contain the real render verbatim");
   assert.match(emitted, /@keyframes nextvo-ring/, "and the real animation");
+  assert.match(emitted, /aria-label="Answer call"/, "and the real buttons");
+});
+
+test("the committed screenshot exists and is a real image", () => {
+  // The PNG is the artefact people actually look at, so it is checked in — and checked.
+  const png = readFileSync(join(process.cwd(), "docs", "preview", "incoming-call-overlay.png"));
+  assert.ok(png.length > 10_000, "a real 900x1200 render, not a placeholder");
+  assert.deepEqual([...png.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "PNG signature");
 });

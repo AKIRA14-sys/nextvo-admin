@@ -395,12 +395,24 @@ insert into public.nextvo_zenitsu_events (event_type, dedup_key) values ('produc
 -- expect: permission denied
 ```
 
-**Operational note.** The cron backstop runs every five minutes and the owner's own browser
-drains the queue every twenty seconds. If neither is present when a product is published,
-the event waits — and after 30 minutes the dispatcher suppresses it as stale rather than
-ringing about old news. A call dispatched while no browser is open rings and then expires as
-`missed`. A website cannot wake a closed browser without service-worker push, which this
-does not implement.
+**Operational note.** There are two things that drain the queue, and only one of them can
+ring you.
+
+The owner's browser does the real work: while the dashboard is open it drains the queue on a
+short interval and is the only thing that can actually ring. If it is not open when a product
+is published, the event waits — and after 30 minutes the dispatcher suppresses it as stale
+rather than ringing about old news. A website cannot wake a closed browser without
+service-worker push, which this does not implement.
+
+The cron is a **reconciler, not a delivery path**, and it runs **once a day**. This project is
+on Vercel's Hobby plan, where the minimum cron interval is once per day: an expression like
+`*/5 * * * *` is rejected during deployment (not at build), taking the whole deploy down with
+it. That happened — `main` stopped deploying at Stage 10 for exactly this reason. At a daily
+cadence, every event the cron sees is already older than the 30-minute freshness window, so it
+is marked `suppressed`/`stale`; what the run still earns is the sweep, which closes out rings
+that expired while nobody was watching so a call cannot sit at `ringing` in the history
+forever. If real event-triggered delivery is needed later, that is a Pro plan (per-minute
+crons) or a persistent server — not something a daily cron can be made to do.
 
 ---
 
