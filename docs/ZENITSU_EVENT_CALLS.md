@@ -193,12 +193,16 @@ those owners type. That limitation predates this work and is unchanged by it.
 
 ```
 npm run verify
-  tests 683 · pass 683 · fail 0
+  tests 694 · pass 694 · fail 0
   build: clean        prettier: clean        tsc: clean
   eslint: 0 errors (1 pre-existing warning, tests/ai-gateway.test.ts)
 ```
 
-52 new tests. Of those, 30 execute real SQL through real RLS policies, including one
+These are the numbers after the deploy failures described in section 13 were fixed, and they
+are reproduced from a **clean clone** of the commit — not from a working tree that happened
+to have build output in it, which is how the second failure stayed hidden.
+
+63 new tests. Of those, 30 execute real SQL through real RLS policies, including one
 continuous end-to-end walk with no resets between steps.
 
 **Tests that failed first and what they taught:**
@@ -216,24 +220,74 @@ continuous end-to-end walk with no resets between steps.
 ## 11. Remaining limitations
 
 1. **A closed browser cannot be called.** No service-worker push. If the dashboard is shut,
-   the event stays pending, the cron backstop may dispatch it, the ring then expires as
-   `missed`, and the event remains in history. Nothing is silently lost, but nobody's phone
-   rings. This is an honest limitation of a browser-based call.
-2. **Cron granularity is five minutes.** A dispatch while nobody is watching produces a
-   missed call rather than an answered one.
+   the event stays pending; a daily cron then marks it stale rather than ringing it. Nothing
+   is silently lost, but nobody's phone rings. This is an honest limitation of a
+   browser-based call.
+2. **There is no fast cron, and there cannot be one on this plan.** Vercel Hobby allows a
+   cron to run once per day. A five-minutely schedule is rejected during deployment — it does
+   not degrade, it fails the whole deploy, which is exactly what happened (section 13). The
+   route is now a once-daily _reconciler_: it drains the queue and closes out rings that
+   expired unattended. It is not, and must not be described as, a delivery path.
 3. **No audio recording.** By design. The transcript is the record.
 4. **Untested against real Supabase.** PGlite is Postgres, not Supabase; Realtime delivery
    specifically is not exercised here.
-5. **`CRON_SECRET` is not set in Vercel**, so the backstop is inert until it is. The
-   in-dashboard path still works without it.
+5. **`CRON_SECRET` is not set in Vercel.** The reconciler fails closed (503) until it is
+   set, which is deliberate. The in-dashboard path works without it.
 6. **Ringtone autoplay is subject to browser policy.** It is attempted, its failure is
    swallowed, and the visual ring carries the call regardless.
 
 ## 12. What to do
 
 1. Review and apply `20261208090000_nextvo_zenitsu_product_event_calls.sql`.
-2. Set `CRON_SECRET` in Vercel for the backstop.
+2. Set `CRON_SECRET` in Vercel if the daily reconciler should run (it only sweeps; it will
+   not ring anyone).
 3. Publish a product on the deployed admin, with the dashboard open, and confirm the ring —
    this is the one step that needs a human and a real browser.
 4. Answer it, say "yes, that was me", and check the transcript records your words as
    `browser` and Zenitsu's as `server`.
+
+## 13. The deploy that failed, and what it cost
+
+Worth recording, because two of these three defects were invisible to a green local run.
+
+The Vercel check on this feature's pull request failed. So did every deploy after it, and
+`main` went on serving the previous commit — the merge reported "merged", but Stage 10 was
+never live. **Production was not broken; production was stale**, which is the failure mode
+that is easy to miss for days.
+
+The deployment record said why, and the build log would not have:
+
+```
+Hobby accounts are limited to daily cron jobs. This cron expression
+(*/5 * * * *) would run more than once per day.
+```
+
+`vercel.json` is validated during deployment, before the build starts. Nothing in CI
+typechecks it, lints it or runs it, so the repository was green while the deploy was
+impossible.
+
+Three separate defects were behind one red check:
+
+1. **The cron was impossible on this plan.** Fixed by scheduling it daily and rewriting
+   every description of it — the route comment, this document, and the migration doc — to
+   say it reconciles rather than delivers. `tests/vercel-config.test.ts` now parses
+   `vercel.json` and fails on any schedule more frequent than once a day. Proven by
+   reintroducing the old expression: it fails with `runs 288x/day`.
+2. **`npm run verify` never ran `prettier --check`.** It formatted `src` and `tests` with
+   `--write` and then claimed success, so four files — including committed source — were
+   unformatted while the local pipeline passed. `verify` now runs `format:check` first, so it
+   is a superset of what CI does rather than a different set of steps.
+3. **The overlay tests depended on a build output that nothing built.** `out/` is gitignored,
+   so a clean checkout had no `overlay.bundle.js` and all six tests died with ENOENT. They
+   passed locally only because a hand-run had left the file there. The scripts now build it
+   themselves when missing (`ensure-bundle.mjs`).
+
+The general lesson, which is why these are written down: each defect was a step that passed
+in the one environment where a precondition happened to already be true. The fix in each
+case was to make the precondition explicit or to reproduce the environment that lacked it —
+`npm ci` from a clean clone, not a warm working tree.
+
+**Verified after the fix:** all four checks green on the branch — `Verify (Node 22.19.0)`,
+`Verify (Node 24.x)`, `Vercel`, `Vercel Preview Comments`. The deployment is `READY`, and
+Vercel's own record of it lists the accepted schedules, `0 5 * * *` among them. 694/694 tests
+pass in a clean clone.
