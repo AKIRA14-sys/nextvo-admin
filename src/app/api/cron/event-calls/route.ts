@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { dispatchPendingEventCalls, sweepMissedCalls } from "@/lib/server/zenitsu/event-calls";
+import { dispatchPendingEventCalls, recoverStaleWork, sweepMissedCalls } from "@/lib/server/zenitsu/event-calls";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -47,6 +47,9 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    // Recovery before dispatch, for the same reason the route does it: a stale claim and a
+    // stranded call are both states the queue read cannot see.
+    const recovered = await recoverStaleWork();
     const results = await dispatchPendingEventCalls();
     const missed = await sweepMissedCalls();
 
@@ -58,6 +61,8 @@ export async function GET(request: NextRequest) {
       suppressed: results.filter((result) => result.outcome === "suppressed").length,
       failed: results.filter((result) => result.outcome === "failed").length,
       missed,
+      recoveredEvents: recovered.recoveredEvents,
+      sweptCalls: recovered.sweptCalls,
     });
   } catch (error) {
     // A queue failure is worth a 500 so Vercel's cron log shows it, not a quiet 200.

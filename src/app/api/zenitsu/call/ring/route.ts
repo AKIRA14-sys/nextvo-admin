@@ -20,10 +20,46 @@ const actionSchema = z.object({
   action: z.enum(["answer", "decline", "missed"]),
 });
 
-/** GET — the call currently ringing for this admin, if any. */
-export async function GET() {
+/**
+ * GET — the incoming call this admin should be looking at.
+ *
+ * Two shapes, because there are two questions:
+ *
+ *   - `?adopt=<id>` asks "I already answered this call, show it to me". It returns the
+ *     session *without* changing its status, which is what lets the call page open
+ *     without issuing a second Answer. That second Answer was the bug: the overlay
+ *     answered, the page answered again, and the database correctly refused the second
+ *     one because the session had already left `ringing`.
+ *   - no query asks "is anything ringing at me", which is what the dashboard polls.
+ *
+ * Adoption is deliberately not a state change. Answering is the only transition, it
+ * belongs to exactly one caller, and re-entering the page must not repeat it.
+ */
+export async function GET(request: Request) {
   const context = await requireAdmin();
   if (isDenied(context)) return context.response;
+
+  const adoptId = new URL(request.url).searchParams.get("adopt");
+
+  if (adoptId) {
+    // `null` rather than an error for "no longer yours / already over": the page has to
+    // render *something* for an abandoned call, and a 404 would only differ in wording.
+    const { data, error } = await context.supabase
+      .from("nextvo_incoming_calls")
+      .select("id, status, ring_reason, opening_message, started_at, ring_expires_at, product_name, event_id")
+      .eq("id", adoptId)
+      .maybeSingle();
+
+    if (error) {
+      console.error("[zenitsu/call/ring] adopt read failed", { code: error.code });
+      return json({ error: "That call could not be read." }, 500);
+    }
+
+    // Only adoptable while the call is actually in progress. An ended, declined or missed
+    // session stays readable in history, but must not reopen a live call screen.
+    const adoptable = data && ["ringing", "connecting", "active"].includes(String(data.status));
+    return json({ call: adoptable ? data : null, status: data?.status ?? null });
+  }
 
   // Expired rings are not "still ringing". Resolving them first means the owner is never
   // shown an Answer button for a call that already timed out.

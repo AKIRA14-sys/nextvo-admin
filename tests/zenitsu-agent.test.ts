@@ -67,9 +67,13 @@ test("the system prompt forbids invented numbers and unconfirmed actions", () =>
 });
 
 test("the prompt asks for the Jarvis register without overdoing it", () => {
-  assert.match(ZENITSU_SYSTEM_PROMPT, /address the owner as "sir"/);
-  // Once per reply, so it reads as composure rather than a verbal tic.
-  assert.match(ZENITSU_SYSTEM_PROMPT, /never more than once per reply/);
+  assert.match(ZENITSU_SYSTEM_PROMPT, /address the owner as "sir" in every reply/);
+
+  // "when it reads naturally" was the old wording, and in practice it read as "never":
+  // replies came back without the address at all. The owner asked for it explicitly, so
+  // it is now required — and required *once*, because the other failure is a caricature.
+  assert.doesNotMatch(ZENITSU_SYSTEM_PROMPT, /when it reads naturally/);
+  assert.match(ZENITSU_SYSTEM_PROMPT, /[Nn]ever twice/);
 });
 
 test("the tool protocol lists only tools the agent may call", () => {

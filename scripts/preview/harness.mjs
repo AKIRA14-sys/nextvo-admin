@@ -6,13 +6,27 @@
  * second never commits. One process per case is the simple honest fix.
  */
 import { createRequire } from "node:module";
-import { JSDOM } from "jsdom";
+import { JSDOM, VirtualConsole } from "jsdom";
 import { ensureBundle } from "./ensure-bundle.mjs";
 
 export async function mountOverlay() {
+  const navigate = { to: null, attempted: false };
+
+  // jsdom reports an attempted cross-document navigation as a "not implemented" error on
+  // the virtual console. That error is the only observable trace of `location.assign`:
+  // the property itself is own, non-writable, on a non-configurable `window.location`, so
+  // it cannot be replaced and the destination cannot be read. Capture the attempt, and
+  // let the source-level test assert the URL.
+  const virtualConsole = new VirtualConsole();
+  virtualConsole.on("jsdomError", (error) => {
+    if (String(error?.message).includes("navigation to another Document")) {
+      navigate.attempted = true;
+    }
+  });
+
   const dom = new JSDOM(
     `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div></body></html>`,
-    { pretendToBeVisual: true, url: "http://localhost/zenitsu" },
+    { pretendToBeVisual: true, url: "http://localhost/zenitsu", virtualConsole },
   );
   const { window } = dom;
 
@@ -26,7 +40,6 @@ export async function mountOverlay() {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
   const seen = [];
-  const navigate = { to: null };
 
   const fakeFetch = async (input, init) => {
     const url = String(input);
@@ -81,19 +94,6 @@ export async function mountOverlay() {
       return Promise.resolve();
     }
   };
-
-  // jsdom makes location.assign read-only; defineProperty is the only way at it, and the
-  // POST proves the interaction even if this fails.
-  try {
-    Object.defineProperty(window.location, "assign", {
-      configurable: true,
-      value: (url) => {
-        navigate.to = url;
-      },
-    });
-  } catch {
-    /* the POST is the real assertion */
-  }
 
   const require = createRequire(import.meta.url);
   require(ensureBundle());

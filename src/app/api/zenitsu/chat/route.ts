@@ -3,6 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { BodyLimitError, readBoundedJson } from "@/lib/server/bounded-body";
 import { supabaseSink } from "@/lib/server/ai/usage";
+import { loadZenitsuSettings } from "@/lib/zenitsu-settings";
 import { converse } from "@/lib/server/zenitsu/conversation";
 import { deriveTitle, isUuid, loadRecentTurns } from "@/lib/server/zenitsu/history";
 import { loadMemories, memoryPromptBlock } from "@/lib/server/zenitsu/memory";
@@ -156,11 +157,17 @@ export async function POST(request: NextRequest) {
 
   // The sink writes every attempt to nextvo_ai_usage and reads today's count back, so the
   // daily ceiling survives a cold start instead of resetting with the process.
+  // Owner-configured prompt additions, temperature and reply budget. Read server-side so
+  // the browser cannot influence the prompt, and read fresh each turn so a settings change
+  // takes effect on the next message without a redeploy.
+  const zenitsuSettings = await loadZenitsuSettings(supabase as never);
+
   const result = await converse({
     supabase,
     message,
     history,
     memoryBlock,
+    settings: zenitsuSettings,
     now: () => new Date(),
     gateway: { sink: supabaseSink(supabase as never) },
   });

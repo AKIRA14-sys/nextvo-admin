@@ -19,7 +19,20 @@ import {
  */
 
 const read = (relative: string) => readFileSync(join(process.cwd(), relative), "utf8");
-const squashed = (relative: string) => read(relative).replace(/\s+/g, " ");
+
+/**
+ * Source with comments removed, then squashed.
+ *
+ * Several assertions here are of the form "this string must not appear". A comment that
+ * explains *why* the string must not appear would otherwise trip its own test — which
+ * happened twice in this repo, once on `getUserMedia` and once on `action: "answer"`.
+ * The test should measure code, not prose.
+ */
+const code = (relative: string) =>
+  read(relative)
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1")
+    .replace(/\s+/g, " ");
 
 /** A minimal stand-in for the Supabase client, recording what was asked of it. */
 function fakeClient(options: {
@@ -229,11 +242,50 @@ test("answering navigates to the existing call screen rather than a second imple
   assert.ok(!/\/api\/zenitsu\/call\/turn/.test(source), "the overlay must not run its own turn loop");
 });
 
-test("the call screen can adopt an incoming call", () => {
-  const page = squashed("src/app/(admin)/zenitsu/call/page.tsx");
-  assert.match(page, /acceptIncoming/);
+test("the call screen adopts an incoming call instead of answering it again", () => {
+  // This test used to assert the opposite: that the page contains `action: "answer"`.
+  // That assertion described the double-answer bug as though it were the design. The
+  // overlay answered, the page answered again, the database correctly refused the second
+  // request, and the owner's call broke. An assertion can encode a bug.
+  const page = code("src/app/(admin)/zenitsu/call/page.tsx");
+  assert.match(page, /adoptIncoming/);
   assert.match(page, /searchParams\.get\("accept"\)/);
-  assert.match(page, /nextvo_call_answer|action: "answer"|action: 'answer'|action: "answer"/);
+
+  // The page must not POST an answer for an incoming call. One Answer action, one
+  // transition — the page is the sole writer, and the incoming path only reads.
+  const adoptBody = page.slice(page.indexOf("adoptIncoming"), page.indexOf("startCall"));
+  assert.ok(
+    !/action: "answer"/.test(adoptBody),
+    "adopting must not answer: the overlay already did, and answering twice is the bug",
+  );
+  assert.match(adoptBody, /\/api\/zenitsu\/call\/ring\?adopt=/, "it reads the session it was handed");
+});
+
+test("no component other than the call screen answers a call", () => {
+  // The regression guard for the double-answer bug. The overlay used to POST
+  // action:"answer" and then navigate, so two writers existed and the second always lost.
+  const overlay = code("src/components/IncomingCallHost.tsx");
+  const actBody = overlay.slice(overlay.indexOf("async function act("), overlay.indexOf("if (!call) return null"));
+
+  // The structural property, which no string match on `action` can express.
+  //
+  // `act` has exactly one fetch, and it comes *after* the answer branch has already
+  // returned. So the request can only ever be reached by decline. That is the fix stated
+  // as control flow rather than as the absence of a substring.
+  const answerAt = actBody.indexOf('if (action === "answer")');
+  const fetchAt = actBody.indexOf("fetch(");
+  assert.ok(answerAt > 0 && fetchAt > answerAt, "the answer branch precedes the only request");
+
+  const branch = actBody.slice(answerAt, fetchAt);
+  assert.match(branch, /return;/, "the answer branch returns before any request is built");
+  assert.match(branch, /location\.assign/, "and all it does is hand off to the call screen");
+
+  assert.match(actBody, /location\.assign\(`\/zenitsu\/call\?accept=/, "it hands off instead");
+  // Decline is the overlay's own, because no page is reached: the request above is
+  // reachable only on that path, which the control-flow check established.
+
+  // A rapid double tap must not produce two transitions. State is async; the guard is a ref.
+  assert.match(overlay, /busyRef\.current/, "the tap guard is synchronous, not just the disabled attribute");
 });
 
 test("declining is a real recorded state, not a dismissed dialog", () => {
@@ -288,4 +340,76 @@ test("no event-triggered call can be created by a browser", () => {
     !/nextvo_dispatch_event_call/.test(route),
     "dispatch goes through the library, which uses the service client",
   );
+});
+
+test("an incoming ring uses Realtime, with polling as the floor", () => {
+  // The ring must not wait on one mechanism. Realtime makes it appear promptly; the poll
+  // is what keeps it working when the socket is blocked, which happens behind corporate
+  // proxies and in some mobile browsers.
+  const source = code("src/components/IncomingCallHost.tsx");
+  assert.match(source, /channel\("zenitsu-incoming-ring"\)/, "a named channel, so it can be removed");
+  assert.match(source, /postgres_changes/, "it subscribes to row changes, not to a poll of its own");
+  assert.match(source, /nextvo_call_sessions/, "and to the table that actually rings");
+  assert.match(source, /setInterval\(\(\) => void check\(\), POLL_MS\)/, "the poll still exists");
+  assert.match(source, /removeChannel/, "and the channel is removed on unmount, not merely unsubscribed");
+});
+
+test("the subscription is guarded, so an unconfigured project still gets the poll", () => {
+  const source = code("src/components/IncomingCallHost.tsx");
+  assert.match(source, /if \(SUPABASE_CONFIGURED\)/, "no attempt without configuration");
+  // A throw here would take the whole overlay down with it.
+  assert.match(source, /try \{[\s\S]*?channel\("zenitsu-incoming-ring"\)/, "wrapped, because a socket can throw");
+});
+
+test("dispatch heals stale claims and stranded calls before reading the queue", () => {
+  // Both are states the queue read cannot see: an event stuck in `dispatching` is not
+  // pending, and a call stuck in `connecting` is not ringing. Recovery has to run first.
+  const route = code("src/app/api/zenitsu/call/dispatch/route.ts");
+  const recoveryAt = route.indexOf("recoverStaleWork()");
+  const readAt = route.indexOf("dispatchPendingEventCalls()");
+  assert.ok(recoveryAt > 0, "the route calls recovery");
+  assert.ok(recoveryAt < readAt, "and it does so before dispatching");
+
+  const lib = code("src/lib/server/zenitsu/event-calls.ts");
+  assert.match(lib, /nextvo_recover_stale_dispatches/);
+  assert.match(lib, /nextvo_sweep_abandoned_calls/);
+});
+
+test("the cron reconciler heals too, and reports what it healed", () => {
+  const route = code("src/app/api/cron/event-calls/route.ts");
+  assert.match(route, /recoverStaleWork\(\)/);
+  assert.match(route, /recoveredEvents/);
+  assert.match(route, /sweptCalls/);
+  // Still fails closed without a secret: recovery is service-role and must not be open.
+  assert.match(route, /CRON_SECRET is not configured/);
+});
+
+test("adopting a call reports which terminal state it is in, not one generic error", () => {
+  // The old code turned every failure into "that call is no longer ringing", which is the
+  // same message for an expired call, a declined one and one answered in another tab.
+  const page = code("src/app/(admin)/zenitsu/call/page.tsx");
+  for (const state of ["declined", "missed", "failed", "ended"]) {
+    assert.match(page, new RegExp(`${state}:`), `the page names the ${state} state`);
+  }
+  assert.match(page, /no longer available/, "and has a fallback for a state it does not know");
+});
+
+test("a denied microphone does not leave the call stuck in starting", () => {
+  const page = code("src/app/(admin)/zenitsu/call/page.tsx");
+  const adoptBody = page.slice(page.indexOf("adoptIncoming"), page.indexOf("startCall"));
+  // The session is adopted before the microphone is requested, so a refusal leaves a live
+  // call that can still be ended — rather than one that never left `starting`.
+  const sessionAt = adoptBody.indexOf('setState("live")');
+  const micAt = adoptBody.indexOf("ensureMicrophone()");
+  assert.ok(sessionAt > 0 && micAt > 0, "both steps exist");
+  assert.ok(sessionAt < micAt, "the call goes live before the microphone is requested");
+  assert.match(adoptBody, /if \(!mic\)[\s\S]{0,120}setState\("live"\)/, "a refusal keeps the call live");
+});
+
+test("a rapid double tap cannot produce two answers", () => {
+  const source = code("src/components/IncomingCallHost.tsx");
+  // State is asynchronous: two taps in one frame both read the same `busy`. Only a ref is
+  // synchronous enough to stop the second.
+  assert.match(source, /busyRef\.current = true/, "the guard is set synchronously");
+  assert.match(source, /if \(busyRef\.current\) return/, "and checked before anything else");
 });

@@ -1,6 +1,9 @@
 "use client";
 
+import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
+import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { Phone, PhoneOff, Volume2 } from "lucide-react";
 import { EVENT_CALL_DISCLOSURES } from "@/lib/server/zenitsu/event-calls";
 
@@ -110,6 +113,9 @@ export function IncomingCallHost() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [answeredId, setAnsweredId] = useState<string | null>(null);
+  // Guards the tap itself, not just the rendered disabled state: two taps in one frame
+  // both read the same `busy` value, and only a ref is synchronous enough to stop that.
+  const busyRef = useRef(false);
 
   const check = useCallback(async () => {
     // A hidden tab still needs to know, so that a missed ring is recorded rather than
@@ -127,14 +133,46 @@ export function IncomingCallHost() {
 
   useEffect(() => {
     void check();
+
+    // Polling is the floor, not the mechanism. It is what makes a ring appear when Realtime
+    // is unavailable, unsubscribed, or the network is behind a proxy that drops websockets
+    // — a real condition on this project, whose dashboard already pairs the two.
     const timer = window.setInterval(() => void check(), POLL_MS);
     const onVisible = () => {
       if (document.visibilityState === "visible") void check();
     };
     document.addEventListener("visibilitychange", onVisible);
+
+    // Realtime is the fast path: a publication dispatches on the next poll, but the *ring*
+    // should not wait five seconds after that. The subscription only triggers the same
+    // `check` the timer uses, so there is one reading of "is anything ringing at me" no
+    // matter which path noticed.
+    let removed: (() => void) | null = null;
+    if (SUPABASE_CONFIGURED) {
+      try {
+        const client = getSupabaseBrowserClient();
+        const subscription = client
+          .channel("zenitsu-incoming-ring")
+          .on("postgres_changes", { event: "*", schema: "public", table: "nextvo_call_sessions" }, () => void check())
+          .subscribe();
+        // Removing the channel is what stops the socket, not merely unsubscribing: an
+        // unsubscribed channel still holds a connection open.
+        removed = () => {
+          void client.removeChannel(subscription);
+        };
+      } catch {
+        // Not configured, or the client threw; the poll above carries the feature.
+      }
+    }
+
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
+      try {
+        removed?.();
+      } catch {
+        // A failed teardown must not break unmounting.
+      }
     };
   }, [check]);
 
@@ -169,9 +207,39 @@ export function IncomingCallHost() {
 
   async function act(action: "answer" | "decline") {
     if (!call) return;
+
+    // Guard against a second tap before React has re-rendered `busy`. A double-answered
+    // call is exactly the bug this component used to cause, so the guard lives in a ref
+    // as well as in state: state updates are async, and two taps inside one frame both
+    // read `busy === false`.
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
+
     try {
+      if (action === "answer") {
+        // The call page owns the Answer transition, and only the call page. This
+        // component navigates; it does not POST. It used to do both, and the second
+        // request failed with 409 because the session had already left `ringing` — so
+        // the owner tapped Answer and the call broke.
+        //
+        // Handing off without a write means there is exactly one place that can move
+        // `ringing → connecting`, which is what makes the transition testable.
+        setAnsweredId(call.id);
+        try {
+          window.location.assign(`/zenitsu/call?accept=${call.id}`);
+        } catch {
+          // A blocked navigation must not strand the owner on a dead ring. Release the
+          // guard so Answer can be pressed again, and say why nothing happened.
+          setAnsweredId(null);
+          setError("The call screen could not be opened. Try Answer again.");
+        }
+        return;
+      }
+
+      // Decline is this component's alone: the call page is never reached, so nothing
+      // else can race it.
       const response = await fetch("/api/zenitsu/call/ring", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -185,18 +253,11 @@ export function IncomingCallHost() {
         return;
       }
 
-      if (action === "decline") {
-        setCall(null);
-        return;
-      }
-
-      // Answered. The existing call screen takes over with the session already created, so
-      // the transcript, the cap and the voice all stay in one implementation.
-      setAnsweredId(call.id);
-      window.location.assign(`/zenitsu/call?accept=${call.id}`);
+      setCall(null);
     } catch {
       setError("The server could not be reached. The call is still ringing.");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -245,21 +306,23 @@ export function IncomingCallHost() {
               animation: "nextvo-ring 1.8s ease-out 0.5s infinite",
             }}
           />
-          <div
+          {/* The owner's own portrait of Zenitsu. A letter "Z" in a circle was a
+              placeholder; this is the character people are actually being called by. */}
+          <Image
+            src="/zenitsu-avatar-256.png"
+            alt=""
+            aria-hidden
+            width={80}
+            height={80}
             style={{
               position: "absolute",
               inset: 26,
               borderRadius: "50%",
-              background: "linear-gradient(140deg,#2b4c7e,#101a2e)",
-              display: "grid",
-              placeItems: "center",
-              fontSize: 34,
-              fontWeight: 700,
-              color: "#dce7ff",
+              objectFit: "cover",
+              border: "2px solid rgba(115,209,61,0.5)",
             }}
-          >
-            Z
-          </div>
+            priority
+          />
         </div>
 
         <h1 style={{ margin: "0 0 4px", fontSize: 30, letterSpacing: 1 }}>ZENITSU</h1>

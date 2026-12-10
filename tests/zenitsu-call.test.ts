@@ -54,9 +54,24 @@ test("the turn route and the page agree on the limit", () => {
 
 test("the transport note says where the audio is processed", () => {
   assert.match(CALL_TRANSPORT_NOTE, /browser/i);
-  assert.match(CALL_TRANSPORT_NOTE, /not independently verified|not by a server/i);
-  // It must not claim server-side transcription, because there is none.
-  assert.ok(!/server-side transcription is used/i.test(CALL_TRANSPORT_NOTE));
+  assert.match(CALL_TRANSPORT_NOTE, /not independently verified/i);
+
+  // This test used to accept "not by a server", and the note said exactly that. It was
+  // untrue: Chrome streams the audio to Google and Edge to Microsoft. A privacy statement
+  // that is wrong is worse than none, so the note must now say the audio leaves the device.
+  assert.doesNotMatch(CALL_TRANSPORT_NOTE, /not by a server/i);
+  assert.match(CALL_TRANSPORT_NOTE, /streamed|sent/i);
+  assert.match(CALL_TRANSPORT_NOTE, /Google|Microsoft/i);
+
+  // And it must not claim an on-device recogniser, which is what the old wording implied.
+  assert.doesNotMatch(CALL_TRANSPORT_NOTE, /browser's own recogni[sz]er/i);
+});
+
+test("the call disclosures do not claim the transcription is local", () => {
+  assert.ok(CALL_DISCLOSURES.length >= 3);
+  const joined = CALL_DISCLOSURES.join(" ");
+  assert.doesNotMatch(joined, /transcribed in your browser\./i, "it is not transcribed in the browser");
+  assert.match(joined, /never the audio|only the text/i, "the true part: audio does not reach this server");
 });
 
 test("the page shows the transport note, not just holds it", () => {
@@ -66,7 +81,10 @@ test("the page shows the transport note, not just holds it", () => {
 test("the disclosures cover microphone use, transcript storage and permissions", () => {
   const joined = CALL_DISCLOSURES.join(" ");
   assert.match(joined, /microphone/i);
-  assert.match(joined, /transcribed in your browser/i);
+  // Not "transcribed in your browser": that was the false line. What must be disclosed is
+  // that the browser's speech service does the transcribing and the audio does not come here.
+  assert.match(joined, /speech service|transcribed by your browser/i);
+  assert.match(joined, /never the audio|only the text/i);
   assert.match(joined, /cannot spend money/i);
   assert.match(callPage(), /CALL_DISCLOSURES/, "and the page renders them before the call");
 });
@@ -162,4 +180,20 @@ test("the session routes are admin-only", () => {
 test("feature detection is done at runtime, not assumed", () => {
   // Server-side there is no window, so the helper must say so rather than throw.
   assert.equal(speechRecognitionFeature(), null);
+});
+
+test("the call page shows the server's own reason when audio is off", () => {
+  const page = callPage();
+
+  // The turn route returns `voice: { generated: false, reason }` with a specific cause —
+  // "FISH_API_KEY is not set" and "the provider rejected the key" are different problems
+  // with different fixes. The page used to discard the reason and print a guess, so an
+  // invalid key was reported as "no voice configured", which sends the owner looking in
+  // the wrong place.
+  assert.match(page, /voiceReason/, "the reason must be kept, not dropped");
+  assert.match(page, /payload\.voice\?\.reason/, "taken from the turn response");
+  assert.match(page, /Audio replies are off\{voiceReason \? `: \$\{voiceReason\}` : ""\}/);
+
+  // And the old guess must be gone.
+  assert.ok(!/no voice configured or the provider declined/.test(page), "a fixed guess is not a diagnosis");
 });

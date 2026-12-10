@@ -59,6 +59,41 @@ export const MAX_EVENT_AGE_MINUTES = 30;
  * too — `nextvo_dispatch_event_call` raises unless `auth.role()` is `service_role` — so
  * this is defence in depth rather than the only guard.
  */
+/**
+ * Heals events whose dispatcher died mid-claim, and calls left open by a dead browser.
+ *
+ * Both are recovery rather than delivery, and both are idempotent, so running them on
+ * every poll is safe and cheaper than reasoning about when to run them.
+ *
+ * Why this has to exist at all: a plpgsql EXCEPTION block runs inside the aborted
+ * transaction, so it can re-raise but cannot leave a write behind. When a dispatch fails,
+ * the claim rolls back with it — and when the failure is a compile error, the handler
+ * cannot run at all. Either way the row's fate has to be decided by a *separate*
+ * statement, which is this one.
+ *
+ * Returns counts so a caller can tell "nothing to do" from "the database is unreachable".
+ */
+export async function recoverStaleWork(supabase?: SupabaseClient): Promise<{
+  recoveredEvents: number;
+  sweptCalls: number;
+}> {
+  const client = supabase ?? getSupabaseAdminClient();
+  if (!client) return { recoveredEvents: 0, sweptCalls: 0 };
+
+  // Both are service-role only by grant, which is why this uses the admin client. A
+  // failure is reported as zero rather than thrown: a recovery pass must never be the
+  // reason a dispatch call fails.
+  const [recovered, swept] = await Promise.all([
+    client.rpc("nextvo_recover_stale_dispatches", { p_grace_minutes: 10 }),
+    client.rpc("nextvo_sweep_abandoned_calls", { p_grace_minutes: 20 }),
+  ]);
+
+  return {
+    recoveredEvents: recovered.error ? 0 : Number(recovered.data ?? 0),
+    sweptCalls: swept.error ? 0 : Number(swept.data ?? 0),
+  };
+}
+
 export async function dispatchPendingEventCalls(supabase?: SupabaseClient): Promise<DispatchResult[]> {
   // No client means no Supabase configuration, which is a deployment fault rather than an
   // empty queue. Saying so is better than returning [] and looking successful.

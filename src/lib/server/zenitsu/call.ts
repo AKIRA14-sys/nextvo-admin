@@ -17,9 +17,18 @@ export const MAX_CALL_SECONDS = 15 * 60;
  */
 export const MAX_TURN_CHARS = 1000;
 
-/** How the page should describe the audio path, in one place. */
+/**
+ * How the page should describe the audio path, in one place.
+ *
+ * The earlier wording said speech was "transcribed by the browser's own recogniser, not by
+ * a server". That is not true of any mainstream browser: Chrome and Edge stream the audio to
+ * Google's and Microsoft's speech services respectively, and the Web Speech API only runs
+ * on-device when a language pack is installed and `processLocally` is requested, which this
+ * page does not do. Saying "not by a server" told the owner their voice stayed on the device
+ * when it did not. It now says where the audio actually goes and what that costs them.
+ */
 export const CALL_TRANSPORT_NOTE =
-  "Audio is captured and played in your browser. Speech is transcribed by the browser's own recogniser, not by a server, so the transcript is not independently verified.";
+  "Audio is played in your browser. Your speech is streamed to your browser's speech service (Google for Chrome, Microsoft for Edge) to be transcribed, then only the text is sent here. The transcript is not independently verified, and recognition stops if the browser has no such service — Firefox does not.";
 
 /**
  * Which Fish voice a call should use, if any. Never defaulted to a guess.
@@ -54,7 +63,7 @@ export function speechRecognitionFeature(): "SpeechRecognition" | "webkitSpeechR
  * Zenitsu with the same limits.
  */
 export const CALL_DISCLOSURES = [
-  "Your microphone is used only while the call is live; nothing is recorded to disk.",
-  "Speech is transcribed in your browser. The server stores the text, not the audio.",
+  "Your microphone is used only while the call is live; nothing is recorded to disk here.",
+  "Speech is transcribed by your browser's speech service, not by this app. Only the text reaches this server, never the audio.",
   "Zenitsu still cannot spend money or perform an approved action mid-call.",
 ] as const;
