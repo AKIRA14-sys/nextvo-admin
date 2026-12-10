@@ -42,7 +42,7 @@ test("the overlay renders its content into the DOM", () => {
     "PASS  green Answer button",
     "PASS  red Decline button",
     "PASS  labels beneath buttons",
-    "PASS  avatar present",
+    "PASS  avatar is not the Z placeholder",
     "PASS  disclosure line",
   ]) {
     assert.ok(output.includes(expected), `missing: ${expected}\n${output}`);

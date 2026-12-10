@@ -159,3 +159,19 @@ test("settings are read server-side, never from the request body", () => {
     );
   }
 });
+
+test("the call overlay shows the real portrait, not a letter placeholder", () => {
+  const overlay = read("src/components/IncomingCallHost.tsx");
+  assert.match(overlay, /zenitsu-avatar-256\.png/, "the overlay uses the owner's portrait");
+  assert.match(overlay, /from "next\/image"/, "through next/image, so it is optimised and sized");
+
+  // The old markup was a gradient circle with a bold "Z". Asserting its absence is what
+  // stops a future refactor quietly reverting to the placeholder.
+  assert.doesNotMatch(overlay, />\s*Z\s*</, "the letter placeholder must be gone");
+});
+
+test("the settings page shows who is speaking to you", () => {
+  const page = read("src/app/(admin)/zenitsu/settings/page.tsx");
+  assert.match(page, /zenitsu-avatar-256\.png/);
+  assert.match(page, /alt="Zenitsu"/, "an accessible name, not an empty alt on a meaningful image");
+});

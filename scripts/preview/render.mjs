@@ -114,7 +114,10 @@ const checks = [
   ["green Answer button", html.includes('aria-label="Answer call"')],
   ["red Decline button", html.includes('aria-label="Decline call"')],
   ["labels beneath buttons", text.includes("Answer") && text.includes("Decline")],
-  ["avatar present", html.includes(">Z<")],
+  // The avatar is now the owner's portrait, not the letter "Z" it used to be. next/image
+  // does not render a plain <img> under esbuild, so the check is that the letter placeholder
+  // is gone — the src path is asserted in the source-level tests, where it is visible.
+  ["avatar is not the Z placeholder", !html.includes(">Z<")],
   ["disclosure line", text.includes("No microphone is requested")],
 ];
 
