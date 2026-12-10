@@ -1,7 +1,9 @@
 # Zenitsu voice
 
-**Status:** text-to-speech implemented and unit tested. Never run against the live
-provider — no API key has been used, so no audio has actually been produced.
+**Status:** text-to-speech implemented and unit tested. **Model ids and the paid-fallback
+behaviour were verified against the provider's API reference on 2026-12-05** — but the
+adapter has still never produced audio against the live provider, because the deployed
+credential is rejected (401).
 
 ---
 
@@ -16,20 +18,24 @@ provider — no API key has been used, so no audio has actually been produced.
 
 ## 2. The paid-fallback trap
 
-Fish Audio's own documentation states that if the `model` header is omitted or set to an
-unrecognised value, **the request falls back to `s3-pro`, which is a paid model.**
+Fish Audio's API reference states that if the `model` header is omitted or set to an
+unrecognised value, **the request falls back to `s3-pro`, which is a paid model** ($15 per
+million UTF-8 bytes).
 
 "Unrecognised" includes a typo. So a single missing character in an environment variable
 is the difference between free and a bill.
 
 The adapter therefore refuses to rely on the default:
 
-- The model id is checked against an allow-list of verified free ids
-  (`s2.1-pro-free`, `s3-pro-free`).
-- Anything else — including the paid ids `s2.1-pro` and `s3-pro` — falls back to
-  `s2.1-pro-free`, and a paid id placed on the config object is refused **before any
-  request is made**. There is a test asserting zero fetch calls in that case.
+- The model id is checked against an allow-list of verified free ids (**`s3-pro-free`**,
+  and `s2.1-pro-free` for backwards compatibility).
+- Anything else — including the paid ids `s2.1-pro`, `s3-pro`, `s2-pro` and `drama-3` —
+  falls back to `s3-pro-free`, and a paid id placed on the config object is refused
+  **before any request is made**. There is a test asserting zero fetch calls in that case.
 - The header is always sent explicitly, never omitted.
+- `latency` is sent as `normal`, never `low`: the provider documents that `low` is not
+  available on `s3-pro-free`, so requesting it would be asking for a mode the free tier
+  cannot serve.
 
 ## 3. No invented voice
 
@@ -43,7 +49,7 @@ To enable voice:
 2. Set `FISH_VOICE_ID_ZENITSU` in Vercel. Set `FISH_VOICE_ID_NEZUKO` separately — the two
    agents must not share a voice, for the same reason they do not share a prompt.
 3. Set `FISH_API_KEY`.
-4. Optionally set `FISH_TTS_MODEL`; leaving it unset is safe and means `s2.1-pro-free`.
+4. Optionally set `FISH_TTS_MODEL`; leaving it unset is safe and means `s3-pro-free`.
 
 ## 4. Why audio is not stored
 
@@ -113,3 +119,27 @@ confidence. Committing to one now would be inventing a fact. The decision needs:
   Android, and turns every accidental phrase into a request.
 - Full-screen calls. Android can show a notification-triggered activity, but it cannot
   guarantee a full-screen call UI — the OS decides. No design should promise otherwise.
+
+## 6. Why the default moved from `s2.1-pro-free` to `s3-pro-free`
+
+Recorded 2026-12-05, verified against `docs.fish.audio` rather than assumed.
+
+Three things had changed under this file:
+
+1. **The free tier is now `s3-pro-free`.** It is the same model as the recommended
+   `s3-pro`, at $0 under fair-use limits. The API reference documents it explicitly, and
+   lists it as the way to try the API at no cost.
+2. **The paid fallback changed.** An omitted or unrecognised `model` header now falls back
+   to **`s3-pro`**, not to `s2.1-pro`. An earlier version of this document said
+   `s2.1-pro`; that is no longer what the provider's reference says. The fallback is still
+   a paid model, so the allow-list still exists — what changed is which model the bill
+   would land on.
+3. **`s2.1-pro-free` was announced free only through 2026-11-30.** It is no longer the
+   tier the provider advertises. It is still accepted here so an existing deployment does
+   not break, but using it now logs a warning naming the end date and the replacement.
+
+The lesson is the same one the cron failure taught: a value that is correct on the day it
+is written can become a bill later, and nothing in a unit test notices, because the test
+asserts what the provider used to do. One test in `tests/fish-voice.test.ts` now pins the
+default to the free id of the _same_ model the paid fallback would use, so a retirement is
+a one-word fix rather than a rewrite.

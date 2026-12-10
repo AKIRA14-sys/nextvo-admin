@@ -41,7 +41,7 @@ worst outcome.
 
 |                     |                                                                                                                                                                            |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Provider**        | Fish Audio, `s2.1-pro-free` by default.                                                                                                                                    |
+| **Provider**        | Fish Audio, `s3-pro-free` by default.                                                                                                                                      |
 | **Configured by**   | `FISH_VOICE_ID_ZENITSU` + a Fish API key.                                                                                                                                  |
 | **If unconfigured** | The reply is still written to the transcript; the response says `voice: { generated: false, reason }` and the screen says audio is off. The call continues as a text call. |
 
@@ -145,7 +145,7 @@ export, and an editable note.
 | ----------------------- | -------- | ------------------------------------------------------ |
 | `FISH_API_KEY`          | No       | Replies are text-only; the call still works.           |
 | `FISH_VOICE_ID_ZENITSU` | No       | Voice is off; `voice.generated = false` with a reason. |
-| `FISH_MODEL`            | No       | Defaults to `s2.1-pro-free`.                           |
+| `FISH_MODEL`            | No       | Defaults to `s3-pro-free`.                             |
 
 No STT variable exists, because there is no STT provider.
 

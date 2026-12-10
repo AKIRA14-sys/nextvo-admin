@@ -60,7 +60,7 @@ test("a typo'd or unknown model falls back to the free default, never to paid", 
     FISH_TTS_MODEL: "s2.1-pro-fre", // one character short
   } as unknown as NodeJS.ProcessEnv);
   assert.equal(settings?.model, DEFAULT_FISH_MODEL);
-  assert.equal(settings?.model, "s2.1-pro-free");
+  assert.equal(settings?.model, "s3-pro-free");
 });
 
 test("the model header is always sent explicitly", async () => {
@@ -70,7 +70,7 @@ test("the model header is always sent explicitly", async () => {
   await speak({ text: TEXT, config: config(), fetchImpl: fake.fetchImpl });
   const headers = fake.calls[0].init.headers as Record<string, string>;
   // Omitting this header is what triggers the paid fallback.
-  assert.equal(headers.model, "s2.1-pro-free");
+  assert.equal(headers.model, "s3-pro-free");
   assert.match(headers.Authorization, /^Bearer /);
 });
 
@@ -159,7 +159,7 @@ test("successful audio is returned as bytes with its content type", async () => 
   if (!result.ok) return;
   assert.equal(result.audio.byteLength, 3);
   assert.equal(result.contentType, "audio/mpeg");
-  assert.equal(result.model, "s2.1-pro-free");
+  assert.equal(result.model, "s3-pro-free");
 });
 
 // ---------------------------------------------------------------------------------------
@@ -255,4 +255,48 @@ test("a rejected key is described by shape, never by value", () => {
   const described = describeKeyShape("xyzzy-plain");
   assert.ok(!described.includes("xyzzy-plain"));
   assert.ok(!described.includes("plain"));
+});
+
+test("the default model is the free S3 tier, never the paid one", () => {
+  // The provider's fallback for an omitted or unrecognised model header is `s3-pro`, a
+  // paid model. So the default matters more than it looks: it has to be the free id of
+  // the same model, not the paid id and not a retired one.
+  assert.equal(DEFAULT_FISH_MODEL, "s3-pro-free");
+  assert.ok(!DEFAULT_FISH_MODEL.includes("s2.1"), "the s2.1 free tier ended 2026-11-30");
+
+  // And the paid ids still cannot be reached, by omission or by configuration.
+  for (const paid of ["s3-pro", "s2.1-pro", "s2-pro", "drama-3"]) {
+    assert.ok(!isFreeFishModel(paid), `${paid} is paid and must be refused`);
+  }
+});
+
+test("an unset model resolves to the free tier, not to the provider's paid default", () => {
+  const config = readFishConfig({
+    FISH_API_KEY: "k",
+    FISH_VOICE_ID_ZENITSU: "v",
+  } as unknown as NodeJS.ProcessEnv);
+  assert.equal(config?.model, "s3-pro-free");
+});
+
+test("using the retired s2.1 free tier warns rather than failing silently", () => {
+  // Still accepted, so a deployment that already set it keeps working — but it was
+  // announced free only through 2026-11-30, and sitting on it quietly is how the first
+  // unexpected invoice happens.
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (message: string) => warnings.push(String(message));
+  try {
+    const config = readFishConfig({
+      FISH_API_KEY: "k",
+      FISH_VOICE_ID_ZENITSU: "v",
+      FISH_TTS_MODEL: "s2.1-pro-free",
+    } as unknown as NodeJS.ProcessEnv);
+    assert.equal(config?.model, "s2.1-pro-free", "honoured, not silently rewritten");
+  } finally {
+    console.warn = original;
+  }
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /s2\.1-pro-free/);
+  assert.match(warnings[0]!, /2026-11-30/);
+  assert.match(warnings[0]!, /s3-pro-free/, "and says what to use instead");
 });

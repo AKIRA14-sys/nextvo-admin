@@ -118,7 +118,7 @@ No values here, and no secrets in any client bundle — a Stage 9 test reads eve
 | `SUPABASE_SERVICE_ROLE_KEY`                                          | server-origin turns, export | server turns fall back to `typed`       |
 | `FISH_API_KEY`                                                       | voice                       | text-only; the call still works         |
 | `FISH_VOICE_ID_ZENITSU`                                              | Zenitsu's voice             | `voice.generated = false` with a reason |
-| `FISH_TTS_MODEL`                                                     | voice model                 | `s2.1-pro-free`                         |
+| `FISH_TTS_MODEL`                                                     | voice model                 | `s3-pro-free`                           |
 | `NVIDIA_API_KEY`                                                     | primary LLM                 | next provider                           |
 | `GEMINI_API_KEY`                                                     | fallback LLM                | next provider                           |
 | `OPENROUTER_API_KEY`                                                 | last fallback               | replies fail honestly                   |
