@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { lagosDayRange } from "@/lib/lagos-time";
-import { isForwardLooking, parseRange } from "./dates";
+import { endsBeforeShopStart, isForwardLooking, parseRange, shopStartLabel, startsBeforeShopStart } from "./dates";
 
 /**
  * Zenitsu's tool layer.
@@ -36,12 +36,21 @@ const TZ = "Africa/Lagos";
 
 export { lagosDayRange, lagosDayStart } from "@/lib/lagos-time";
 
-function period(start: Date, end: Date, now?: Date) {
+function period(start: Date, end: Date, now?: Date, truncated = false) {
   const partial = now ? end.getTime() > now.getTime() : false;
   return {
     start: start.toISOString(),
     end: end.toISOString(),
     timezone: TZ,
+    // True when the requested range reached back before the shop existed. The figures
+    // cover only the part that is real, and the model is told so it cannot imply that the
+    // earlier stretch was a period of no trading.
+    ...(truncated
+      ? {
+          starts_before_shop: true,
+          note: `The shop's database starts on ${shopStartLabel()}. Figures cover only the part of this period from then.`,
+        }
+      : {}),
     // True when the window has not finished yet. A partial day's revenue is a running
     // total, and saying "revenue today" without that word overstates the day.
     partial,
@@ -65,6 +74,7 @@ export type ToolName =
   | "low_stock_products"
   | "top_products"
   | "orders_needing_attention"
+  | "catalog_summary"
   | "request_approval";
 
 export type ToolDefinition = {
@@ -107,6 +117,13 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     kind: "read",
     description: "Best-selling products by units in a period, from real order items.",
     args: '{"start":"ISO date","end":"ISO date","limit": number} — omit dates for last 30 days',
+  },
+  {
+    name: "catalog_summary",
+    kind: "read",
+    description:
+      "How many products the catalogue holds, and how many are active vs inactive. This is the catalogue, not sales: a product existing or being priced is not revenue.",
+    args: "{} — no arguments",
   },
   {
     name: "orders_needing_attention",
@@ -154,11 +171,34 @@ function resolvePeriod(
   now: Date,
   tool: string,
   defaults?: { start: Date; end: Date },
-): { ok: true; start: Date; end: Date; partial: boolean } | { ok: false; result: ToolResult } {
+): { ok: true; start: Date; end: Date; partial: boolean; truncated: boolean } | { ok: false; result: ToolResult } {
   const base = defaults ?? lagosDayRange(now);
   const parsed = parseRange(args, { ...base, asOf: now });
   if (!parsed.ok) return { ok: false, result: failure(tool, parsed.reason, now) };
-  return { ok: true, start: parsed.start, end: parsed.end, partial: isForwardLooking(parsed.end, now) };
+
+  // The shop's database starts on 11 November 2026. A range entirely before that is not a
+  // zero-revenue period, it is a period that does not exist for this shop, and the reply
+  // must say which rather than reporting zeros the owner could mistake for a bad month.
+  if (endsBeforeShopStart(parsed.end)) {
+    return {
+      ok: false,
+      result: failure(
+        tool,
+        `Zenitsu was set up on ${shopStartLabel()}, so there is no earlier data to report — this shop did not exist before then. Ask about a period from ${shopStartLabel()} onwards.`,
+        now,
+      ),
+    };
+  }
+
+  return {
+    ok: true,
+    start: parsed.start,
+    end: parsed.end,
+    partial: isForwardLooking(parsed.end, now),
+    // The range reaches back before the shop existed. The caller reports the window it
+    // actually covers instead of implying a full period of trading.
+    truncated: startsBeforeShopStart(parsed.start),
+  };
 }
 
 /**
@@ -185,6 +225,8 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
         return await topProducts(call.args ?? {}, context, now);
       case "orders_needing_attention":
         return await ordersNeedingAttention(call.args ?? {}, context, now);
+      case "catalog_summary":
+        return await catalogSummary(context, now);
       case "request_approval":
         return await requestApproval(call.args ?? {}, context, now);
       default:
@@ -199,7 +241,7 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
 async function revenueSummary(args: Record<string, unknown>, context: ToolContext, now: Date): Promise<ToolResult> {
   const window = resolvePeriod(args, now, "revenue_summary");
   if (!window.ok) return window.result;
-  const { start, end } = window;
+  const { start, end, truncated } = window;
   const supabase = context.supabase;
 
   // Verified revenue: the only figure treated as received money.
@@ -255,7 +297,7 @@ async function revenueSummary(args: Record<string, unknown>, context: ToolContex
     tool: "revenue_summary",
     data_available: true,
     read_at: readAt(now),
-    period: period(start, end, now),
+    period: period(start, end, now, truncated),
     data: {
       verified_paid_revenue_ngn: Number(revenue.data ?? 0),
       orders_by_fulfilment_status: statusCounts,
@@ -292,7 +334,7 @@ async function orderStatusBreakdown(
 ): Promise<ToolResult> {
   const window = resolvePeriod(args, now, "order_status_breakdown");
   if (!window.ok) return window.result;
-  const { start, end } = window;
+  const { start, end, truncated } = window;
 
   const totals = await context.supabase.rpc("nextvo_admin_order_totals", {
     p_start: start.toISOString(),
@@ -312,7 +354,7 @@ async function orderStatusBreakdown(
     tool: "order_status_breakdown",
     data_available: true,
     read_at: readAt(now),
-    period: period(start, end, now),
+    period: period(start, end, now, truncated),
     data: {
       by_status: totals.data ?? [],
       orders_with_balance_due: (unpaid.data ?? []).length,
@@ -327,7 +369,7 @@ async function customerRegistrations(
 ): Promise<ToolResult> {
   const window = resolvePeriod(args, now, "customer_registrations");
   if (!window.ok) return window.result;
-  const { start, end } = window;
+  const { start, end, truncated } = window;
 
   // The admin RPC pages auth.users through a definer function; there is no direct read.
   const customers = await context.supabase.rpc("nextvo_admin_list_customers", {
@@ -347,7 +389,7 @@ async function customerRegistrations(
     tool: "customer_registrations",
     data_available: true,
     read_at: readAt(now),
-    period: period(start, end, now),
+    period: period(start, end, now, truncated),
     data: {
       registrations_in_period: inPeriod.length,
       // Named so the model can offer a warm acknowledgement without exposing more than needed.
@@ -385,13 +427,45 @@ async function lowStockProducts(args: Record<string, unknown>, context: ToolCont
   };
 }
 
+/**
+ * Counts the catalogue, and says plainly that a catalogue is not a sales figure.
+ *
+ * Asked "how many products do we have", the assistant had no tool that could answer, so it
+ * guessed — it once reported 42 against a catalogue of 18. The reply carries an explicit
+ * reminder because the model is what turns these numbers into prose, and the most common
+ * error is to treat a listed price as money received.
+ */
+async function catalogSummary(context: ToolContext, now: Date): Promise<ToolResult> {
+  const [total, active, inactive] = await Promise.all([
+    context.supabase.from("products").select("id", { count: "exact", head: true }),
+    context.supabase.from("products").select("id", { count: "exact", head: true }).eq("active", true),
+    context.supabase.from("products").select("id", { count: "exact", head: true }).eq("active", false),
+  ]);
+
+  const failed = [total, active, inactive].find((entry) => entry.error);
+  if (failed?.error) return failure("catalog_summary", failed.error.message, now);
+  if (total.count === null) return failure("catalog_summary", "The catalogue count could not be read.", now);
+
+  return {
+    tool: "catalog_summary",
+    data_available: true,
+    read_at: readAt(now),
+    data: {
+      total_products: total.count,
+      active_products: active.count ?? 0,
+      inactive_products: inactive.count ?? 0,
+      note: "These are catalogue counts only. They are not sales, and no revenue is implied by a product existing.",
+    },
+  };
+}
+
 async function topProducts(args: Record<string, unknown>, context: ToolContext, now: Date): Promise<ToolResult> {
   const window = resolvePeriod(args, now, "top_products", {
     start: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000),
     end: now,
   });
   if (!window.ok) return window.result;
-  const { start, end } = window;
+  const { start, end, truncated } = window;
   const limitRaw = Number(args.limit);
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 20) : 10;
 
@@ -410,7 +484,7 @@ async function topProducts(args: Record<string, unknown>, context: ToolContext, 
     tool: "top_products",
     data_available: true,
     read_at: readAt(now),
-    period: period(start, end, now),
+    period: period(start, end, now, truncated),
     data: {
       top: rows.map((row) => ({
         product_name: row.product_name ?? "Unknown product",

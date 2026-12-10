@@ -146,7 +146,10 @@ export async function POST(request: NextRequest) {
   // The owner can set the voice in Settings; the environment remains the fallback so an
   // install configured the old way keeps working without touching the new page.
   const callSettings = await loadZenitsuSettings(writer as never);
-  const fish = readFishConfig(process.env, callSettings.voiceId || voiceForCall());
+  // The third argument is the voice id itself. The second is an environment variable NAME,
+  // and passing the id there made the provider look for a variable named after the id —
+  // it found nothing, so the call had no voice even with one configured.
+  const fish = readFishConfig(process.env, "FISH_VOICE_ID_ZENITSU", callSettings.voiceId || voiceForCall());
   let voice: { generated: boolean; audioBase64?: string; contentType?: string; reason?: string } = {
     generated: false,
     // Distinguishes the two setup failures: no key at all, versus a key but no voice id.

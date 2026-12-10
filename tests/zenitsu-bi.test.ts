@@ -273,7 +273,9 @@ test("a period that has not finished is marked partial", async () => {
   assert.equal((today.period as Record<string, unknown>)?.partial, true, "today is still running");
 
   const past = await runTool(
-    { name: "revenue_summary", args: { start: "2026-11-01", end: "2026-11-10" } },
+    // A finished period inside the shop's life. The old dates here (1–10 November) predate
+    // the database, which the floor now refuses instead of reporting zeros.
+    { name: "revenue_summary", args: { start: "2026-11-20", end: "2026-11-30" } },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     { supabase: client as any, now: () => NOW },
   );

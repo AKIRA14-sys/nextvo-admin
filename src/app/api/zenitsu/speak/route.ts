@@ -4,6 +4,7 @@ import { BodyLimitError, readBoundedJson } from "@/lib/server/bounded-body";
 import { isAuthorizedAdmin } from "@/lib/supabase/config";
 import { getSupabaseServerClient } from "@/lib/supabase/server";
 import { MAX_TTS_CHARS, readFishConfig, speak } from "@/lib/server/voice/fish";
+import { loadZenitsuSettings } from "@/lib/zenitsu-settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,6 +30,14 @@ function json(body: unknown, status = 200) {
 
 const bodySchema = z.object({
   text: z.string().trim().min(1).max(MAX_TTS_CHARS),
+  /**
+   * Which surface is speaking, not which voice to use.
+   *
+   * The voice is resolved on the server either way, so a browser can never choose a voice —
+   * it can only say "this is a call", which means "use the configured call voice". The chat
+   * screen omits this and keeps its existing environment voice, unchanged.
+   */
+  surface: z.enum(["chat", "call"]).optional(),
 });
 
 export async function POST(request: NextRequest) {
@@ -56,7 +65,15 @@ export async function POST(request: NextRequest) {
   const parsed = bodySchema.safeParse(raw);
   if (!parsed.success) return json({ error: `Text must be 1 to ${MAX_TTS_CHARS} characters.` }, 400);
 
-  const config = readFishConfig(process.env, "FISH_VOICE_ID_ZENITSU");
+  // A call uses the voice configured in Zenitsu settings, falling back to the environment.
+  // Chat omits the field and is deliberately left exactly as it was.
+  let voiceId: string | null = null;
+  if (parsed.data.surface === "call") {
+    const callSettings = await loadZenitsuSettings(supabase as never);
+    voiceId = callSettings.voiceId || null;
+  }
+
+  const config = readFishConfig(process.env, "FISH_VOICE_ID_ZENITSU", voiceId);
   const result = await speak({ text: parsed.data.text, config });
 
   if (!result.ok) {

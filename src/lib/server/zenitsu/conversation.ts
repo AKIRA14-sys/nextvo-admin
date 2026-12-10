@@ -19,6 +19,37 @@ import { describeTools, runTool, TOOL_DEFINITIONS, type ToolCall, type ToolName,
  * fabrication than an empty array.
  */
 
+/**
+ * Tools that read the shop's real figures.
+ *
+ * `request_approval` is excluded: it is an action, not evidence, so a turn that only asked
+ * for approval must not be reported as having data behind it.
+ */
+const BUSINESS_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
+  "revenue_summary",
+  "order_status_breakdown",
+  "customer_registrations",
+  "low_stock_products",
+  "top_products",
+  "orders_needing_attention",
+  "catalog_summary",
+]);
+
+/**
+ * Words that mean "this is about the shop's numbers".
+ *
+ * Deliberately conservative: it is only consulted when the model answered *without*
+ * calling any tool. A false positive costs one honest "I could not read the figures"
+ * instead of an invented revenue figure, which is the right way round. Greetings,
+ * writing help and questions about Zenitsu itself do not match.
+ */
+const BUSINESS_QUESTION =
+  /\b(revenue|sales?|sold|orders?|earn(?:ed|ings)?|made|make|profit|income|turnover|money|paid|payments?|customers?|products?|catalogue|catalog|inventory|stock|how (?:much|many)|total|report|figures?|numbers?|dashboard|today|yesterday|week|month|year|best.?sell\w*|top.?sell\w*|trend|compare|performance)\b/i;
+
+function looksLikeBusinessQuestion(message: string): boolean {
+  return BUSINESS_QUESTION.test(message);
+}
+
 /** Tools the chat surface may use. Approval raising is included; nothing destructive is. */
 export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "revenue_summary",
@@ -27,6 +58,7 @@ export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "low_stock_products",
   "top_products",
   "orders_needing_attention",
+  "catalog_summary",
   "request_approval",
 ]);
 
@@ -132,6 +164,13 @@ export type ConversationOptions = {
   settings?: ZenitsuSettings;
   /** The owner's new message. */
   message: string;
+  /**
+   * Which tools this surface may use. Absent means the full chat set.
+   *
+   * The call screen passes a smaller set, and this used to be ignored, so a surface could
+   * not actually restrict what the assistant was offered.
+   */
+  allowed?: ReadonlySet<ToolName>;
   gateway?: GatewayOptions;
   now?: () => Date;
   maxRounds?: number;
@@ -155,7 +194,10 @@ export const HISTORY_TURN_LIMIT = 8;
  * as today's. Each turn re-reads what it needs.
  */
 export async function converse(options: ConversationOptions): Promise<ConversationResult> {
-  const allowed = CHAT_TOOLS;
+  // The caller decides which tools this surface may use. This was hardcoded to CHAT_TOOLS,
+  // so a call that passed a restricted set still received every chat tool — the parameter
+  // was accepted and ignored.
+  const allowed = options.allowed ?? CHAT_TOOLS;
   const now = options.now ?? (() => new Date());
   const maxRounds = options.maxRounds ?? MAX_TOOL_ROUNDS;
 
@@ -214,7 +256,27 @@ export async function converse(options: ConversationOptions): Promise<Conversati
 
     const call = parseToolCall(result.text);
     if (!call) {
-      // No tool requested: this is the answer.
+      // No tool requested. This is only an acceptable answer to a question that does not
+      // concern the shop's numbers.
+      //
+      // The bug this prevents: asked "how much did we make", the model answered from
+      // nothing with a confident ₦1.4 million and nine orders, quoting no tool at all.
+      // The turn was reported as a success, so the UI showed "Live data" while every
+      // figure in it was invented. Real data exists — 18 products, 0 orders — and the
+      // owner was told the opposite.
+      //
+      // A business question must be answered from a tool. If the model skipped the tool on
+      // such a question, say so plainly rather than passing invention off as data.
+      if (toolResults.length === 0 && looksLikeBusinessQuestion(options.message)) {
+        return {
+          ok: false,
+          failure: "no_tool_data",
+          message:
+            "I could not read the shop's figures for that answer, and I will not guess them. Ask me again, or check the dashboard directly.",
+          toolResults,
+        };
+      }
+
       return {
         ok: true,
         reply: result.text.trim(),
@@ -306,6 +368,8 @@ export async function runZenitsuTurn(options: {
     history,
     memoryBlock,
     settings: options.settings,
+    // Previously dropped here, so every call surface silently received all chat tools.
+    allowed: options.allowed,
     gateway: options.gateway,
     now: options.now,
   });
@@ -318,7 +382,14 @@ export async function runZenitsuTurn(options: {
   return {
     text: result.reply,
     provider: result.provider ?? null,
-    dataAvailable: failedReads.length === 0,
+    // "Data available" must mean business figures were actually read this turn.
+    //
+    // This used to be `failedReads.length === 0`, which is true when *no tool ran at all* —
+    // so a turn that quoted nothing but invention was labelled "Live data". It now requires
+    // a business tool to have succeeded.
+    dataAvailable:
+      failedReads.length === 0 &&
+      result.toolResults.some((entry) => BUSINESS_TOOLS.has(entry.tool as ToolName) && entry.data_available),
     unavailable: [...unavailable, ...failedReads],
   };
 }

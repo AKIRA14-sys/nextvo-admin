@@ -94,6 +94,47 @@ export function parseRange(
   return { ok: true, start: resolvedStart, end: resolvedEnd, asOf: defaults.asOf };
 }
 
+/**
+ * The first day this shop's database existed: 11 November 2026, Africa/Lagos.
+ *
+ * There is no data before this date because there was no database before it. Asked for
+ * "last year" or "2024", a report computed over an empty range returns zeros, and zeros
+ * read as "you earned nothing" — which is a false statement about a period that predates
+ * the shop. This floor lets a caller say what actually happened instead.
+ */
+export const SHOP_FIRST_DAY = { year: 2026, month: 11, day: 11 } as const;
+
+/** Midnight on the first day of trading, Lagos time, as an instant. */
+export function shopStartInstant(): Date {
+  // Lagos is UTC+1 with no daylight saving, so the offset is constant for this purpose.
+  return new Date(
+    Date.UTC(SHOP_FIRST_DAY.year, SHOP_FIRST_DAY.month - 1, SHOP_FIRST_DAY.day, 0, 0, 0) - 60 * 60 * 1000,
+  );
+}
+
+/** Formats the floor for a message an owner will read. */
+export function shopStartLabel(): string {
+  return "11 November 2026";
+}
+
+/**
+ * True when the whole requested range ends before the shop existed.
+ *
+ * The range is compared against the start instant, so asking for "2026-11-10" alone is
+ * squarely before the shop and is refused, while "this month" in December 2026 is partly
+ * inside it and is answered normally.
+ */
+export function endsBeforeShopStart(end: Date): boolean {
+  // Strictly before: an end exactly at the opening instant is the first moment of the
+  // shop's life, not a period that precedes it.
+  return end.getTime() < shopStartInstant().getTime();
+}
+
+/** True when the range starts before the shop existed but does not end before it. */
+export function startsBeforeShopStart(start: Date): boolean {
+  return start.getTime() < shopStartInstant().getTime();
+}
+
 /** True when the resolved range ends in the future, which makes it a partial period. */
 export function isForwardLooking(end: Date, now: Date): boolean {
   return end.getTime() > now.getTime();

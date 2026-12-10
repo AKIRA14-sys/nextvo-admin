@@ -122,9 +122,21 @@ export type FishResult = FishSuccess | FishFailure;
  * because a made-up `reference_id` would produce a briefing read aloud in an arbitrary
  * stranger's voice.
  */
+/**
+ * Reads the voice configuration.
+ *
+ * `voiceKey` is the NAME of an environment variable, not a voice id. Passing an id here
+ * looks up an environment variable named after the id, which does not exist, so the result
+ * is `referenceId: null` — no voice at all. The call screen did exactly that, which is why
+ * call audio was silent even with a voice configured in settings.
+ *
+ * `referenceId` is the way to supply an actual id: it wins over the environment lookup, and
+ * is still required to be non-empty so nothing is invented.
+ */
 export function readFishConfig(
   env: NodeJS.ProcessEnv = process.env,
   voiceKey = "FISH_VOICE_ID_ZENITSU",
+  referenceId?: string | null,
 ): FishConfig | null {
   const apiKey = env.FISH_API_KEY?.trim();
   if (!apiKey) return null;
@@ -142,8 +154,10 @@ export function readFishConfig(
     );
   }
 
-  const referenceId = env[voiceKey]?.trim() || null;
-  return { apiKey, referenceId, model };
+  // An explicit id wins; otherwise read the named variable. Empty strings are not ids.
+  const explicit = typeof referenceId === "string" ? referenceId.trim() : "";
+  const fromEnv = env[voiceKey]?.trim() || "";
+  return { apiKey, referenceId: explicit || fromEnv || null, model };
 }
 
 export function isFreeFishModel(value: string | undefined | null): value is FishModel {

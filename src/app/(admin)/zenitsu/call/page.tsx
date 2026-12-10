@@ -210,7 +210,7 @@ export default function CallPage() {
         const response = await fetch("/api/zenitsu/speak", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text }),
+          body: JSON.stringify({ text, surface: "call" }),
         });
         if (!response.ok) {
           const errorPayload = (await response.json().catch(() => ({}))) as { error?: string };
@@ -334,13 +334,6 @@ export default function CallPage() {
     [thinking, endCall, speak],
   );
 
-  const startListening = useCallback(() => {
-    // Unmuting is what "Speak" means now: the controller owns starting and restarting.
-    setMicMuted(false);
-    setInterim("");
-    controllerRef.current?.resume();
-  }, []);
-
   /**
    * Requests the microphone through the classifier and reports the outcome on screen.
    *
@@ -427,6 +420,51 @@ export default function CallPage() {
     controllerRef.current = controller;
     controller.start();
   }, [say]);
+
+  /**
+   * The microphone button.
+   *
+   * It must genuinely start the microphone, in every state it can be pressed:
+   *
+   * - no controller yet (the call never started one, or it failed) → build it and start;
+   * - controller exists but the owner muted it → unmute, which is a distinct operation
+   *   because `mute()` used to be permanent and `resume()` refuses while muted;
+   * - controller exists and is paused for playback → resume.
+   *
+   * The previous version only called `resume()`, so pressing the button on a call where no
+   * controller existed did nothing at all — the microphone stayed off and the only way to
+   * talk was typing. That is the "I can only type now" report.
+   */
+  const startListening = useCallback(() => {
+    setInterim("");
+    setError(null);
+
+    const controller = controllerRef.current;
+    if (!controller) {
+      // Nothing has been built yet. Build and start it rather than silently doing nothing.
+      startRecognition();
+      setMicMuted(false);
+      return;
+    }
+
+    if (controller.isMuted()) {
+      controller.unmute();
+    } else {
+      controller.resume();
+    }
+    setMicMuted(false);
+
+    // If recognition is unavailable the controller cannot help, so say so instead of
+    // leaving a button that appears to work.
+    if (speechSupport === "no") {
+      setMicFailure({
+        kind: "unsupported",
+        recoverable: false,
+        message:
+          "This browser has no speech recognition. Chrome and Edge have it; Firefox does not. You can type instead.",
+      });
+    }
+  }, [startRecognition, speechSupport]);
 
   /**
    * Joins a call that Zenitsu initiated.

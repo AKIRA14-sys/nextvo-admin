@@ -178,6 +178,31 @@ check(
 );
 
 // ---------------------------------------------------------------------------------------
+// Test G2: the microphone button genuinely restarts listening
+// ---------------------------------------------------------------------------------------
+// The bug: the button only called resume(), so when no controller existed it did nothing
+// and the owner could only type. Pressing it must produce a live, started recognizer.
+const instancesBeforeMic = Speech.instances.length;
+if (buttonByText("Mic off") || buttonByText("Listening")) {
+  await click(buttonByText("Mic off") ? "Mic off" : "Listening"); // mute
+  await settle(150);
+  const muted = buttonByText("Mic off");
+  check("muting turns the button into Mic off", Boolean(muted), String(Boolean(muted)));
+  if (muted) {
+    await click("Mic off"); // this is the press that used to do nothing
+    await settle(300);
+  }
+}
+const startedAfterPress = Speech.instances.some((instance) => instance.started);
+check(
+  "pressing the mic button restarts listening",
+  startedAfterPress,
+  `instances=${Speech.instances.length} (was ${instancesBeforeMic}), started=${Speech.instances
+    .map((i) => i.started)
+    .join(",")}`,
+);
+
+// ---------------------------------------------------------------------------------------
 // Test H: End call
 // ---------------------------------------------------------------------------------------
 if (buttonByText("End call")) {

@@ -73,6 +73,8 @@ export type RecognitionController = {
   resume: () => void;
   /** The owner muted the microphone. */
   mute: () => void;
+  /** The owner wants to be heard again. Clears the mute and starts listening. */
+  unmute: () => void;
   /** Ends listening for the rest of the call. Late events cannot restart it. */
   stop: () => void;
   isListening: () => boolean;
@@ -234,6 +236,12 @@ export function createRecognitionController(options: RecognitionControllerOption
         running = false;
       }
       setListening(false);
+    },
+    unmute() {
+      if (stopped) return;
+      muted = false;
+      wanted = true;
+      attempt();
     },
     stop() {
       stopped = true;
