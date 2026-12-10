@@ -20,18 +20,29 @@ application tests instead, not by these.
 
 ## Apply order
 
-| #   | File                                                | Stage | Kind                   |
-| --- | --------------------------------------------------- | ----- | ---------------------- |
-| 1   | `20261207090000_nextvo_zenitsu_history_memory.sql`  | 1     | additive               |
-| 2   | `20261207120000_nextvo_bi_revenue_accuracy.sql`     | 2     | additive + one replace |
-| 3   | `20261207180000_nextvo_zenitsu_execution_audit.sql` | 3     | additive + one replace |
-| 4   | `20261207210000_nextvo_zenitsu_notifications.sql`   | 4     | additive               |
-| 5   | `20261207230000_nextvo_zenitsu_calls.sql`           | 6     | additive + one amend   |
-| 6   | `20261207233000_nextvo_call_history_security.sql`   | 8     | additive               |
+| #   | File                                                    | Stage | Kind                             |
+| --- | ------------------------------------------------------- | ----- | -------------------------------- |
+| 1   | `20261207090000_nextvo_zenitsu_history_memory.sql`      | 1     | additive                         |
+| 2   | `20261207120000_nextvo_bi_revenue_accuracy.sql`         | 2     | additive + one replace           |
+| 3   | `20261207180000_nextvo_zenitsu_execution_audit.sql`     | 3     | additive + one replace           |
+| 4   | `20261207210000_nextvo_zenitsu_notifications.sql`       | 4     | additive                         |
+| 5   | `20261207230000_nextvo_zenitsu_calls.sql`               | 6     | additive + one amend             |
+| 6   | `20261207233000_nextvo_call_history_security.sql`       | 8     | additive                         |
+| 7   | `20261208090000_nextvo_zenitsu_product_event_calls.sql` | 10    | additive + one widen             |
+| 8   | `20261209090000_nextvo_publication_capture_fix.sql`     | fix   | replaces trigger + 2 fns; adds 3 |
 
 Everything earlier than these is already in `main` and should already be applied. These
-seven files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
+eight files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
 and each assumes the one before it.
+
+**File 8 fixes file 7 and must be applied after it.** File 7's trigger was
+`before update of active`, which never fires when a product is inserted already active —
+and that is exactly how the product editor creates one. It also required `auth.uid()`,
+which is null for every service-role write. File 8 replaces that trigger and the capture
+function, removes the quiet window from the `product_published` rule, and changes dispatch
+so `dispatched` is written only after the call row exists. It is additive and idempotent:
+no row is rewritten, no column dropped. **Without file 8, publishing a new product
+produces no call at all.** Its header lists verification queries and rollback.
 
 **One amendment, not a rewrite.** File 5 (`calls`) and file 6 (`call_history_security`)
 are separate because the second was written after the first had been tested and the tests

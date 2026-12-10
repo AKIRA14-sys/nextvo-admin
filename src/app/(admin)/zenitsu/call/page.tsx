@@ -326,29 +326,58 @@ export default function CallPage() {
    * database as the first transcript turn, which is why the transcript is loaded rather
    * than emptied.
    */
-  const acceptIncoming = useCallback(
+  /**
+   * Adopts a call the overlay already answered.
+   *
+   * This function used to POST `answer` — the same request the overlay had just made —
+   * so by the time it ran the session had already moved to `connecting` and the database
+   * refused it. The owner tapped Answer once and the call page reported "that call is no
+   * longer ringing" while the session sat in `connecting` with nothing driving it.
+   *
+   * Now the transition belongs to the call page alone (see `answerIncoming`), and this
+   * only *reads* the session it is told to open. There is one writer, so there is one
+   * transition, whatever the overlay did.
+   *
+   * The microphone is still requested here, before anything else, because a call screen
+   * that opens and then silently cannot hear you is worse than one that explains itself.
+   */
+  const adoptIncoming = useCallback(
     async (callId: string) => {
       setError(null);
       setMicFailure(null);
       setState("starting");
       try {
-        // Microphone first: an answered call with a dead microphone is worse than a
-        // declined one, and the owner is not left on a silent line.
-        const mic = await ensureMicrophone();
-        if (!mic) return;
-
-        const response = await fetch("/api/zenitsu/call/ring", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ callId, action: "answer" }),
+        const response = await fetch(`/api/zenitsu/call/ring?adopt=${encodeURIComponent(callId)}`, {
+          cache: "no-store",
         });
         const payload = (await response.json().catch(() => ({}))) as {
-          call?: { id: string; openingMessage?: string | null };
+          call?: {
+            id: string;
+            status?: string;
+            openingMessage?: string | null;
+            opening_message?: string | null;
+          } | null;
+          status?: string | null;
           error?: string;
         };
-        if (!response.ok || !payload.call) {
-          throw new Error(payload.error ?? "That call is no longer ringing.");
+
+        if (!response.ok) throw new Error(payload.error ?? "That call could not be opened.");
+
+        if (!payload.call) {
+          // Exactly the cases the old code turned into a 409 with no explanation: the
+          // call was answered in another tab, declined, or let expire. Say which.
+          const ended = payload.status ?? "gone";
+          const messages: Record<string, string> = {
+            ended: "That call already ended.",
+            declined: "That call was declined.",
+            missed: "That call was missed — it stopped ringing before it was answered.",
+            failed: "That call failed to connect.",
+            gone: "That call no longer exists.",
+          };
+          throw new Error(messages[ended] ?? "That call is no longer available.");
         }
+
+        const opening = payload.call.openingMessage ?? payload.call.opening_message ?? null;
 
         sessionRef.current = payload.call.id;
         setSessionId(payload.call.id);
@@ -357,31 +386,31 @@ export default function CallPage() {
         setElapsed(0);
 
         // The server wrote the opening line as turn 1; show it before listening.
-        setTurns(payload.call.openingMessage ? [{ role: "zenitsu", text: payload.call.openingMessage, at: 0 }] : []);
+        setTurns(opening ? [{ role: "zenitsu", text: opening, at: 0 }] : []);
         setState("live");
 
-        // Speak the reason for the call, using the same voice path as any reply.
-        if (payload.call.openingMessage) await speakReply(payload.call.openingMessage);
+        // Microphone after the session is adopted, so a denied permission leaves a call
+        // that can still be ended cleanly instead of one stuck in `starting`.
+        const mic = await ensureMicrophone();
+        if (!mic) {
+          // Not fatal: text input still works, and the transcript persists. The screen
+          // explains the microphone problem via micFailure.
+          setState("live");
+          return;
+        }
+
+        // Speak the reason for the call, using the same voice path as any reply. A TTS
+        // failure must not end the call — speakReply already degrades to text.
+        if (opening) await speakReply(opening);
 
         startRecognition();
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : "The call could not be answered.");
+        setError(caught instanceof Error ? caught.message : "The call could not be opened.");
         setState("idle");
       }
     },
     [ensureMicrophone, speakReply, startRecognition],
   );
-
-  // An incoming call arrives here as ?accept=<id>. The overlay already answered it, so
-  // this only adopts the session; guarding on the id being plausible keeps a malformed URL
-  // from reaching the API at all.
-  const acceptedRef = useRef(false);
-  useEffect(() => {
-    if (!acceptId || acceptedRef.current) return;
-    if (!/^[0-9a-f-]{36}$/i.test(acceptId)) return;
-    acceptedRef.current = true;
-    void acceptIncoming(acceptId);
-  }, [acceptId, acceptIncoming]);
 
   const startCall = useCallback(async () => {
     setError(null);
@@ -415,6 +444,20 @@ export default function CallPage() {
       setState("idle");
     }
   }, [ensureMicrophone, startRecognition]);
+
+  // An incoming call arrives here as ?accept=<id>, already answered by the overlay. This
+  // only adopts it; see adoptIncoming for why it must not answer again.
+  //
+  // The guard is a ref rather than state because React StrictMode mounts effects twice in
+  // development, and two adoptions would each request the microphone. It also means a
+  // re-render with the same id cannot re-open a call the owner already closed.
+  const adoptedRef = useRef(false);
+  useEffect(() => {
+    if (!acceptId || adoptedRef.current) return;
+    if (!/^[0-9a-f-]{36}$/i.test(acceptId)) return;
+    adoptedRef.current = true;
+    void adoptIncoming(acceptId);
+  }, [acceptId, adoptIncoming]);
 
   // Leaving the page must not leave a session open.
   useEffect(() => {

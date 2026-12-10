@@ -1,5 +1,5 @@
 import { isDenied, json, requireAdmin } from "@/lib/server/zenitsu/guard";
-import { dispatchPendingEventCalls, sweepMissedCalls } from "@/lib/server/zenitsu/event-calls";
+import { dispatchPendingEventCalls, recoverStaleWork, sweepMissedCalls } from "@/lib/server/zenitsu/event-calls";
 
 /**
  * Drains the event outbox.
@@ -22,6 +22,11 @@ export async function POST() {
   if (isDenied(context)) return context.response;
 
   try {
+    // Heal first: an event whose dispatcher died is invisible to the queue read below, and
+    // a `connecting` session left by a closed tab blocks the one-ring-at-a-time rule.
+    // Running recovery before the read is what makes both self-healing rather than manual.
+    await recoverStaleWork();
+
     const [dispatched, missed] = await Promise.all([dispatchPendingEventCalls(), sweepMissedCalls()]);
     return json({
       dispatched: dispatched.filter((result) => result.outcome === "ringing").length,

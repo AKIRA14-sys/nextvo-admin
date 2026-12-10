@@ -69,6 +69,14 @@ $$;
 
 ${SUPABASE_ROLES.map((role) => `do $$ begin create role ${role} nologin; exception when duplicate_object then null; end $$;`).join("\n")}
 
+/* Supabase's service_role is not magic: it has BYPASSRLS and a blanket grant on the public
+   schema. Both are set here, because a test that could not act as service_role would be
+   unable to exercise any server-side path — and the server-side paths are the ones that
+   were silently dropping events. Setting only BYPASSRLS is not enough: bypassing row
+   security does not grant table privileges, which is the distinction that made the first
+   version of this fixture fail with "permission denied for table products". */
+alter role service_role bypassrls;
+
 /* Supabase grants authenticated read access to auth.users so that foreign keys and
    auth.uid() lookups work. Without this, any insert whose FK points at auth.users fails
    with "permission denied for schema auth" — in the real project too, which is why this
@@ -128,6 +136,14 @@ export async function createHarness(): Promise<Harness> {
     .sort()) {
     await applyFile(db, join(dir, file));
   }
+
+  /* service_role's blanket grant has to come after the migrations, because a grant on
+     "all tables in schema public" only covers tables that exist at that moment. Supabase
+     grants this once to a schema that is already built; here the schema is built by the
+     loop above, so the order is reversed. */
+  await db.exec(`grant usage on schema public to service_role;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;`);
 
   async function runAs<T>(
     role: string,
