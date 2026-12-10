@@ -221,7 +221,16 @@ test("the audio stream is released after permission is granted", () => {
 
 test("speech recognition refusal is handled separately from microphone capture", () => {
   // Chrome treats these as two permissions; a failure in one does not imply the other.
-  const source = callPage();
-  assert.match(source, /service-not-allowed|not-allowed/);
-  assert.match(source, /Speech recognition is blocked/);
+  //
+  // The classification now lives in the recognition controller rather than the page, so
+  // the page stays a view and this behaviour can be unit-tested. The page's job is only to
+  // turn a fatal error into the on-screen microphone failure.
+  const controller = readFileSync(join(process.cwd(), "src", "lib", "call-recognition.ts"), "utf8");
+  assert.match(controller, /service-not-allowed/);
+  assert.match(controller, /not-allowed/);
+  assert.match(controller, /Speech recognition is blocked/);
+
+  const page = callPage();
+  assert.match(page, /failure\.fatal/, "a fatal error becomes a visible microphone failure");
+  assert.match(page, /setMicFailure/);
 });

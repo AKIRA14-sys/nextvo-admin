@@ -3,7 +3,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { AlertTriangle, ArrowLeft, History, Loader2, Mic, MicOff, PhoneCall, PhoneOff, Volume2 } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  History,
+  Loader2,
+  Mic,
+  MicOff,
+  PhoneCall,
+  PhoneOff,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { createCallPlayer, audioBlob, type CallPlayer, type PlaybackState } from "@/lib/call-audio";
+import {
+  createRecognitionController,
+  detectSpeechRecognition,
+  type RecognitionController,
+} from "@/lib/call-recognition";
 import { CALL_DISCLOSURES, CALL_TRANSPORT_NOTE, MAX_CALL_SECONDS } from "@/lib/server/zenitsu/call";
 import {
   micAdvice,
@@ -18,13 +35,17 @@ import {
  *
  * This is a voice conversation, done honestly with what the project actually has:
  *
- * - **Listening** uses the browser's SpeechRecognition. If the browser has none — Firefox
+ * - **Listening** uses the browser's SpeechRecognition, and starts automatically when the
+ *   call goes live. It restarts itself whenever the browser ends a session, and it is
+ *   paused for exactly as long as Zenitsu is speaking — otherwise the microphone hears the
+ *   speaker and the call answers its own voice. If the browser has no recogniser — Firefox
  *   today, among others — the screen says so and offers typing instead of pretending the
- *   microphone failed. A microphone that silently does nothing is worse than an explicit
- *   "not available here".
- * - **Speaking** uses the server's Fish adapter, the same one behind the chat Listen
- *   button. If no voice is configured the transcript still advances and the screen says
- *   audio is off; the call keeps working as a text call.
+ *   microphone failed.
+ * - **Speaking** plays the audio the turn route already generated with the server's Fish
+ *   adapter — the same provider and voice configuration the chat Listen button uses. It no
+ *   longer asks for a second copy. Output is ON by default and unlocked inside the Start
+ *   call gesture; if a browser still blocks playback the owner gets an Enable audio button
+ *   and the reply is kept until they use it.
  * - **The audio never leaves the page.** There is no media server in this project; what
  *   travels to the server is the transcript text, which is exactly what the route labels
  *   as browser-origin.
@@ -33,26 +54,6 @@ import {
  * has a visible state: no microphone, no recognition, no voice, session ended, provider
  * down.
  */
-
-type Recognition = {
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: RecognitionEvent) => void) | null;
-  onerror: ((event: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-};
-
-type RecognitionEvent = {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: { isFinal: boolean; 0: { transcript: string } };
-  };
-};
 
 type CallTurn = { role: "owner" | "zenitsu"; text: string; at: number };
 
@@ -76,9 +77,20 @@ export default function CallPage() {
   const [micLabel, setMicLabel] = useState<string | null>(null);
   const [typed, setTyped] = useState("");
   const [elapsed, setElapsed] = useState(0);
+  // Speaker state is visible because it is not the same question as "is it playing".
+  const [playback, setPlayback] = useState<PlaybackState>({ playing: false, speakerOn: true, blocked: false });
+  const [micMuted, setMicMuted] = useState(false);
 
-  const recognitionRef = useRef<Recognition | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playerRef = useRef<CallPlayer | null>(null);
+  const controllerRef = useRef<RecognitionController | null>(null);
+  /**
+   * True while Zenitsu is speaking. The recognition controller is paused for exactly this
+   * window, which is the whole defence against the call hearing its own voice.
+   */
+  const speakingRef = useRef(false);
+  /** A reply that arrived while audio was blocked, replayed when the owner enables it. */
+  const pendingReplyRef = useRef<{ base64: string; contentType?: string } | null>(null);
   const searchParams = useSearchParams();
   const acceptId = searchParams.get("accept");
 
@@ -106,6 +118,23 @@ export default function CallPage() {
     }).then(setMicPermission);
   }, []);
 
+  /**
+   * The player is created once and bound to this page's audio element, so the element the
+   * owner's gesture unlocked is the same element every reply plays through.
+   */
+  useEffect(() => {
+    if (!audioRef.current || playerRef.current) return;
+    playerRef.current = createCallPlayer({
+      audio: audioRef.current,
+      onState: setPlayback,
+    });
+    // The element is intentionally not torn down here: the player holds an object URL
+    // until playback ends, and stop() is what releases it.
+    return () => {
+      playerRef.current?.stop();
+    };
+  }, []);
+
   // A call left open would keep billing turns; the clock is visible for that reason.
   useEffect(() => {
     if (state !== "live") return;
@@ -118,8 +147,13 @@ export default function CallPage() {
   const endCall = useCallback(async (reason: "owner" | "timeout" | "error" | "network" = "owner") => {
     if (endedRef.current) return;
     endedRef.current = true;
-    recognitionRef.current?.abort();
-    setListening(false);
+
+    // Silence and stop listening before the network call, so the owner never hears
+    // Zenitsu finish a sentence after hanging up.
+    playerRef.current?.stop();
+    controllerRef.current?.stop();
+    pendingReplyRef.current = null;
+    speakingRef.current = false;
     const id = sessionRef.current;
     if (!id) {
       setState("ended");
@@ -145,33 +179,102 @@ export default function CallPage() {
     if (elapsed >= MAX_CALL_SECONDS) void endCall("timeout");
   }, [elapsed, state, endCall]);
 
-  const speakReply = useCallback(async (text: string) => {
-    try {
-      const response = await fetch("/api/zenitsu/speak", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      if (!response.ok) {
-        const payload = (await response.json().catch(() => ({}))) as { error?: string };
+  /**
+   * Plays one reply and gates the microphone around it.
+   *
+   * Two things changed here, and both were bugs.
+   *
+   * 1. **It plays the audio the turn already produced.** The turn route generates Fish
+   *    audio and returns it as `voice.audioBase64`; the page used to ignore that and POST
+   *    the same text to /api/zenitsu/speak, generating the reply twice and paying for it
+   *    twice. When a caller has no audio — the opening line, which the database wrote as
+   *    transcript text rather than speech — it falls back to the speak route, which is the
+   *    same provider and the same voice configuration.
+   *
+   * 2. **The microphone is paused for the duration.** Without this the recogniser hears
+   *    the speaker and sends Zenitsu's own words back as the owner's speech.
+   *
+   * A failure never loses the reply: the text is already on screen, and the reason is
+   * shown. A blocked autoplay keeps the audio so the owner can enable it and hear it.
+   */
+  const speak = useCallback(async (text: string, audio?: { base64: string; contentType?: string }) => {
+    const player = playerRef.current;
+    if (!player) return;
+
+    const payload: { base64: string; contentType?: string } | null = audio ?? null;
+
+    if (!payload) {
+      // No audio came with the turn (the opening line), so ask the speak route — the same
+      // one the chat screen's Listen button uses.
+      try {
+        const response = await fetch("/api/zenitsu/speak", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        if (!response.ok) {
+          const errorPayload = (await response.json().catch(() => ({}))) as { error?: string };
+          setVoiceState("off");
+          setVoiceReason(errorPayload.error ?? null);
+          setError(errorPayload.error ? `Audio unavailable: ${errorPayload.error}` : "Audio is unavailable.");
+          return;
+        }
+        const blob = await response.blob();
+        setVoiceState("on");
+        setVoiceReason(null);
+        await playBlob(blob);
+        return;
+      } catch {
         setVoiceState("off");
-        setVoiceReason(payload.error ?? null);
-        setError(payload.error ? `Audio unavailable: ${payload.error}` : "Audio is unavailable.");
+        setVoiceReason("The audio request did not complete.");
         return;
       }
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      setVoiceState("on");
-      setVoiceReason(null);
-      if (audioRef.current) {
-        audioRef.current.src = url;
-        await audioRef.current.play().catch(() => {
-          // Autoplay may be blocked; the transcript is still there.
-        });
+    }
+
+    setVoiceState("on");
+    setVoiceReason(null);
+    await playBlob(audioBlob(payload.base64, payload.contentType));
+
+    /** Plays one blob, blocking the microphone while it sounds. */
+    async function playBlob(blob: Blob) {
+      speakingRef.current = true;
+      // Pause before awaiting: recognition must not be open during the first syllable.
+      controllerRef.current?.pause();
+      try {
+        const outcome = await player!.play(blob);
+        if (!outcome.ok && outcome.reason === "blocked") {
+          // Keep it, so "Enable audio" can play the reply the owner just missed.
+          pendingReplyRef.current = payload ? { base64: payload.base64, contentType: payload.contentType } : null;
+          setError(outcome.message);
+        } else if (!outcome.ok && outcome.reason === "decode") {
+          setVoiceState("off");
+          setVoiceReason(outcome.message);
+        }
+      } finally {
+        speakingRef.current = false;
+        // Resume only if the call is still live; endCall has already torn everything down.
+        if (!endedRef.current) controllerRef.current?.resume();
       }
-    } catch {
-      setVoiceState("off");
-      setVoiceReason("The audio request did not complete.");
+    }
+  }, []);
+
+  /** Replays a reply that was blocked, once the owner has enabled audio. */
+  const enableAudio = useCallback(async () => {
+    const player = playerRef.current;
+    if (!player) return;
+    await player.unlock();
+    const pending = pendingReplyRef.current;
+    pendingReplyRef.current = null;
+    setError(null);
+    if (pending) {
+      speakingRef.current = true;
+      controllerRef.current?.pause();
+      try {
+        await player.play(audioBlob(pending.base64, pending.contentType));
+      } finally {
+        speakingRef.current = false;
+        if (!endedRef.current) controllerRef.current?.resume();
+      }
     }
   }, []);
 
@@ -192,7 +295,7 @@ export default function CallPage() {
         const payload = (await response.json().catch(() => ({}))) as {
           reply?: string;
           error?: string;
-          voice?: { generated: boolean; reason?: string };
+          voice?: { generated: boolean; reason?: string; audioBase64?: string; contentType?: string };
           unavailable?: string[];
           ended?: boolean;
         };
@@ -206,8 +309,16 @@ export default function CallPage() {
         }
         const reply = payload.reply ?? "";
         setTurns((prev) => [...prev, { role: "zenitsu", text: reply, at: at ?? 0 }]);
-        if (payload.voice?.generated) await speakReply(reply);
-        else {
+
+        // Speak it — with the audio this turn already generated. Regenerating it through
+        // /api/zenitsu/speak was the double-generation bug, and it also meant the call
+        // could pick a different voice from the one the turn used.
+        if (payload.voice?.generated && payload.voice.audioBase64) {
+          await speak(reply, {
+            base64: payload.voice.audioBase64,
+            contentType: payload.voice.contentType,
+          });
+        } else {
           setVoiceState("off");
           setVoiceReason(payload.voice?.reason ?? null);
         }
@@ -220,18 +331,14 @@ export default function CallPage() {
         setThinking(false);
       }
     },
-    [thinking, endCall, speakReply],
+    [thinking, endCall, speak],
   );
 
   const startListening = useCallback(() => {
-    if (!recognitionRef.current) return;
+    // Unmuting is what "Speak" means now: the controller owns starting and restarting.
+    setMicMuted(false);
     setInterim("");
-    try {
-      recognitionRef.current.start();
-      setListening(true);
-    } catch {
-      // start() throws if already started; harmless.
-    }
+    controllerRef.current?.resume();
   }, []);
 
   /**
@@ -274,57 +381,51 @@ export default function CallPage() {
   }, []);
 
   /**
-   * Wires speech recognition to the current session.
+   * Starts the microphone and keeps it listening for the whole call.
    *
-   * Extracted because an incoming call and an outgoing one both need it, and two copies
-   * of a recognition handler is how one of them quietly stops working.
+   * The controller owns the lifecycle — start, pause while Zenitsu speaks, resume after,
+   * restart when the browser ends a session, stop on hang-up. This function's job is only
+   * to build it once with the page's callbacks.
+   *
+   * Built lazily and guarded by a ref: React StrictMode mounts effects twice, and two
+   * controllers means two microphones competing for one device.
    */
   const startRecognition = useCallback(() => {
-    // Speech recognition is wired after the session exists, so a transcript cannot
-    // arrive before there is somewhere to put it.
-    const candidate = window as unknown as Record<string, unknown>;
-    const Ctor = (candidate.SpeechRecognition ?? candidate.webkitSpeechRecognition) as
-      (new () => Recognition) | undefined;
-    if (Ctor) {
-      const recognition = new Ctor();
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = "en-NG";
-      recognition.onresult = (event) => {
-        let finalText = "";
-        let partial = "";
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          const result = event.results[i];
-          if (result.isFinal) finalText += result[0].transcript;
-          else partial += result[0].transcript;
-        }
-        setInterim(partial);
-        if (finalText.trim()) {
-          setInterim("");
-          void say(finalText);
-        }
-      };
-      recognition.onerror = (event) => {
-        setListening(false);
-        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-          // Recognition can be blocked even when getUserMedia succeeded: Chrome treats
-          // speech recognition as a separate permission from microphone capture.
-          setMicPermission("denied");
-          setMicFailure({
-            kind: "denied",
-            recoverable: false,
-            message:
-              "Speech recognition is blocked for this site. Allow it in your browser's settings, or type instead.",
-          });
-        } else if (event.error === "no-speech") {
-          setError("Nothing was heard. Tap the microphone and try again.");
-        } else if (event.error && event.error !== "aborted") {
-          setError(`Speech recognition stopped: ${event.error}. You can type instead.`);
-        }
-      };
-      recognition.onend = () => setListening(false);
-      recognitionRef.current = recognition;
+    if (controllerRef.current) {
+      controllerRef.current.start();
+      return;
     }
+
+    const Ctor = detectSpeechRecognition(window);
+    if (!Ctor) {
+      setSpeechSupport("no");
+      return;
+    }
+
+    const recognizer = new Ctor();
+    const controller = createRecognitionController({
+      recognizer,
+      onFinal: (text) => {
+        // A transcript that arrives while Zenitsu is speaking is almost certainly the
+        // speaker leaking into the microphone. Dropping it here is the last line of
+        // defence if a session was mid-flight when playback began.
+        if (speakingRef.current) return;
+        void say(text);
+      },
+      onInterim: setInterim,
+      onListeningChange: setListening,
+      onError: (failure) => {
+        if (failure.fatal) {
+          setMicPermission("denied");
+          setMicFailure({ kind: "denied", recoverable: false, message: failure.message });
+        } else {
+          setError(failure.message);
+        }
+      },
+    });
+
+    controllerRef.current = controller;
+    controller.start();
   }, [say]);
 
   /**
@@ -408,23 +509,32 @@ export default function CallPage() {
           return;
         }
 
-        // Speak the reason for the call, using the same voice path as any reply. A TTS
-        // failure must not end the call — speakReply already degrades to text.
-        if (opening) await speakReply(opening);
+        // Speak the reason for the call before listening, so the opening is not drowned
+        // out by the microphone picking up the owner's first word. A TTS failure must not
+        // end the call — speak() degrades to text and explains itself.
+        if (opening) await speak(opening);
 
+        // Listening starts after the opening finishes. If there was no opening, this is
+        // the moment the call begins listening.
         startRecognition();
       } catch (caught) {
         setError(caught instanceof Error ? caught.message : "The call could not be opened.");
         setState("idle");
       }
     },
-    [ensureMicrophone, speakReply, startRecognition],
+    [ensureMicrophone, speak, startRecognition],
   );
 
   const startCall = useCallback(async () => {
     setError(null);
     setMicFailure(null);
     setState("starting");
+
+    // This runs inside the Start call click, which is the only moment a browser lets us
+    // unlock audio. Doing it later — when the first reply arrives — is too late, and the
+    // call would be silent with an Enable-audio button on every reply.
+    await playerRef.current?.unlock();
+
     try {
       const mic = await ensureMicrophone();
       if (!mic) return;
@@ -468,10 +578,11 @@ export default function CallPage() {
     void adoptIncoming(acceptId);
   }, [acceptId, adoptIncoming]);
 
-  // Leaving the page must not leave a session open.
+  // Leaving the page must not leave a session open, a microphone held, or a reply playing.
   useEffect(() => {
     return () => {
-      recognitionRef.current?.abort();
+      controllerRef.current?.stop();
+      playerRef.current?.stop();
       const id = sessionRef.current;
       if (id && !endedRef.current) {
         void fetch("/api/zenitsu/call", {
@@ -527,22 +638,38 @@ export default function CallPage() {
           )}
           {state === "live" && (
             <>
+              {/* Two controls, deliberately separate: the speaker is about hearing
+                  Zenitsu, the microphone is about being heard. */}
               <button
-                className={listening ? "button danger" : "button primary"}
+                className={playback.speakerOn ? "button" : "button danger"}
                 onClick={() => {
-                  if (listening) {
-                    recognitionRef.current?.stop();
-                    setListening(false);
-                  } else {
+                  const next = !playback.speakerOn;
+                  playerRef.current?.setMuted(!next);
+                  if (!next) playerRef.current?.stop();
+                }}
+                aria-pressed={playback.speakerOn}
+                title={playback.speakerOn ? "Mute Zenitsu's voice" : "Unmute Zenitsu's voice"}
+              >
+                {playback.speakerOn ? <Volume2 size={16} /> : <VolumeX size={16} />}
+                {playback.speakerOn ? "Speaker on" : "Speaker off"}
+              </button>
+
+              <button
+                className={micMuted || !listening ? "button" : "button primary"}
+                onClick={() => {
+                  if (micMuted || !listening) {
                     startListening();
+                  } else {
+                    controllerRef.current?.mute();
+                    setMicMuted(true);
                   }
                 }}
-                disabled={speechSupport !== "yes" || thinking}
-                aria-pressed={listening}
+                disabled={speechSupport !== "yes"}
+                aria-pressed={listening && !micMuted}
                 title={speechSupport === "no" ? "This browser has no speech recognition" : undefined}
               >
-                {listening ? <MicOff size={16} /> : <Mic size={16} />}
-                {listening ? "Stop listening" : "Speak"}
+                {listening && !micMuted ? <Mic size={16} /> : <MicOff size={16} />}
+                {listening && !micMuted ? "Listening" : "Mic off"}
               </button>
               <button className="button danger" onClick={() => void endCall("owner")}>
                 <PhoneOff size={16} /> End call
@@ -597,9 +724,36 @@ export default function CallPage() {
             </p>
           )}
           {micPermission === "granted" && micLabel && <p style={{ margin: 0 }}>Using {micLabel}.</p>}
+          {/* The live state of the conversation, so the cycle is visible rather than
+              inferred from a spinner. */}
+          {state === "live" && (
+            <p style={{ margin: 0 }} aria-live="polite">
+              {playback.playing
+                ? "Zenitsu is speaking — the microphone is paused so it cannot hear itself."
+                : thinking
+                  ? "Zenitsu is thinking…"
+                  : listening
+                    ? "Listening. Speak normally; it will pick up when you pause."
+                    : micMuted
+                      ? "Microphone off. Tap Mic off to listen again."
+                      : "Microphone is starting…"}
+            </p>
+          )}
           {voiceState === "off" && (
             <p style={{ margin: 0 }}>
               Audio replies are off{voiceReason ? `: ${voiceReason}` : ""} — answers appear as text.
+            </p>
+          )}
+          {playback.blocked && (
+            <p style={{ margin: 0, color: "#f0b443" }}>
+              <AlertTriangle size={13} style={{ verticalAlign: "-2px" }} /> This browser blocked audio.{" "}
+              <button
+                className="button"
+                style={{ marginLeft: 8, padding: "2px 10px", fontSize: 12 }}
+                onClick={() => void enableAudio()}
+              >
+                Enable audio
+              </button>
             </p>
           )}
           <p style={{ margin: "6px 0 0" }}>{CALL_TRANSPORT_NOTE}</p>

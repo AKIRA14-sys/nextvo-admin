@@ -147,15 +147,25 @@ export async function POST(request: NextRequest) {
   // install configured the old way keeps working without touching the new page.
   const callSettings = await loadZenitsuSettings(writer as never);
   const fish = readFishConfig(process.env, callSettings.voiceId || voiceForCall());
-  let voice: { generated: boolean; audioBase64?: string; reason?: string } = {
+  let voice: { generated: boolean; audioBase64?: string; contentType?: string; reason?: string } = {
     generated: false,
-    reason: "No voice is configured.",
+    // Distinguishes the two setup failures: no key at all, versus a key but no voice id.
+    // They need different fixes, and the page now shows whichever it gets.
+    reason: process.env.FISH_API_KEY?.trim()
+      ? "No Fish voice id is configured. Set one in Zenitsu settings, or FISH_VOICE_ID_ZENITSU."
+      : "FISH_API_KEY is not set, so no audio was generated.",
   };
 
   if (fish?.referenceId) {
     const spoken = await speak({ text: answer.text, config: fish });
     voice = spoken.ok
-      ? { generated: true, audioBase64: Buffer.from(spoken.audio).toString("base64") }
+      ? {
+          generated: true,
+          audioBase64: Buffer.from(spoken.audio).toString("base64"),
+          // The page needs this to build a Blob the element can decode. Without it the
+          // browser guesses, and a wrong guess is a silent call with no error anywhere.
+          contentType: spoken.contentType,
+        }
       : { generated: false, reason: spoken.message };
   }
 
