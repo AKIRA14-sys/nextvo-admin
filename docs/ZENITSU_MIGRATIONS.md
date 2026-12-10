@@ -20,18 +20,26 @@ application tests instead, not by these.
 
 ## Apply order
 
-| #   | File                                                | Stage | Kind                   |
-| --- | --------------------------------------------------- | ----- | ---------------------- |
-| 1   | `20261207090000_nextvo_zenitsu_history_memory.sql`  | 1     | additive               |
-| 2   | `20261207120000_nextvo_bi_revenue_accuracy.sql`     | 2     | additive + one replace |
-| 3   | `20261207180000_nextvo_zenitsu_execution_audit.sql` | 3     | additive + one replace |
-| 4   | `20261207210000_nextvo_zenitsu_notifications.sql`   | 4     | additive               |
-| 5   | `20261207230000_nextvo_zenitsu_calls.sql`           | 6     | additive + one amend   |
-| 6   | `20261207233000_nextvo_call_history_security.sql`   | 8     | additive               |
+| #   | File                                                    | Stage | Kind                   |
+| --- | ------------------------------------------------------- | ----- | ---------------------- |
+| 1   | `20261207090000_nextvo_zenitsu_history_memory.sql`      | 1     | additive               |
+| 2   | `20261207120000_nextvo_bi_revenue_accuracy.sql`         | 2     | additive + one replace |
+| 3   | `20261207180000_nextvo_zenitsu_execution_audit.sql`     | 3     | additive + one replace |
+| 4   | `20261207210000_nextvo_zenitsu_notifications.sql`       | 4     | additive               |
+| 5   | `20261207230000_nextvo_zenitsu_calls.sql`               | 6     | additive + one amend   |
+| 6   | `20261207233000_nextvo_call_history_security.sql`       | 8     | additive               |
+| 7   | `20261208090000_nextvo_zenitsu_product_event_calls.sql` | 10    | additive + one widen   |
 
 Everything earlier than these is already in `main` and should already be applied. These
 seven files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
 and each assumes the one before it.
+
+**File 7 is the one that makes Zenitsu ring on publication, and nothing rings without it.**
+Without it there is no `nextvo_zenitsu_events` table, no `nextvo_capture_product_publication`
+trigger on `products`, and no `nextvo_dispatch_event_call` function — so publishing a product
+writes nothing, and the dashboard's poll finds nothing to ring about. It is also the file
+that widens the `nextvo_call_sessions` status check to allow the `ringing` state, so a
+`ringing` row cannot be inserted before it is applied either.
 
 **One amendment, not a rewrite.** File 5 (`calls`) and file 6 (`call_history_security`)
 are separate because the second was written after the first had been tested and the tests
