@@ -3,17 +3,18 @@
   "version": "0.1.0",
   "description": "Standalone mobile-first NEXTVO Admin dashboard PWA",
   "scripts": {
-    "dev": "next dev",
     "build": "node scripts/check-runtime.mjs && next build",
-    "start": "next start",
-    "lint": "eslint src tests scripts",
-    "lint:fix": "eslint src tests scripts --fix",
+    "check:sw": "node --check public/sw.js",
+    "dev": "next dev",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "typecheck": "tsc --noEmit",
-    "check:sw": "node --check public/sw.js",
+    "lint": "eslint src tests scripts",
+    "lint:fix": "eslint src tests scripts --fix",
+    "preview:build": "node scripts/preview/build-overlay.mts",
+    "start": "next start",
     "test": "node --import tsx --test tests/*.test.ts tests/sql/*.test.ts",
-    "verify": "npm run check:sw && npm run lint && npm run typecheck && npm test && npm run build"
+    "typecheck": "tsc --noEmit",
+    "verify": "npm run check:sw && npm run format:check && npm run lint && npm run typecheck && npm test && npm run build"
   },
   "keywords": [
     "nextvo",
@@ -40,12 +41,16 @@
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.2",
     "@eslint/eslintrc": "^3.3.7",
+    "@resvg/resvg-js": "^2.6.2",
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^26.6.6",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "eslint-config-next": "^15.5.29",
+    "jsdom": "^31.0.1",
     "prettier": "^3.10.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3"

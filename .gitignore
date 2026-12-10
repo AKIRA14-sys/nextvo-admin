@@ -14,3 +14,7 @@ Thumbs.db
 
 # Supabase CLI scratch
 supabase/.temp/
+
+# Generated preview artifacts. The PNG is the picture people look at; the HTML is
+# reproducible with `node scripts/preview/emit-html.mjs` and mangles under the formatter.
+docs/preview/*.html

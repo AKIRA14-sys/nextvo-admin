@@ -81,7 +81,7 @@ were extracted from `startCall` so an incoming call adopts the same engine via `
 - `src/app/(admin)/layout.tsx` — mounts the overlay inside the auth boundary
 - `src/app/(admin)/zenitsu/call/page.tsx` — accepts an incoming call, extracted two helpers
 - `src/app/globals.css` — ring animation, with a reduced-motion fallback
-- `vercel.json` — the cron backstop, every five minutes
+- `vercel.json` — the cron reconciler, once daily (Hobby plan limit; see below)
 - `docs/ZENITSU_MIGRATIONS.md` — Stage 10 section
 
 ## 6. Database migration
@@ -142,11 +142,42 @@ disclosure line. Runs were made against the live server:
 - `POST /api/zenitsu/call/dispatch` unauthenticated → `503`, never reaching the
   service-role client
 
-**The limit, stated plainly:** this was verified at the database and HTTP layers, and the
-components compile into the production bundle. It has **not** been driven by a real browser
-against a configured Supabase project, because this sandbox has no Supabase credentials and
-no admin session. Someone must publish a product on the deployed app and watch the phone
-ring. Claiming the visual ring was observed would be false.
+### The component was rendered, not just compiled
+
+The sandbox has no browser — Playwright's CDN and the Debian package mirrors are both
+blocked, and the bundled Chromium from npm could not find libnss3. So the overlay was
+rendered the harder way: **esbuild bundles the real `IncomingCallHost`, jsdom mounts it, and
+the tests assert on the resulting DOM.**
+
+```
+DOM length: 4032
+PASS  dialog with aria-label          PASS  green Answer button
+PASS  role=dialog, aria-modal        PASS  red Decline button
+PASS  ZENITSU name                   PASS  labels beneath buttons
+PASS  INCOMING VOICE CALL            PASS  avatar present
+PASS  reason names the product       PASS  disclosure line
+PASS  opening sentence shown
+ALL CHECKS PASSED
+```
+
+The buttons were then **clicked**, and what reached the network observed:
+
+```
+decline: posted=["decline"] dismissed=true
+answer:  posted=["answer"] navigated=/zenitsu/call?accept=…
+```
+
+The bundle was also searched for `getUserMedia` and it is absent — the overlay does not touch
+the microphone, which is the promise the disclosure line makes.
+
+A rendered copy is checked in at `docs/preview/incoming-call-overlay.html`, and a picture of
+the same screen at `docs/preview/incoming-call-overlay.png`. Both are generated from the real
+render by `scripts/preview/`.
+
+**What that still does not prove:** that Supabase Realtime delivers the ring to a live
+browser, that the tone plays past the autoplay policy, or that a real microphone transcribes.
+Those need a configured project and a human. The difference from before is that the markup,
+the interaction and the hand-off are now demonstrated rather than assumed.
 
 ## 9. Does the voice conversation work?
 
@@ -162,12 +193,16 @@ those owners type. That limitation predates this work and is unchanged by it.
 
 ```
 npm run verify
-  tests 683 · pass 683 · fail 0
+  tests 694 · pass 694 · fail 0
   build: clean        prettier: clean        tsc: clean
   eslint: 0 errors (1 pre-existing warning, tests/ai-gateway.test.ts)
 ```
 
-52 new tests. Of those, 30 execute real SQL through real RLS policies, including one
+These are the numbers after the deploy failures described in section 13 were fixed, and they
+are reproduced from a **clean clone** of the commit — not from a working tree that happened
+to have build output in it, which is how the second failure stayed hidden.
+
+63 new tests. Of those, 30 execute real SQL through real RLS policies, including one
 continuous end-to-end walk with no resets between steps.
 
 **Tests that failed first and what they taught:**
@@ -185,24 +220,74 @@ continuous end-to-end walk with no resets between steps.
 ## 11. Remaining limitations
 
 1. **A closed browser cannot be called.** No service-worker push. If the dashboard is shut,
-   the event stays pending, the cron backstop may dispatch it, the ring then expires as
-   `missed`, and the event remains in history. Nothing is silently lost, but nobody's phone
-   rings. This is an honest limitation of a browser-based call.
-2. **Cron granularity is five minutes.** A dispatch while nobody is watching produces a
-   missed call rather than an answered one.
+   the event stays pending; a daily cron then marks it stale rather than ringing it. Nothing
+   is silently lost, but nobody's phone rings. This is an honest limitation of a
+   browser-based call.
+2. **There is no fast cron, and there cannot be one on this plan.** Vercel Hobby allows a
+   cron to run once per day. A five-minutely schedule is rejected during deployment — it does
+   not degrade, it fails the whole deploy, which is exactly what happened (section 13). The
+   route is now a once-daily _reconciler_: it drains the queue and closes out rings that
+   expired unattended. It is not, and must not be described as, a delivery path.
 3. **No audio recording.** By design. The transcript is the record.
 4. **Untested against real Supabase.** PGlite is Postgres, not Supabase; Realtime delivery
    specifically is not exercised here.
-5. **`CRON_SECRET` is not set in Vercel**, so the backstop is inert until it is. The
-   in-dashboard path still works without it.
+5. **`CRON_SECRET` is not set in Vercel.** The reconciler fails closed (503) until it is
+   set, which is deliberate. The in-dashboard path works without it.
 6. **Ringtone autoplay is subject to browser policy.** It is attempted, its failure is
    swallowed, and the visual ring carries the call regardless.
 
 ## 12. What to do
 
 1. Review and apply `20261208090000_nextvo_zenitsu_product_event_calls.sql`.
-2. Set `CRON_SECRET` in Vercel for the backstop.
+2. Set `CRON_SECRET` in Vercel if the daily reconciler should run (it only sweeps; it will
+   not ring anyone).
 3. Publish a product on the deployed admin, with the dashboard open, and confirm the ring —
    this is the one step that needs a human and a real browser.
 4. Answer it, say "yes, that was me", and check the transcript records your words as
    `browser` and Zenitsu's as `server`.
+
+## 13. The deploy that failed, and what it cost
+
+Worth recording, because two of these three defects were invisible to a green local run.
+
+The Vercel check on this feature's pull request failed. So did every deploy after it, and
+`main` went on serving the previous commit — the merge reported "merged", but Stage 10 was
+never live. **Production was not broken; production was stale**, which is the failure mode
+that is easy to miss for days.
+
+The deployment record said why, and the build log would not have:
+
+```
+Hobby accounts are limited to daily cron jobs. This cron expression
+(*/5 * * * *) would run more than once per day.
+```
+
+`vercel.json` is validated during deployment, before the build starts. Nothing in CI
+typechecks it, lints it or runs it, so the repository was green while the deploy was
+impossible.
+
+Three separate defects were behind one red check:
+
+1. **The cron was impossible on this plan.** Fixed by scheduling it daily and rewriting
+   every description of it — the route comment, this document, and the migration doc — to
+   say it reconciles rather than delivers. `tests/vercel-config.test.ts` now parses
+   `vercel.json` and fails on any schedule more frequent than once a day. Proven by
+   reintroducing the old expression: it fails with `runs 288x/day`.
+2. **`npm run verify` never ran `prettier --check`.** It formatted `src` and `tests` with
+   `--write` and then claimed success, so four files — including committed source — were
+   unformatted while the local pipeline passed. `verify` now runs `format:check` first, so it
+   is a superset of what CI does rather than a different set of steps.
+3. **The overlay tests depended on a build output that nothing built.** `out/` is gitignored,
+   so a clean checkout had no `overlay.bundle.js` and all six tests died with ENOENT. They
+   passed locally only because a hand-run had left the file there. The scripts now build it
+   themselves when missing (`ensure-bundle.mjs`).
+
+The general lesson, which is why these are written down: each defect was a step that passed
+in the one environment where a precondition happened to already be true. The fix in each
+case was to make the precondition explicit or to reproduce the environment that lacked it —
+`npm ci` from a clean clone, not a warm working tree.
+
+**Verified after the fix:** all four checks green on the branch — `Verify (Node 22.19.0)`,
+`Verify (Node 24.x)`, `Vercel`, `Vercel Preview Comments`. The deployment is `READY`, and
+Vercel's own record of it lists the accepted schedules, `0 5 * * *` among them. 694/694 tests
+pass in a clean clone.

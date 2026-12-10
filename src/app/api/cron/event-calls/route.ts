@@ -19,11 +19,20 @@ function json(body: unknown, status = 200) {
  * midnight would not ring until somebody happened to visit the admin, by which time the
  * event is stale and the call would be suppressed anyway.
  *
- * What this cannot do is ring a phone that is switched off. Vercel cron runs every five
- * minutes at best, so this drains the queue late rather than instantly; a call dispatched
- * here may well be recorded as missed because nobody's browser was there to answer it. That
- * is the honest limit of a browser-based call, and it is stated rather than hidden behind a
- * claim that Zenitsu "always reaches you".
+ * What this cannot do is ring you. This project is on Vercel's Hobby plan, which allows a
+ * cron to run **once per day** and no more often — a five-minutely expression is rejected at
+ * deploy time, which is exactly what broke this deploy once. Even on Pro, a
+ * browser-based call needs a browser: dispatched while the phone is off, the ring expires
+ * unanswered and is recorded as missed.
+ *
+ * So this is not a delivery path, and it must not be described as one. It is a **reconciler**:
+ * it drains the queue (every event older than MAX_EVENT_AGE_MINUTES is marked stale rather
+ * than left to rot) and it closes out rings that expired while nobody was watching, so a
+ * call cannot stay "ringing" forever in the history. Anything it dispatches is already too
+ * old to answer, which is why the outcome is almost always `suppressed`.
+ *
+ * The real path is the open dashboard, which drains this queue on a short interval and is
+ * the only thing that can actually ring you.
  *
  * Same security posture as the briefing route: Vercel sends `Authorization: Bearer
  * $CRON_SECRET`, and an unset secret refuses to run rather than running open.

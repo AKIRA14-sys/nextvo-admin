@@ -6,7 +6,9 @@ const compat = new FlatCompat({ baseDirectory: dirname(fileURLToPath(import.meta
 
 const config = [
   {
-    ignores: [".next/**", "node_modules/**", "coverage/**", "next-env.d.ts"],
+    // scripts/preview/out holds a generated bundle and a rendered DOM dump; linting
+    // compiled output produces noise, not findings.
+    ignores: [".next/**", "node_modules/**", "coverage/**", "next-env.d.ts", "scripts/preview/out/**"],
   },
   ...compat.extends("next/core-web-vitals", "next/typescript"),
   {

@@ -1,0 +1,113 @@
+/**
+ * Shared mounting for the overlay preview scripts.
+ *
+ * Each case runs in its own process: the component polls on an interval and keeps the event
+ * loop alive, so mounting twice in one process leaves the first instance running and the
+ * second never commits. One process per case is the simple honest fix.
+ */
+import { createRequire } from "node:module";
+import { JSDOM } from "jsdom";
+import { ensureBundle } from "./ensure-bundle.mjs";
+
+export async function mountOverlay() {
+  const dom = new JSDOM(
+    `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div></body></html>`,
+    { pretendToBeVisual: true, url: "http://localhost/zenitsu" },
+  );
+  const { window } = dom;
+
+  globalThis.window = window;
+  globalThis.document = window.document;
+  Object.defineProperty(globalThis, "navigator", { value: window.navigator, configurable: true, writable: true });
+  globalThis.HTMLElement = window.HTMLElement;
+  globalThis.Element = window.Element;
+  globalThis.Node = window.Node;
+  globalThis.Event = window.Event;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const seen = [];
+  const navigate = { to: null };
+
+  const fakeFetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/ring") && init?.method === "POST") {
+      seen.push(JSON.parse(String(init.body)).action);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          call: { id: "11111111-1111-4111-8111-111111111111", status: "connecting", openingMessage: "Sir…" },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/ring")) {
+      return new Response(
+        JSON.stringify({
+          call: {
+            id: "11111111-1111-4111-8111-111111111111",
+            status: "ringing",
+            ring_reason: "New product published: NEXTVO Kettle",
+            opening_message: "Sir, a new product has just been published on the NEXTVO storefront.",
+            started_at: new Date().toISOString(),
+            ring_expires_at: new Date(Date.now() + 45_000).toISOString(),
+            product_name: "NEXTVO Kettle",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  globalThis.fetch = fakeFetch;
+  window.fetch = fakeFetch;
+
+  window.AudioContext = class {
+    constructor() {
+      this.state = "running";
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect() {} };
+    }
+    createOscillator() {
+      return { type: "", frequency: { value: 0 }, connect() {}, start() {}, stop() {} };
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    close() {
+      return Promise.resolve();
+    }
+  };
+
+  // jsdom makes location.assign read-only; defineProperty is the only way at it, and the
+  // POST proves the interaction even if this fails.
+  try {
+    Object.defineProperty(window.location, "assign", {
+      configurable: true,
+      value: (url) => {
+        navigate.to = url;
+      },
+    });
+  } catch {
+    /* the POST is the real assertion */
+  }
+
+  const require = createRequire(import.meta.url);
+  require(ensureBundle());
+
+  for (let i = 0; i < 15; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+  return { window, seen, navigate };
+}
+
+export function clickButton(window, label) {
+  const button = window.document.querySelector(`[aria-label="${label}"]`);
+  if (!button) throw new Error(`button not found: ${label}`);
+  button.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+}
+
+export async function settle(rounds = 15) {
+  for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+}
