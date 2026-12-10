@@ -51,6 +51,20 @@ const errorSchema = z.object({
   reason: z.string().optional(),
 });
 
+/**
+ * Describes a key's *shape* without revealing it.
+ *
+ * Enough to answer the question a rejected 401 actually raises — is this even a plausible
+ * Fish Audio key, or is it a placeholder, an empty string, or something pasted from the
+ * wrong service? Never the key, never a stable hash of it.
+ */
+export function describeKeyShape(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  if (!trimmed) return "empty";
+  const where = apiKey !== trimmed ? " (had surrounding whitespace)" : "";
+  return `${trimmed.length} characters, starts "${trimmed.slice(0, 3)}…"${where}`;
+}
+
 export type FishFailure = {
   ok: false;
   /**
@@ -186,12 +200,24 @@ export async function speak(options: SpeakOptions): Promise<FishResult> {
         detail = "";
       }
       const retryable = response.status >= 500 || response.status === 429;
+
+      // A 401 is a credential problem, and the bare message cannot tell the three likely
+      // causes apart: a mistyped key, a revoked key, or a key from a different Fish Audio
+      // account than the one the voice id belongs to. Each needs a different fix, and
+      // guessing wrong costs an hour. The key itself is never included — only its shape.
+      const hint =
+        response.status === 401 || response.status === 403
+          ? ` The credential itself was rejected, which is not something this code can fix: ` +
+            `check that FISH_API_KEY in the deployment environment is current and belongs to ` +
+            `the same Fish Audio account as the voice id. Key in use: ${describeKeyShape(config.apiKey)}.`
+          : "";
+
       return {
         ok: false,
         failure: retryable ? "provider_error" : "rejected",
         message: detail
-          ? `Fish Audio refused the request (${response.status}): ${detail}`
-          : `Fish Audio refused the request (${response.status}).`,
+          ? `Fish Audio refused the request (${response.status}): ${detail}.${hint}`
+          : `Fish Audio refused the request (${response.status}).${hint}`,
         status: response.status,
       };
     }

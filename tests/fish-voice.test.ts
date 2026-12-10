@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_FISH_MODEL,
+  describeKeyShape,
   FREE_FISH_MODELS,
   isFreeFishModel,
   MAX_TTS_CHARS,
@@ -215,4 +216,43 @@ test("an abort is reported as a timeout", async () => {
   });
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.failure, "timeout");
+});
+
+test("a 401 says the credential was rejected and never leaks the key", async () => {
+  // The failure that started this: `Fish Audio refused the request (401): Invalid Token`
+  // named the symptom and nothing else. A 401 has three common causes — mistyped key,
+  // revoked key, key from a different account than the voice id — and the message has to
+  // point at the credential rather than leaving the reader to guess.
+  const secret = "abc123supersecretkeyvalue";
+  const result = await speak({
+    text: "A briefing.",
+    referenceId: "voice-1",
+    config: { apiKey: secret, referenceId: "voice-1", model: "s2.1-pro-free" },
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ status: 401, message: "Invalid Token" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.status, 401);
+  assert.match(result.message, /Invalid Token/);
+  assert.match(result.message, /credential itself was rejected/);
+  assert.match(result.message, /FISH_API_KEY/);
+
+  // It names the key's shape so an empty or placeholder value is visible...
+  assert.match(result.message, /25 characters/);
+  // ...but never the key, and never its tail, which would be enough to confirm a guess.
+  assert.ok(!result.message.includes(secret), "the key must never appear in the message");
+  assert.ok(!result.message.includes("secretkeyvalue"), "nor any tail of it");
+});
+
+test("a rejected key is described by shape, never by value", () => {
+  assert.equal(describeKeyShape("   "), "empty");
+  assert.match(describeKeyShape("  abcdef  "), /6 characters.*surrounding whitespace/);
+  const described = describeKeyShape("xyzzy-plain");
+  assert.ok(!described.includes("xyzzy-plain"));
+  assert.ok(!described.includes("plain"));
 });
