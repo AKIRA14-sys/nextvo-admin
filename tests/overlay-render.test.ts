@@ -65,12 +65,20 @@ test("declining posts the action and dismisses the card", () => {
   assert.match(output, /dismissed=true/, "a red button that only hides the card would be a lie");
 });
 
-test("answering posts the action and hands off to the call screen", () => {
+test("answering hands off to the call screen without answering it here", () => {
+  // The click runs against the real component. It must navigate and must post nothing:
+  // a POST here is the double-answer bug, because the call screen is the single writer
+  // that owns ringing -> connecting.
   const output = node("click-answer.mjs");
-  assert.match(output, /posted=\["answer"\]/);
-  // jsdom refuses cross-document navigation, which is why the hand-off is asserted through
-  // the POST first; the navigation target is checked in the source-level test.
-  assert.ok(output.includes('posted=["answer"]'), output);
+
+  assert.match(output, /posted=\[\]/, `the overlay must not post an answer\n${output}`);
+  assert.ok(!output.includes('"answer"'), `no answer action may be sent\n${output}`);
+  assert.match(output, /navigated=true/, `the hand-off must actually be attempted\n${output}`);
+
+  // jsdom cannot follow the navigation, so the destination is asserted in source. Keeping
+  // that assertion adjacent makes the pair easy to find: behaviour here, URL there.
+  const source = readFileSync(join(process.cwd(), "src", "components", "IncomingCallHost.tsx"), "utf8");
+  assert.match(source, /location\.assign\(`\/zenitsu\/call\?accept=\$\{call\.id\}`\)/);
 });
 
 test("no microphone is requested while the overlay is merely ringing", () => {
