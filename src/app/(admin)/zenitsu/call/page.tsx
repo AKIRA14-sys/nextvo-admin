@@ -67,6 +67,9 @@ export default function CallPage() {
   const [thinking, setThinking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [voiceState, setVoiceState] = useState<"unknown" | "on" | "off">("unknown");
+  // The server already says why no audio was made; showing a guess instead of its reason
+  // is how "no voice configured" gets reported for a provider that simply rejected the key.
+  const [voiceReason, setVoiceReason] = useState<string | null>(null);
   const [speechSupport, setSpeechSupport] = useState<"unknown" | "yes" | "no">("unknown");
   const [micPermission, setMicPermission] = useState<MicPermission>("unknown");
   const [micFailure, setMicFailure] = useState<MicFailure | null>(null);
@@ -152,12 +155,14 @@ export default function CallPage() {
       if (!response.ok) {
         const payload = (await response.json().catch(() => ({}))) as { error?: string };
         setVoiceState("off");
+        setVoiceReason(payload.error ?? null);
         setError(payload.error ? `Audio unavailable: ${payload.error}` : "Audio is unavailable.");
         return;
       }
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       setVoiceState("on");
+      setVoiceReason(null);
       if (audioRef.current) {
         audioRef.current.src = url;
         await audioRef.current.play().catch(() => {
@@ -166,6 +171,7 @@ export default function CallPage() {
       }
     } catch {
       setVoiceState("off");
+      setVoiceReason("The audio request did not complete.");
     }
   }, []);
 
@@ -201,7 +207,10 @@ export default function CallPage() {
         const reply = payload.reply ?? "";
         setTurns((prev) => [...prev, { role: "zenitsu", text: reply, at: at ?? 0 }]);
         if (payload.voice?.generated) await speakReply(reply);
-        else setVoiceState("off");
+        else {
+          setVoiceState("off");
+          setVoiceReason(payload.voice?.reason ?? null);
+        }
         if (payload.unavailable?.length) {
           setError(`Some data was unavailable: ${payload.unavailable.join(", ")}.`);
         }
@@ -590,7 +599,7 @@ export default function CallPage() {
           {micPermission === "granted" && micLabel && <p style={{ margin: 0 }}>Using {micLabel}.</p>}
           {voiceState === "off" && (
             <p style={{ margin: 0 }}>
-              Audio replies are off (no voice configured or the provider declined), so answers appear as text.
+              Audio replies are off{voiceReason ? `: ${voiceReason}` : ""} — answers appear as text.
             </p>
           )}
           <p style={{ margin: "6px 0 0" }}>{CALL_TRANSPORT_NOTE}</p>
