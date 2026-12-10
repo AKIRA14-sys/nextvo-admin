@@ -53,7 +53,7 @@
     "jsdom": "^31.0.1",
     "prettier": "^3.10.2",
     "tsx": "^4.23.15",
-    "typescript": "^5.9.3"
+    "typescript": "^7.0.2"
   },
   "overrides": {
     "postcss": "^8.5.32"
