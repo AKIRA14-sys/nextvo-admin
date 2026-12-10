@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { generate, type GatewayOptions } from "../ai/gateway";
 import type { AiMessage } from "../ai/types";
 import { ZENITSU_CHAT_TASK, ZENITSU_SYSTEM_PROMPT } from "./agent";
+import { addressRule, DEFAULT_ZENITSU_SETTINGS, instructionsBlock, type ZenitsuSettings } from "@/lib/zenitsu-settings";
 import { describeTools, runTool, TOOL_DEFINITIONS, type ToolCall, type ToolName, type ToolResult } from "./tools";
 
 /**
@@ -121,6 +122,14 @@ export type ConversationOptions = {
    * reliability accurately.
    */
   memoryBlock?: string;
+  /**
+   * Owner-configured settings, read from `nextvo_store_settings` by the caller.
+   *
+   * Optional so every existing call site and test keeps working unchanged; absent means
+   * the shipped defaults. The prompt additions are appended *after* the fixed layers so
+   * the safety rules are read first and cannot be displaced by owner text.
+   */
+  settings?: ZenitsuSettings;
   /** The owner's new message. */
   message: string;
   gateway?: GatewayOptions;
@@ -154,7 +163,26 @@ export async function converse(options: ConversationOptions): Promise<Conversati
   // Memory sits after the instructions so the rules are read first, and before the
   // transcript so a stated preference is understood as context rather than as something
   // just said in this conversation.
+  const settings = options.settings ?? DEFAULT_ZENITSU_SETTINGS;
   const systemParts = [ZENITSU_SYSTEM_PROMPT, toolProtocol(allowed)];
+
+  // The address rule sits directly after the fixed layers: it is a correction to how the
+  // assistant speaks, so it must be read before any owner-supplied business context.
+  const address = addressRule(settings);
+  if (address) systemParts.push(address);
+
+  // Owner instructions last, and explicitly subordinate. A form field must not be able to
+  // talk the model out of the two rules it never breaks.
+  const ownerInstructions = instructionsBlock(settings);
+  if (ownerInstructions) systemParts.push(ownerInstructions);
+
+  // A closing question is conversational on a chat screen and noise in a briefing, so it
+  // is a setting rather than a fixed mannerism. Stated as a prohibition when off, because
+  // telling a model what it may do is weaker than telling it what it may not.
+  if (!settings.askClosingQuestion) {
+    systemParts.push("You do not end a reply with a question. Finish on the answer or the recommendation.");
+  }
+
   if (options.memoryBlock?.trim()) systemParts.push(options.memoryBlock.trim());
 
   const messages: AiMessage[] = [{ role: "system", content: systemParts.join("\n\n") }];
@@ -169,7 +197,14 @@ export async function converse(options: ConversationOptions): Promise<Conversati
 
   for (let round = 0; round < maxRounds; round += 1) {
     const result = await generate(
-      { task: ZENITSU_CHAT_TASK, agent: "zenitsu", messages, temperature: 0 },
+      {
+        task: ZENITSU_CHAT_TASK,
+        agent: "zenitsu",
+        messages,
+        // Bounded by parseZenitsuSettings: a stored 40 arrives here as 1.
+        temperature: settings.temperature,
+        maxTokens: settings.maxReplyTokens,
+      },
       options.gateway,
     );
 
@@ -238,6 +273,8 @@ export async function runZenitsuTurn(options: {
   allowed?: ReadonlySet<ToolName>;
   gateway?: GatewayOptions;
   now?: () => Date;
+  /** Owner settings; the call route reads them so a call speaks the configured voice. */
+  settings?: ZenitsuSettings;
 }): Promise<{ text: string; provider: string | null; dataAvailable: boolean; unavailable: string[] }> {
   const { loadRecentTurns } = await import("./history");
   const { loadMemories, memoryPromptBlock } = await import("./memory");
@@ -268,6 +305,7 @@ export async function runZenitsuTurn(options: {
     message: options.message,
     history,
     memoryBlock,
+    settings: options.settings,
     gateway: options.gateway,
     now: options.now,
   });

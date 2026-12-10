@@ -278,6 +278,10 @@ declare
   v_session public.nextvo_call_sessions;
   v_id uuid;
   v_message text;
+  -- The owner configures how Zenitsu addresses him (Settings → Zenitsu → "Address me as").
+  -- Defaults to "Sir" so an install that never opened that page produces the exact line
+  -- the brief specifies, character for character.
+  v_address text;
   v_lagos_day date := (now() at time zone 'Africa/Lagos')::date;
 begin
   -- Only the server dispatches. A browser cannot make Zenitsu ring somebody.
@@ -369,8 +373,19 @@ begin
 
   -- The opening line. Informational: it asks a question but grants nothing, and the
   -- call screen never offers a business action.
+  --
+  -- The salutation comes from the owner's settings when it is set, and is "Sir" otherwise.
+  -- Reading it here rather than in the browser matters: the line is spoken on a call the
+  -- browser did not originate, and a client-supplied salutation would be a client-supplied
+  -- prompt.
+  select nullif(trim(s.value->>'addressAs'), '')
+    into v_address
+    from public.nextvo_store_settings s
+   where s.key = 'zenitsu';
+
   v_message := format(
-    'Sir, a new product has just been published on the NEXTVO storefront: %s. Was that you who authorised the publication? I just wanted to keep you informed.',
+    '%s, a new product has just been published on the NEXTVO storefront: %s. Was that you who authorised the publication? I just wanted to keep you informed.',
+    coalesce(v_address, 'Sir'),
     v_event.product_name
   );
 

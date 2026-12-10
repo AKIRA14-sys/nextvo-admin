@@ -525,3 +525,60 @@ test("ACCEPTANCE: publish → one event → one call → answer once → active,
   assert.equal(adopted.length, 1, "the call page can adopt what it was handed");
   assert.equal(adopted[0]?.status, "connecting");
 });
+
+// ---------------------------------------------------------------------------------------
+// The spoken salutation follows the owner's setting, and defaults to the brief's "Sir"
+// ---------------------------------------------------------------------------------------
+
+test("the opening line says Sir by default and the configured address when set", async () => {
+  // The brief specifies the opening line verbatim, so an install that never opens the
+  // settings page must still produce it character for character. The setting then swaps
+  // only the salutation — never the sentence, which is what makes the call informative.
+  const ringAndRead = async () => {
+    await clearOpenCalls();
+    await h.raw(`delete from public.nextvo_zenitsu_events`);
+    await h.raw(`delete from public.nextvo_notification_log`).catch(() => {});
+    const ev = await h.raw<{ id: string }>(
+      `insert into public.nextvo_zenitsu_events (event_type, dedup_key, product_id, product_name, admin_id, status)
+       values ('product.published', $2, gen_random_uuid(), 'Salutation Kettle', $1, 'pending') returning id`,
+      [ADMIN, `salutation-${Date.now()}-${Math.random()}`],
+    );
+    const dispatched = await asService<{ outcome: string }>(`select * from public.nextvo_dispatch_event_call($1)`, [
+      ev[0]!.id,
+    ]);
+    assert.equal(dispatched[0]?.outcome, "ringing");
+    const rows = await h.raw<{ opening_message: string }>(
+      `select opening_message from public.nextvo_call_sessions where event_id = $1`,
+      [ev[0]!.id],
+    );
+    return String(rows[0]?.opening_message ?? "");
+  };
+
+  const setAddress = async (json: string | null) => {
+    await h.raw(`delete from public.nextvo_store_settings where key = 'zenitsu'`);
+    if (json) await h.raw(`insert into public.nextvo_store_settings (key, value) values ('zenitsu', $1)`, [json]);
+  };
+
+  const sentence =
+    /a new product has just been published on the NEXTVO storefront: Salutation Kettle\. Was that you who authorised the publication\? I just wanted to keep you informed\.$/;
+
+  try {
+    await setAddress(null);
+    const unset = await ringAndRead();
+    assert.match(unset, /^Sir, /, "the brief's line, unchanged");
+    assert.match(unset, sentence);
+
+    await setAddress(JSON.stringify({ addressAs: "Chief" }));
+    const chief = await ringAndRead();
+    assert.match(chief, /^Chief, /);
+    assert.match(chief, sentence, "only the salutation changes");
+
+    await setAddress(JSON.stringify({ addressAs: "   " }));
+    assert.match(await ringAndRead(), /^Sir, /, "whitespace is not an address");
+
+    await setAddress(JSON.stringify({ temperature: 0.3 }));
+    assert.match(await ringAndRead(), /^Sir, /, "a row without the field still says Sir");
+  } finally {
+    await setAddress(null);
+  }
+});

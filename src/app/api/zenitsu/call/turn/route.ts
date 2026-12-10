@@ -5,6 +5,7 @@ import { isUuid } from "@/lib/server/zenitsu/history";
 import { readFishConfig, speak } from "@/lib/server/voice/fish";
 import { MAX_CALL_SECONDS, MAX_TURN_CHARS, voiceForCall } from "@/lib/server/zenitsu/call";
 import { runZenitsuTurn } from "@/lib/server/zenitsu/conversation";
+import { loadZenitsuSettings } from "@/lib/zenitsu-settings";
 import { getSupabaseAdminClient } from "@/lib/supabase/admin";
 import type { ToolName } from "@/lib/server/zenitsu/tools";
 
@@ -114,6 +115,8 @@ export async function POST(request: NextRequest) {
         "top_products",
         "orders_needing_attention",
       ]),
+      // Read before the answer so the voice and manner match what the owner configured.
+      settings: await loadZenitsuSettings(context.supabase as never),
     });
   } catch (error) {
     // A failed answer ends the call rather than leaving a half-open session behind.
@@ -140,7 +143,10 @@ export async function POST(request: NextRequest) {
 
   // Audio is generated after the text is safely stored. A TTS failure must not lose the
   // answer, so it degrades to "no audio, here is the text".
-  const fish = readFishConfig(process.env, voiceForCall());
+  // The owner can set the voice in Settings; the environment remains the fallback so an
+  // install configured the old way keeps working without touching the new page.
+  const callSettings = await loadZenitsuSettings(writer as never);
+  const fish = readFishConfig(process.env, callSettings.voiceId || voiceForCall());
   let voice: { generated: boolean; audioBase64?: string; reason?: string } = {
     generated: false,
     reason: "No voice is configured.",

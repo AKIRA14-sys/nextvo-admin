@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
@@ -305,21 +306,23 @@ export function IncomingCallHost() {
               animation: "nextvo-ring 1.8s ease-out 0.5s infinite",
             }}
           />
-          <div
+          {/* The owner's own portrait of Zenitsu. A letter "Z" in a circle was a
+              placeholder; this is the character people are actually being called by. */}
+          <Image
+            src="/zenitsu-avatar-256.png"
+            alt=""
+            aria-hidden
+            width={80}
+            height={80}
             style={{
               position: "absolute",
               inset: 26,
               borderRadius: "50%",
-              background: "linear-gradient(140deg,#2b4c7e,#101a2e)",
-              display: "grid",
-              placeItems: "center",
-              fontSize: 34,
-              fontWeight: 700,
-              color: "#dce7ff",
+              objectFit: "cover",
+              border: "2px solid rgba(115,209,61,0.5)",
             }}
-          >
-            Z
-          </div>
+            priority
+          />
         </div>
 
         <h1 style={{ margin: "0 0 4px", fontSize: 30, letterSpacing: 1 }}>ZENITSU</h1>
