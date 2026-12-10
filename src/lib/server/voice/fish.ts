@@ -24,16 +24,46 @@ import { z } from "zod";
 export const FISH_TTS_URL = "https://api.fish.audio/v1/tts";
 
 /**
- * Model ids whose free tier is verified. Anything else is refused.
+ * Model ids whose free tier is verified against the provider's current API reference.
  *
- * The brief specified `s2.1-pro-free`. `s3-pro-free` is also listed in the provider's
- * documentation as the free developer tier of the newer model. Both are free variants;
- * neither is a paid id, and a paid id can never be reached through this list.
+ * Checked 2026-12-05 against docs.fish.audio. The documented enum is
+ * `s1, s2-pro, s2.1-pro, s2.1-pro-free, drama-3, s3-pro, s3-pro-free`, and the free
+ * developer tier is `s3-pro-free`, which is the same model as `s3-pro` at $0 under
+ * fair-use limits.
+ *
+ * `s2.1-pro-free` is *no longer advertised as free*: it was announced free only through
+ * 2026-11-30, and the provider's API reference no longer mentions it as the free tier.
+ * It is kept in this list only so an existing configuration does not break outright —
+ * see the warning in `readFishConfig`.
+ *
+ * Neither is a paid id, and a paid id can never be reached through this list.
  */
-export const FREE_FISH_MODELS = ["s2.1-pro-free", "s3-pro-free"] as const;
+export const FREE_FISH_MODELS = ["s3-pro-free", "s2.1-pro-free"] as const;
 export type FishModel = (typeof FREE_FISH_MODELS)[number];
 
-export const DEFAULT_FISH_MODEL: FishModel = "s2.1-pro-free";
+/**
+ * `s3-pro-free`, not `s2.1-pro-free`.
+ *
+ * Two reasons, both recorded because the second one is a bill:
+ *
+ * 1. `s3-pro-free` is the provider's current free tier and is the same model as the
+ *    recommended `s3-pro`.
+ * 2. The fallback for an omitted or unrecognised model header is now **`s3-pro`, the
+ *    paid model** — the API reference says so explicitly, and it has changed since an
+ *    earlier version of this file assumed `s2.1-pro`. If `s3-pro-free` is ever retired,
+ *    the safest failure is an error we can see, never a silent paid request. Defaulting
+ *    to the free tier of the *same* model means a retirement is a one-word fix rather
+ *    than a rewrite, and this file asserts the free id on every call.
+ */
+export const DEFAULT_FISH_MODEL: FishModel = "s3-pro-free";
+
+/**
+ * The model whose free period the provider has announced an end to.
+ *
+ * Still accepted from configuration so a deployment that already set it keeps working,
+ * but it is no longer the default and `readFishConfig` warns when it is in use.
+ */
+export const RETIRED_FREE_MODEL = "s2.1-pro-free";
 
 /** Fish Audio's per-request text ceiling is not published; this is our own guard. */
 export const MAX_TTS_CHARS = 1500;
@@ -101,6 +131,16 @@ export function readFishConfig(
 
   const rawModel = env.FISH_TTS_MODEL?.trim();
   const model = isFreeFishModel(rawModel) ? rawModel : DEFAULT_FISH_MODEL;
+
+  // `s2.1-pro-free` was announced free only through 2026-11-30. It still resolves, but it
+  // is no longer the tier the provider advertises, so say so rather than let a deployment
+  // sit on it silently until the first invoice.
+  if (model === RETIRED_FREE_MODEL) {
+    console.warn(
+      "[fish] FISH_TTS_MODEL is s2.1-pro-free, whose announced free period ended 2026-11-30. " +
+        `Unset it to use the current free tier (${DEFAULT_FISH_MODEL}).`,
+    );
+  }
 
   const referenceId = env[voiceKey]?.trim() || null;
   return { apiKey, referenceId, model };

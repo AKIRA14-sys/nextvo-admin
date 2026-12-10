@@ -160,7 +160,7 @@ The foundation everything else calls. Nothing user-visible except a working mult
 
 ### Phase 4 — Voice
 
-- Fish Audio adapter (`s2.1-pro-free`, configurable `reference_id`, no invented voice ID).
+- Fish Audio adapter (`s3-pro-free`, configurable `reference_id`, no invented voice ID).
 - STT recommendation only — **not activated**, provider undecided and paid services need approval.
 - Speech endpoints, callable by the APK.
 

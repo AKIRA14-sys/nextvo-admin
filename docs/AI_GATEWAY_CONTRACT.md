@@ -251,7 +251,7 @@ storefront bundle, never in an APK.
 | `OPENROUTER_API_KEY`   | Last-resort fallback    | Uses the free-model router                       |
 | `GROQ_API_KEY`         | Nothing yet             | Adapter exists; provider is disabled by policy   |
 | `NEXTVO_AI_ALLOW_PAID` | Nothing yet             | Must be exactly `true` to permit paid models     |
-| `FISH_API_KEY`         | Voice output (planned)  | Free model `s2.1-pro-free`                       |
+| `FISH_API_KEY`         | Voice output (planned)  | Free model `s3-pro-free`                         |
 
 The storefront needs **none** of these. It calls the gateway over HTTP.
 
