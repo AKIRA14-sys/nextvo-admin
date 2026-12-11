@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { lagosDayRange } from "@/lib/lagos-time";
 import { endsBeforeShopStart, isForwardLooking, parseRange, shopStartLabel, startsBeforeShopStart } from "./dates";
+import * as supplierTools from "./supplier-tools";
 
 /**
  * Zenitsu's tool layer.
@@ -75,7 +76,20 @@ export type ToolName =
   | "top_products"
   | "orders_needing_attention"
   | "catalog_summary"
-  | "request_approval";
+  | "request_approval"
+  // Supplier intelligence. Reads return real discovered records; `prepare_product_import`
+  // is the only writer and it writes a review candidate, never a catalogue product.
+  | "search_web_products"
+  | "research_product_market"
+  | "discover_supplier_products"
+  | "crawl_ebizan_products"
+  | "search_international_suppliers"
+  | "match_researched_products"
+  | "compare_supplier_prices"
+  | "get_supplier_product_details"
+  | "prepare_product_import"
+  | "get_product_import_reviews"
+  | "get_crawler_status";
 
 export type ToolDefinition = {
   name: ToolName;
@@ -138,6 +152,81 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     description:
       "Raise a request for the owner to approve something you are not permitted to do yourself (purchases, refunds, emails, price changes, publishing). Use this instead of attempting the action.",
     args: '{"action": string, "summary": string, "reason": string, "estimated_cost_ngn": number|null}',
+  },
+  {
+    name: "crawl_ebizan_products",
+    kind: "read",
+    description:
+      "Discover products on Ebizan (a Nigeria-first marketplace) and store them as supplier listings. This reads a public marketplace; it does not buy, contact a supplier, or change the catalogue. Report how many listings were read, new and updated.",
+    args: '{"search": string?, "category": string?, "max_pages": number?, "max_products": number?}',
+  },
+  {
+    name: "search_international_suppliers",
+    kind: "read",
+    description:
+      "Discover products on the international B2B source. Requires configured credentials; when they are absent this reports that the source is not configured rather than returning zero results.",
+    args: '{"search": string?, "category": string?, "max_pages": number?, "max_products": number?}',
+  },
+  {
+    name: "discover_supplier_products",
+    kind: "read",
+    description:
+      "Read supplier listings already discovered (from a crawl), most recently seen first. A listed price is the supplier's, in the source's stated currency, and is never converted or treated as the shop's price.",
+    args: '{"search": string?, "source": string?, "limit": number?}',
+  },
+  {
+    name: "get_supplier_product_details",
+    kind: "read",
+    description: "Full detail of one discovered supplier listing, including its warnings and source URL.",
+    args: '{"supplier_product_id": "uuid"}',
+  },
+  {
+    name: "search_web_products",
+    kind: "read",
+    description:
+      "Search the open web for a product. Results are demand EVIDENCE only — never report a web mention as a sales figure. Says so honestly when web research is not configured.",
+    args: '{"query": string, "limit": number?}',
+  },
+  {
+    name: "research_product_market",
+    kind: "read",
+    description:
+      "Research a product on the open web and store the run. Returns web evidence, explicitly not sales data.",
+    args: '{"query": string}',
+  },
+  {
+    name: "match_researched_products",
+    kind: "read",
+    description:
+      "Rank discovered supplier listings against a product name, explaining why each matched (shared words, category, and price only within the same currency). Present results as candidates, not a confirmed match.",
+    args: '{"name": string, "category": string?, "price": number?, "currency": string?, "research_id": string?, "limit": number?}',
+  },
+  {
+    name: "compare_supplier_prices",
+    kind: "read",
+    description:
+      "Compare prices of alike supplier listings. Amounts are grouped by the currency the source stated; an amount whose currency is unstated is never compared to, or converted into, another currency.",
+    args: '{"search": string}',
+  },
+  {
+    name: "prepare_product_import",
+    kind: "prepare",
+    description:
+      "Propose adding a discovered supplier listing to the catalogue, for the owner to review. This adds NOTHING to the catalogue; it creates a pending review candidate.",
+    args: '{"supplier_product_id": "uuid"}',
+  },
+  {
+    name: "get_product_import_reviews",
+    kind: "read",
+    description: "List supplier import candidates awaiting a decision (or already decided).",
+    args: '{"status": "pending"|"approved"|"rejected", "limit": number?}',
+  },
+  {
+    name: "get_crawler_status",
+    kind: "read",
+    description:
+      "Which supplier sources are configured, and the recent crawl runs with what each read — including runs that failed or found nothing.",
+    args: '{"limit": number?}',
   },
 ];
 
@@ -229,6 +318,30 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
         return await catalogSummary(context, now);
       case "request_approval":
         return await requestApproval(call.args ?? {}, context, now);
+      // Supplier intelligence tools live in their own module; dispatched here so the tool
+      // catalogue, the parser and the loop all see one flat set.
+      case "search_web_products":
+        return await supplierTools.searchWebProducts(call.args ?? {}, context, now);
+      case "research_product_market":
+        return await supplierTools.researchProductMarket(call.args ?? {}, context, now);
+      case "discover_supplier_products":
+        return await supplierTools.discoverSupplierProducts(call.args ?? {}, context, now);
+      case "crawl_ebizan_products":
+        return await supplierTools.crawlEbizanProducts(call.args ?? {}, context, now);
+      case "search_international_suppliers":
+        return await supplierTools.searchInternationalSuppliers(call.args ?? {}, context, now);
+      case "match_researched_products":
+        return await supplierTools.matchResearchedProducts(call.args ?? {}, context, now);
+      case "compare_supplier_prices":
+        return await supplierTools.compareSupplierPrices(call.args ?? {}, context, now);
+      case "get_supplier_product_details":
+        return await supplierTools.getSupplierProductDetails(call.args ?? {}, context, now);
+      case "prepare_product_import":
+        return await supplierTools.prepareProductImport(call.args ?? {}, context, now);
+      case "get_product_import_reviews":
+        return await supplierTools.getProductImportReviews(call.args ?? {}, context, now);
+      case "get_crawler_status":
+        return await supplierTools.getCrawlerStatus(call.args ?? {}, context, now);
       default:
         return failure(String((call as ToolCall).name), "Unknown tool.", now);
     }
