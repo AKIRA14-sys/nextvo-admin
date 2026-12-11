@@ -134,5 +134,134 @@ export function openAiCompatibleAdapter(
     id,
     keyEnv,
     call: (input) => callChatCompletions(baseUrl, extraHeaders, input),
+    stream: (input) => streamChatCompletions(baseUrl, extraHeaders, input),
   };
+}
+
+/**
+ * Reads one `data:` line from an SSE buffer, returning the parsed payload or null.
+ *
+ * Exported so the parser — the part that actually breaks when a provider changes its
+ * stream framing — can be tested without a network.
+ */
+export function parseSseDataLine(line: string): { done: boolean; payload: Record<string, unknown> | null } {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("data:")) return { done: false, payload: null };
+  const data = trimmed.slice(5).trim();
+  if (data === "[DONE]") return { done: true, payload: null };
+  try {
+    const parsed: unknown = JSON.parse(data);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { done: false, payload: parsed as Record<string, unknown> };
+    }
+    return { done: false, payload: null };
+  } catch {
+    // A provider that emits keep-alive comments or split JSON must not kill the stream.
+    return { done: false, payload: null };
+  }
+}
+
+/** Pulls the text delta (content or reasoning side-channel) out of one stream payload. */
+export function deltaFromSsePayload(payload: Record<string, unknown>): { delta: string; finishReason: string | null } {
+  const choices = Array.isArray(payload.choices) ? (payload.choices as Array<Record<string, unknown>>) : [];
+  const first = choices[0];
+  if (!first) return { delta: "", finishReason: null };
+  const delta = (first.delta ?? {}) as Record<string, unknown>;
+  const text = [delta.content, delta.reasoning_content, delta.reasoning].find(
+    (candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
+  );
+  const finishReason = typeof first.finish_reason === "string" ? first.finish_reason : null;
+  return { delta: text ?? "", finishReason };
+}
+
+/**
+ * Streaming variant of `callChatCompletions`.
+ *
+ * Same request, same error classification, same "never throw, never relay the provider
+ * body" rules — the only difference is that deltas are forwarded as they arrive. When
+ * the stream ends without a single delta the result is a retryable failure, so the
+ * gateway falls back to the non-streaming path instead of returning nothing.
+ */
+export async function streamChatCompletions(
+  baseUrl: string,
+  headers: Record<string, string>,
+  input: ProviderCall & { onDelta: (delta: string) => void },
+  /** Provider-specific body fields (NVIDIA's `chat_template_kwargs`, …). */
+  extraBody: Record<string, unknown> = {},
+): Promise<ProviderResult> {
+  const doFetch = input.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), input.timeoutMs || OPENAI_COMPATIBLE_DEFAULT_TIMEOUT);
+
+  try {
+    const body: Record<string, unknown> = {
+      model: input.model,
+      messages: input.messages,
+      max_tokens: input.maxTokens,
+      temperature: input.temperature,
+      stream: true,
+      ...extraBody,
+    };
+    if (input.json) body.response_format = { type: "json_object" };
+
+    const response = await doFetch(`${baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const { retryable, message } = classifyStatus(response.status);
+      return { ok: false, status: response.status, message, retryable };
+    }
+    if (!response.body) {
+      return { ok: false, status: 502, message: "The AI provider returned no stream.", retryable: true };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let text = "";
+    let finishReason: string | null = null;
+    let sawDone = false;
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const parsed = parseSseDataLine(line);
+        if (parsed.done) {
+          sawDone = true;
+          break;
+        }
+        if (!parsed.payload) continue;
+        const { delta, finishReason: reason } = deltaFromSsePayload(parsed.payload);
+        if (delta) {
+          text += delta;
+          input.onDelta(delta);
+        }
+        if (reason) finishReason = reason;
+      }
+      if (sawDone) break;
+    }
+
+    if (!text.trim()) {
+      return { ok: false, status: 502, message: "The AI provider returned an empty answer.", retryable: true };
+    }
+    return { ok: true, text, finishReason };
+  } catch (error) {
+    const aborted = error instanceof Error && error.name === "AbortError";
+    return {
+      ok: false,
+      status: aborted ? 504 : 502,
+      message: aborted ? "The AI provider timed out." : "The AI provider could not be reached.",
+      retryable: true,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }

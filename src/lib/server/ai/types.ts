@@ -127,4 +127,10 @@ export type ProviderAdapter = {
   /** Environment variable holding the key. Read here, never logged. */
   keyEnv: string;
   call: (input: ProviderCall) => Promise<ProviderResult>;
+  /**
+   * Optional token-by-token path. Adapters that do not implement it are called through
+   * `call` instead and the whole text arrives as one delta — streaming is an
+   * optimisation, never a capability difference.
+   */
+  stream?: (input: ProviderCall & { onDelta: (delta: string) => void }) => Promise<ProviderResult>;
 };

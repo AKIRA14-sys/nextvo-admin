@@ -27,6 +27,8 @@ import {
  *   addressAs         -> a required line in the prompt ("sir")
  *   voiceId           -> the Fish voice used for spoken replies
  *   askClosingQuestion-> whether a reply may end with a question
+ *   showWrittenResponsesDuringCalls -> whether the written answer is visible on screen
+ *                                     while a call is speaking it (default: on)
  *
  * The two safety rules — never invent a number, never claim an action was completed — are
  * shown but not editable. They are the reason this assistant can be trusted, and a form
@@ -105,6 +107,7 @@ export default function ZenitsuSettingsPage() {
             voiceId: form.voiceId.trim(),
             addressAs: form.addressAs.trim(),
             askClosingQuestion: form.askClosingQuestion,
+            showWrittenResponsesDuringCalls: form.showWrittenResponsesDuringCalls,
           },
           updated_at: new Date().toISOString(),
         });
@@ -291,6 +294,23 @@ export default function ZenitsuSettingsPage() {
             The voice that reads replies aloud on a call. The API key stays in the environment, never here — a key in a
             form field ends up in a screenshot.
           </p>
+
+          <label style={{ display: "flex", gap: 10, alignItems: "flex-start", fontSize: 13.5, marginTop: 16 }}>
+            <input
+              type="checkbox"
+              checked={form.showWrittenResponsesDuringCalls}
+              onChange={(event) => setForm({ ...form, showWrittenResponsesDuringCalls: event.target.checked })}
+              style={{ marginTop: 3 }}
+            />
+            <span>
+              Show written responses during calls
+              <br />
+              <span style={{ opacity: 0.72 }}>
+                On by default: the transcript of what Zenitsu is saying stays on screen while it speaks. Switching it
+                off hides only those written replies — controls, statuses and errors are always visible.
+              </span>
+            </span>
+          </label>
         </div>
 
         <div className="notice">

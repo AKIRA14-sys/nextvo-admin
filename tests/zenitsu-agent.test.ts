@@ -48,12 +48,19 @@ test("routine actions are all reversible and none appears in the approval list",
   }
 });
 
-test("the only write-shaped tool records a request rather than acting", () => {
+test("the only write-shaped tools record a request rather than acting", () => {
+  // Two tools write, and both write a *record*, never an outcome: `request_approval`
+  // files a decision for the owner, `prepare_product_import` queues a review candidate.
+  // Neither publishes a product, nor orders one, nor moves money — which is what the
+  // original single-tool assertion was really protecting.
   const writes = TOOL_DEFINITIONS.filter((tool) => tool.kind === "prepare");
   assert.deepEqual(
     writes.map((tool) => tool.name),
-    ["request_approval"],
+    ["request_approval", "prepare_product_import"],
   );
+  for (const tool of writes) {
+    assert.ok(/owner|request|queue|review/i.test(tool.description), `${tool.name} must say whose decision it is`);
+  }
 });
 
 // ---------------------------------------------------------------------------------------

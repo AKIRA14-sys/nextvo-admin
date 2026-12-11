@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { generate, type GatewayOptions } from "../ai/gateway";
+import { generate, generateStream, type GatewayOptions } from "../ai/gateway";
 import type { AiMessage } from "../ai/types";
 import { ZENITSU_CHAT_TASK, ZENITSU_SYSTEM_PROMPT } from "./agent";
 import { addressRule, DEFAULT_ZENITSU_SETTINGS, instructionsBlock, type ZenitsuSettings } from "@/lib/zenitsu-settings";
@@ -50,7 +50,13 @@ function looksLikeBusinessQuestion(message: string): boolean {
   return BUSINESS_QUESTION.test(message);
 }
 
-/** Tools the chat surface may use. Approval raising is included; nothing destructive is. */
+/**
+ * Tools the chat surface may use.
+ *
+ * Approval raising is included; nothing destructive is. The supplier-intelligence tools
+ * are reads plus one prepare (`prepare_product_import`), so they belong here: they can
+ * queue a candidate for the owner, and that is the whole of their write power.
+ */
 export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "revenue_summary",
   "order_status_breakdown",
@@ -60,6 +66,17 @@ export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "orders_needing_attention",
   "catalog_summary",
   "request_approval",
+  "search_web_products",
+  "research_product_market",
+  "discover_supplier_products",
+  "crawl_ebizan_products",
+  "search_international_suppliers",
+  "match_researched_products",
+  "compare_supplier_prices",
+  "get_supplier_product_details",
+  "prepare_product_import",
+  "get_product_import_reviews",
+  "get_crawler_status",
 ]);
 
 export const MAX_TOOL_ROUNDS = 4;
@@ -103,6 +120,42 @@ export function parseToolCall(text: string): ToolCall | null {
       ? (argsRaw as Record<string, unknown>)
       : undefined;
   return { name: name as ToolName, args };
+}
+
+/**
+ * Parses *all* the tool calls a single reply asks for.
+ *
+ * The protocol has always been one call per reply, but independent calls (a catalogue
+ * lookup beside a stock lookup) cost a full model round each when serialised. A reply
+ * may therefore ask for several, as `{"tools":[...]}`; anything else is treated as the
+ * single-call form. The order of the returned array is the order the model wrote, and
+ * results are reported back in that same order.
+ */
+export function parseToolCalls(text: string): ToolCall[] {
+  const candidate = extractFirstJsonObject(text);
+  if (!candidate) return [];
+  const record = candidate as Record<string, unknown>;
+  const list = record.tools ?? record.tool_calls ?? (Array.isArray(candidate) ? candidate : null);
+  if (Array.isArray(list)) {
+    const calls: ToolCall[] = [];
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object") continue;
+      const inner = entry as Record<string, unknown>;
+      const name = inner.tool ?? inner.name;
+      if (typeof name !== "string" || !TOOL_DEFINITIONS.some((tool) => tool.name === name)) continue;
+      const argsRaw = inner.args ?? inner.arguments;
+      calls.push({
+        name: name as ToolName,
+        args:
+          argsRaw && typeof argsRaw === "object" && !Array.isArray(argsRaw)
+            ? (argsRaw as Record<string, unknown>)
+            : undefined,
+      });
+    }
+    return calls;
+  }
+  const single = parseToolCall(text);
+  return single ? [single] : [];
 }
 
 function extractFirstJsonObject(text: string): unknown | null {
@@ -174,7 +227,60 @@ export type ConversationOptions = {
   gateway?: GatewayOptions;
   now?: () => Date;
   maxRounds?: number;
+  /**
+   * Streaming sink for the *provisional* text of the round being generated.
+   *
+   * Provisional because a round that turns out to be a tool call must be discarded by
+   * the consumer — hence `onToolRound`. The final reply is still returned in the result
+   * and is the only text that may be persisted.
+   */
+  onDelta?: (delta: string) => void;
+  /** Fires when a round resolves to tool calls, so the consumer drops provisional text. */
+  onToolRound?: (toolNames: string[]) => void;
 };
+
+/** How many tool calls from one reply may run at the same time. */
+export const MAX_PARALLEL_TOOLS = 4;
+
+/**
+ * Runs one reply's tool calls concurrently, keeping the model's order in the results.
+ *
+ * These calls are independent by construction: the model wrote them in a single
+ * message, which means it wanted all of them, not one *after* another. A dependent
+ * sequence is expressed as two rounds, and two rounds still run in order.
+ *
+ * Each tool already returns a failure result instead of throwing, so one broken tool
+ * cannot take the others down; the caller sees per-tool availability.
+ */
+async function runToolsParallel(
+  calls: ToolCall[],
+  context: { supabase: SupabaseClient; now?: () => Date },
+): Promise<ToolResult[]> {
+  const results = new Array<ToolResult>(calls.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(calls.length, MAX_PARALLEL_TOOLS) }, async () => {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= calls.length) return;
+      results[index] = await runTool(calls[index], context);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/** The message shape a tool result takes in the transcript. */
+function toolResultMessage(name: string, outcome: ToolResult): string {
+  return [
+    `Tool result for ${name}:`,
+    JSON.stringify(outcome, null, 2),
+    "",
+    outcome.data_available
+      ? "Continue. Use only these figures."
+      : "This data could not be read. Tell the owner what is unavailable and why. Do not estimate.",
+  ].join("\n");
+}
 
 /**
  * How many prior turns are included.
@@ -238,24 +344,29 @@ export async function converse(options: ConversationOptions): Promise<Conversati
   const toolResults: ToolResult[] = [];
 
   for (let round = 0; round < maxRounds; round += 1) {
-    const result = await generate(
-      {
-        task: ZENITSU_CHAT_TASK,
-        agent: "zenitsu",
-        messages,
-        // Bounded by parseZenitsuSettings: a stored 40 arrives here as 1.
-        temperature: settings.temperature,
-        maxTokens: settings.maxReplyTokens,
-      },
-      options.gateway,
-    );
+    const request = {
+      task: ZENITSU_CHAT_TASK,
+      agent: "zenitsu" as const,
+      messages,
+      // Bounded by parseZenitsuSettings: a stored 40 arrives here as 1.
+      temperature: settings.temperature,
+      maxTokens: settings.maxReplyTokens,
+    };
+
+    // Streaming only when the caller asked for it: every other surface (briefings,
+    // calls, analysis) wants one complete answer and must not pay for delta handling.
+    const result = options.onDelta
+      ? await generateStream(request, options.gateway, options.onDelta)
+      : await generate(request, options.gateway);
 
     if (!result.ok) {
       return { ok: false, failure: result.failure, message: result.message, toolResults };
     }
 
-    const call = parseToolCall(result.text);
-    if (!call) {
+    // One reply may ask for several independent tools; they run together and come back
+    // in the order the model wrote them.
+    const calls = parseToolCalls(result.text);
+    if (calls.length === 0) {
       // No tool requested. This is only an acceptable answer to a question that does not
       // concern the shop's numbers.
       //
@@ -290,20 +401,17 @@ export async function converse(options: ConversationOptions): Promise<Conversati
     // Record the model's request so the transcript stays coherent for the next round.
     messages.push({ role: "assistant", content: result.text });
 
-    const outcome = await runTool(call, { supabase: options.supabase, now });
-    toolResults.push(outcome);
+    // Independent calls run concurrently; results are appended in the model's order so
+    // "the second result" always means the second call the model made.
+    const outcomes = await runToolsParallel(calls, { supabase: options.supabase, now });
+    for (const [index, outcome] of outcomes.entries()) {
+      toolResults.push(outcome);
+      messages.push({ role: "user", content: toolResultMessage(calls[index].name, outcome) });
+    }
 
-    messages.push({
-      role: "user",
-      content: [
-        `Tool result for ${call.name}:`,
-        JSON.stringify(outcome, null, 2),
-        "",
-        outcome.data_available
-          ? "Continue. Use only these figures."
-          : "This data could not be read. Tell the owner what is unavailable and why. Do not estimate.",
-      ].join("\n"),
-    });
+    // The provisional text of this round was tool JSON, not prose: tell the consumer to
+    // drop it before the next round starts streaming.
+    options.onToolRound?.(calls.map((entry) => entry.name));
   }
 
   // The loop hit its ceiling. Returning the last tool data is honest; inventing a summary is not.

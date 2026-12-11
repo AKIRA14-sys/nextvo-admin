@@ -1,5 +1,5 @@
 import type { ProviderAdapter, ProviderResult } from "../types";
-import { classifyStatus, openAiCompatibleAdapter } from "./openai-compatible";
+import { classifyStatus, openAiCompatibleAdapter, streamChatCompletions } from "./openai-compatible";
 
 /**
  * NVIDIA NIM — the primary reasoning provider.
@@ -13,6 +13,12 @@ import { classifyStatus, openAiCompatibleAdapter } from "./openai-compatible";
  */
 
 export const NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1";
+
+/**
+ * Fields only NVIDIA's endpoint understands, attached to both the streaming and the
+ * buffered request so the two paths ask for exactly the same completion.
+ */
+const NVIDIA_EXTRA_BODY = { chat_template_kwargs: { enable_thinking: false } };
 
 /**
  * NVIDIA is the one provider where disabling the reasoning trace has a measurable effect
@@ -35,7 +41,7 @@ async function nvidiaCall(input: Parameters<ProviderAdapter["call"]>[0]): Promis
         max_tokens: input.maxTokens,
         temperature: input.temperature,
         ...(input.json ? { response_format: { type: "json_object" } } : {}),
-        chat_template_kwargs: { enable_thinking: false },
+        ...NVIDIA_EXTRA_BODY,
       }),
       signal: controller.signal,
     });
@@ -76,6 +82,15 @@ export const nvidiaAdapter: ProviderAdapter = {
   id: "nvidia",
   keyEnv: "NVIDIA_API_KEY",
   call: nvidiaCall,
+  // Same endpoint, same extra body, token-by-token. Without this the primary free
+  // provider would silently fall back to one big answer while the others streamed.
+  stream: (input) =>
+    streamChatCompletions(
+      NVIDIA_BASE_URL,
+      { Authorization: `Bearer ${input.apiKey}`, "Content-Type": "application/json" },
+      input,
+      NVIDIA_EXTRA_BODY,
+    ),
 };
 
 /**

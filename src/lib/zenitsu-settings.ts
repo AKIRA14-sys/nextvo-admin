@@ -42,6 +42,15 @@ export type ZenitsuSettings = {
   addressAs: string;
   /** Whether Zenitsu may finish a reply with a question. */
   askClosingQuestion: boolean;
+  /**
+   * Whether Zenitsu's written answer is shown on screen while a call is in progress.
+   *
+   * Defaults to on, because reading along makes a spoken answer much easier to follow.
+   * It controls transcript visibility *only*: the reply is still generated, still spoken
+   * and still recorded either way, and no control, label or error message is ever
+   * hidden — the switch applies to Zenitsu's words, nothing else.
+   */
+  showWrittenResponsesDuringCalls: boolean;
 };
 
 export const ZENITSU_SETTINGS_LIMITS = {
@@ -61,6 +70,7 @@ export const DEFAULT_ZENITSU_SETTINGS: ZenitsuSettings = {
   voiceId: "",
   addressAs: "sir",
   askClosingQuestion: true,
+  showWrittenResponsesDuringCalls: true,
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -102,6 +112,10 @@ export function parseZenitsuSettings(value: unknown): ZenitsuSettings {
       typeof record.askClosingQuestion === "boolean"
         ? record.askClosingQuestion
         : DEFAULT_ZENITSU_SETTINGS.askClosingQuestion,
+    showWrittenResponsesDuringCalls:
+      typeof record.showWrittenResponsesDuringCalls === "boolean"
+        ? record.showWrittenResponsesDuringCalls
+        : DEFAULT_ZENITSU_SETTINGS.showWrittenResponsesDuringCalls,
   };
 }
 
