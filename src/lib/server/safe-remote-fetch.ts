@@ -13,6 +13,15 @@ type FetchPublicResourceOptions = {
   maxRedirects?: number;
   accept: string;
   userAgent: string;
+  /**
+   * Extra request headers.
+   *
+   * Added so callers that need an authenticated fetch (the supplier crawler sending an
+   * optional bearer token) do not have to bypass this function and lose its DNS pinning,
+   * private-range blocking, byte ceiling and deadline. It is additive: existing callers
+   * pass nothing and get the previous behaviour exactly.
+   */
+  headers?: Record<string, string>;
 };
 
 function normalizeHost(host: string) {
@@ -169,7 +178,11 @@ export async function fetchPublicResource(
           fetcher(url, {
             redirect: "manual",
             signal: controller.signal,
-            headers: { "User-Agent": options.userAgent, Accept: options.accept },
+            headers: {
+              "User-Agent": options.userAgent,
+              Accept: options.accept,
+              ...(options.headers ?? {}),
+            },
             dispatcher,
           }),
           controller.signal,
