@@ -27,6 +27,12 @@ const bodySchema = z.object({
   message: z.string().trim().min(1).max(2000),
   conversation_id: z.string().uuid().nullish(),
   /**
+   * Opt-in streaming. When true the response is an NDJSON event flow instead of one
+   * JSON object; nothing else about the turn changes — same prompt, same tools, same
+   * persistence, same rules. The client treats the final event as authoritative.
+   */
+  stream: z.boolean().optional(),
+  /**
    * NOTE: there is deliberately no `history` field.
    *
    * The previous version accepted the transcript from the browser, which is why Zenitsu
@@ -162,6 +168,31 @@ export async function POST(request: NextRequest) {
   // takes effect on the next message without a redeploy.
   const zenitsuSettings = await loadZenitsuSettings(supabase as never);
 
+  // Streaming branch: the same turn, delivered as it happens. Everything above this
+  // line (auth, ownership, history, memories, settings) is shared with the JSON path
+  // below, and everything below the stream (persistence, failure wording) is shared
+  // through `persistExchange`.
+  if (parsed.data.stream === true) {
+    const stream = buildTurnStream({
+      requestId,
+      supabase,
+      conversationId,
+      message,
+      history,
+      memoryBlock,
+      settings: zenitsuSettings,
+    });
+    return new Response(stream, {
+      headers: {
+        ...headers,
+        ...noStore,
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        // A proxy must not buffer the stream; the whole point is the first token.
+        "X-Accel-Buffering": "no",
+      },
+    });
+  }
+
   const result = await converse({
     supabase,
     message,
@@ -174,28 +205,7 @@ export async function POST(request: NextRequest) {
 
   // Persist both sides. A failed write must not discard the answer the owner just waited
   // for, so the reply is returned either way and the failure is reported alongside it.
-  let stored = true;
-  const stored_turns: Array<{ role: "user" | "assistant"; content: string; provider?: string; model?: string }> = [
-    { role: "user", content: message },
-  ];
-  if (result.ok) {
-    stored_turns.push({ role: "assistant", content: result.reply, provider: result.provider, model: result.model });
-  }
-  const insert = await supabase.from("nextvo_zenitsu_messages").insert(
-    stored_turns.map((turn) => ({
-      conversation_id: conversationId,
-      role: turn.role,
-      content: turn.content,
-      provider: turn.provider ?? null,
-      model: turn.model ?? null,
-    })),
-  );
-  if (insert.error) stored = false;
-
-  await supabase
-    .from("nextvo_zenitsu_conversations")
-    .update({ updated_at: new Date().toISOString() })
-    .eq("id", conversationId);
+  const stored = await persistExchange(supabase, conversationId, message, result);
 
   if (!result.ok) {
     console.warn(`[zenitsu ${requestId}] turn failed: ${result.failure}`);
@@ -240,4 +250,152 @@ export async function POST(request: NextRequest) {
     200,
     headers,
   );
+}
+
+type ServerSupabase = NonNullable<Awaited<ReturnType<typeof getSupabaseServerClient>>>;
+
+/**
+ * Writes the exchange to the transcript: always the owner's message, the reply only
+ * when there is one. Used by both response shapes so a streamed turn and a JSON turn
+ * land in history in exactly the same way — a second copy of this logic is how the two
+ * paths would quietly diverge.
+ *
+ * Returns false when the write failed. The answer is never discarded over a storage
+ * failure: the caller reports `stored: false` and the owner still gets the reply.
+ */
+async function persistExchange(
+  supabase: ServerSupabase,
+  conversationId: string,
+  message: string,
+  result: Awaited<ReturnType<typeof converse>>,
+): Promise<boolean> {
+  const stored_turns: Array<{ role: "user" | "assistant"; content: string; provider?: string; model?: string }> = [
+    { role: "user", content: message },
+  ];
+  if (result.ok) {
+    stored_turns.push({ role: "assistant", content: result.reply, provider: result.provider, model: result.model });
+  }
+  const insert = await supabase.from("nextvo_zenitsu_messages").insert(
+    stored_turns.map((turn) => ({
+      conversation_id: conversationId,
+      role: turn.role,
+      content: turn.content,
+      provider: turn.provider ?? null,
+      model: turn.model ?? null,
+    })),
+  );
+
+  await supabase
+    .from("nextvo_zenitsu_conversations")
+    .update({ updated_at: new Date().toISOString() })
+    .eq("id", conversationId);
+
+  return !insert.error;
+}
+
+/**
+ * Runs one turn and emits it as NDJSON events.
+ *
+ *   {"type":"delta","text":...}   provisional text of the round being generated
+ *   {"type":"tool","tools":[...]} that round was a tool call — drop the provisional text
+ *   {"type":"done",...}           authoritative reply; the same object the JSON path returns
+ *   {"type":"error",...}          the turn failed; nothing was stored beyond the question
+ *
+ * Deltas are provisional on purpose: a round that turns out to be a tool call is JSON,
+ * not prose, and the client replaces whatever it buffered with `done.reply` anyway — so
+ * a retried provider attempt can never appear twice in the transcript it renders.
+ */
+function buildTurnStream(args: {
+  requestId: string;
+  supabase: ServerSupabase;
+  conversationId: string;
+  message: string;
+  history: Array<{ role: "user" | "assistant"; content: string }>;
+  memoryBlock: string;
+  settings: Awaited<ReturnType<typeof loadZenitsuSettings>>;
+}): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let closed = false;
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      const emit = (event: unknown) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+        } catch {
+          // The client hung up mid-stream; the turn still finishes and persists.
+          closed = true;
+        }
+      };
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // Already closed by the consumer.
+        }
+      };
+
+      void (async () => {
+        try {
+          const result = await converse({
+            supabase: args.supabase,
+            message: args.message,
+            history: args.history,
+            memoryBlock: args.memoryBlock,
+            settings: args.settings,
+            now: () => new Date(),
+            gateway: { sink: supabaseSink(args.supabase as never) },
+            onDelta: (text) => emit({ type: "delta", text }),
+            onToolRound: (tools) => emit({ type: "tool", tools }),
+          });
+
+          const stored = await persistExchange(args.supabase, args.conversationId, args.message, result);
+
+          if (!result.ok) {
+            emit({
+              type: "error",
+              error: result.message,
+              failure: result.failure,
+              tool_results: result.toolResults,
+              conversation_id: args.conversationId,
+              stored,
+              request_id: args.requestId,
+            });
+            return;
+          }
+
+          emit({
+            type: "done",
+            reply: result.reply,
+            conversation_id: args.conversationId,
+            provider: result.provider,
+            model: result.model,
+            stored,
+            tool_results: result.toolResults.map((tool) => ({
+              tool: tool.tool,
+              data_available: tool.data_available,
+              note: tool.note,
+              read_at: tool.read_at,
+            })),
+            request_id: args.requestId,
+          });
+        } catch (error) {
+          emit({
+            type: "error",
+            error: error instanceof Error ? error.message : "Something went wrong while answering.",
+            conversation_id: args.conversationId,
+            request_id: args.requestId,
+          });
+        } finally {
+          close();
+        }
+      })();
+    },
+    cancel() {
+      closed = true;
+    },
+  });
 }

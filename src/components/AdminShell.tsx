@@ -15,6 +15,7 @@ import {
   ClipboardList,
   CreditCard,
   FolderTree,
+  Globe,
   House,
   LogOut,
   Menu,
@@ -53,6 +54,7 @@ const nav = [
   { label: "Zenitsu", href: "/zenitsu", icon: Bot, group: "MANAGE" },
   { label: "Call Zenitsu", href: "/zenitsu/call", icon: Phone, group: "MANAGE" },
   { label: "Zenitsu Settings", href: "/zenitsu/settings", icon: SlidersHorizontal, group: "MANAGE" },
+  { label: "Zenitsu Suppliers", href: "/zenitsu/suppliers", icon: Globe, group: "MANAGE" },
   { label: "Approvals", href: "/approvals", icon: ClipboardCheck, group: "MANAGE" },
   { label: "Admin Account", href: "/account", icon: ShieldCheck, group: "MANAGE" },
 ];

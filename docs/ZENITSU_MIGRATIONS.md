@@ -20,16 +20,17 @@ application tests instead, not by these.
 
 ## Apply order
 
-| #   | File                                                    | Stage | Kind                             |
-| --- | ------------------------------------------------------- | ----- | -------------------------------- |
-| 1   | `20261207090000_nextvo_zenitsu_history_memory.sql`      | 1     | additive                         |
-| 2   | `20261207120000_nextvo_bi_revenue_accuracy.sql`         | 2     | additive + one replace           |
-| 3   | `20261207180000_nextvo_zenitsu_execution_audit.sql`     | 3     | additive + one replace           |
-| 4   | `20261207210000_nextvo_zenitsu_notifications.sql`       | 4     | additive                         |
-| 5   | `20261207230000_nextvo_zenitsu_calls.sql`               | 6     | additive + one amend             |
-| 6   | `20261207233000_nextvo_call_history_security.sql`       | 8     | additive                         |
-| 7   | `20261208090000_nextvo_zenitsu_product_event_calls.sql` | 10    | additive + one widen             |
-| 8   | `20261209090000_nextvo_publication_capture_fix.sql`     | fix   | replaces trigger + 2 fns; adds 3 |
+| #   | File                                                      | Stage | Kind                             |
+| --- | --------------------------------------------------------- | ----- | -------------------------------- |
+| 1   | `20261207090000_nextvo_zenitsu_history_memory.sql`        | 1     | additive                         |
+| 2   | `20261207120000_nextvo_bi_revenue_accuracy.sql`           | 2     | additive + one replace           |
+| 3   | `20261207180000_nextvo_zenitsu_execution_audit.sql`       | 3     | additive + one replace           |
+| 4   | `20261207210000_nextvo_zenitsu_notifications.sql`         | 4     | additive                         |
+| 5   | `20261207230000_nextvo_zenitsu_calls.sql`                 | 6     | additive + one amend             |
+| 6   | `20261207233000_nextvo_call_history_security.sql`         | 8     | additive                         |
+| 7   | `20261208090000_nextvo_zenitsu_product_event_calls.sql`   | 10    | additive + one widen             |
+| 8   | `20261209090000_nextvo_publication_capture_fix.sql`       | fix   | replaces trigger + 2 fns; adds 3 |
+| 9   | `20261211100000_nextvo_zenitsu_supplier_intelligence.sql` | 15    | additive                         |
 
 Everything earlier than these is already in `main` and should already be applied. These
 eight files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
@@ -424,6 +425,37 @@ is marked `suppressed`/`stale`; what the run still earns is the sweep, which clo
 that expired while nobody was watching so a call cannot sit at `ringing` in the history
 forever. If real event-triggered delivery is needed later, that is a Pro plan (per-minute
 crons) or a persistent server — not something a daily cron can be made to do.
+
+---
+
+## Stage 15 — `20261211100000_nextvo_zenitsu_supplier_intelligence.sql`
+
+Supplier discovery, web research, matching, import review and crawler activity. Additive
+only: seven new tables, one new function, admin-only policies, and two idempotent seed
+rows in `nextvo_supplier_sources` (`ebizan`, `international`) that never overwrite an
+owner's configuration.
+
+| Table                           | Holds                                                                                              |
+| ------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `nextvo_supplier_sources`       | Non-secret source configuration. API keys live in the environment, never here.                     |
+| `nextvo_suppliers`              | Sellers, keyed uniquely by `(source_platform, source_key)`.                                        |
+| `nextvo_supplier_products`      | Listings, same unique key, so a re-crawl updates instead of duplicating.                           |
+| `nextvo_product_research`       | Web research findings with their evidence legend.                                                  |
+| `nextvo_product_matches`        | Research product ↔ listing, with class, confidence and evidence.                                   |
+| `nextvo_product_import_reviews` | The owner's review queue. A partial unique index keeps one _pending_ candidate per source product. |
+| `nextvo_crawler_runs`           | Every run, including refusals and failures, with counts and timings.                               |
+
+`nextvo_crawler_rate_allow(source, max, window_seconds)` is the database-backed crawler
+rate limit: it counts runs from `nextvo_crawler_runs`, so the limit survives a cold start
+and is visible beside the activity it throttles.
+
+**Rollback.** `supabase/migrations/down/20261211100000_nextvo_zenitsu_supplier_intelligence.down.sql`
+drops exactly these objects in reverse dependency order and touches nothing else. It is
+exercised by `tests/sql/db-supplier-intelligence.test.ts`: apply → roll back → assert gone
+→ re-apply.
+
+**Nothing in this file writes to `products`.** Import happens only through the review
+queue and the existing product editor, on the owner's decision.
 
 ---
 

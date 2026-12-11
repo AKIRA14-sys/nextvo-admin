@@ -207,6 +207,151 @@ function failureFor(result: Extract<ProviderResult, { ok: false }>): AiFailure {
   return result.status === 504 ? "timeout" : "provider_error";
 }
 
+/**
+ * Streaming twin of `generate`.
+ *
+ * Same budget, same eligibility, same fallback chain, same attempt recording — the
+ * only difference is that text is forwarded through `onDelta` as it arrives instead of
+ * being returned in one piece. Three properties matter to callers:
+ *
+ * 1. **A provider without a streaming path still works.** Its whole answer is emitted
+ *    as a single delta, so the caller never branches on capability.
+ * 2. **A stream that fails mid-flight falls back exactly like `generate` does**, which
+ *    means the caller may see partial deltas followed by a fresh attempt. Consumers
+ *    must therefore treat the final result as authoritative and replace provisional
+ *    text with it — that is what stops a retried answer from appearing twice.
+ * 3. **The returned `text` is always the complete answer**, never a prefix, so
+ *    conversation history stays correct regardless of what was streamed.
+ */
+export async function generateStream(
+  request: AiRequest,
+  options: GatewayOptions = {},
+  onDelta: (delta: string) => void,
+): Promise<AiResult> {
+  const env = options.env ?? process.env;
+  const sink = options.sink ?? nullSink;
+  const budgets = options.budgets ?? DEFAULT_BUDGETS;
+  const now = options.now ?? (() => new Date());
+  const maxAttempts = options.maxAttempts ?? 4;
+
+  if (request.messages.length === 0) {
+    return { ok: false, failure: "invalid_output", message: "The request had no messages.", attempts: [] };
+  }
+
+  const budget = await checkBudget(request.task, sink, budgets, now);
+  if (!budget.allowed) {
+    return { ok: false, failure: budget.failure, message: budget.reason, attempts: [] };
+  }
+
+  const available = availableProviders(env);
+  const candidates = candidatesFor(request.task, {
+    providerAvailable: (provider) => available.includes(provider),
+    allowPaid: paidModelsAllowed(env),
+    task: request.task,
+  });
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      failure: "no_eligible_model",
+      message:
+        available.length === 0
+          ? "No AI provider is configured. Add an API key for NVIDIA, OpenRouter or Gemini."
+          : "No free AI model is available for this task. Nothing was sent.",
+      attempts: [],
+    };
+  }
+
+  const attempts: AiAttempt[] = [];
+  const maxTokens = request.maxTokens ?? DEFAULT_MAX_TOKENS[request.task];
+  const temperature = request.temperature ?? 0;
+  const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const retriesPerModel = options.retriesPerModel ?? 1;
+
+  for (const model of candidates.slice(0, maxAttempts)) {
+    const apiKey = apiKeyFor(model.provider, env);
+    if (!apiKey) continue;
+
+    for (let attemptIndex = 0; attemptIndex <= retriesPerModel; attemptIndex += 1) {
+      if (attempts.length >= maxAttempts) break;
+      const startedAt = Date.now();
+      const adapter = adapterFor(model.provider, options);
+
+      let result: ProviderResult;
+      if (model.streaming && adapter.stream) {
+        result = await adapter.stream({
+          apiKey,
+          model: model.id,
+          messages: request.messages,
+          maxTokens,
+          temperature,
+          json: false,
+          timeoutMs,
+          fetchImpl: options.fetchImpl,
+          onDelta,
+        });
+        // A stream that produced nothing usable is not a success; fall through to the
+        // non-streaming path on the same model rather than reporting an empty answer.
+        if (!result.ok && result.retryable) {
+          result = await callModel(model, apiKey, request, { maxTokens, temperature, timeoutMs, options });
+          if (result.ok) onDelta(result.text);
+        }
+      } else {
+        result = await callModel(model, apiKey, request, { maxTokens, temperature, timeoutMs, options });
+        if (result.ok) onDelta(result.text);
+      }
+
+      const latencyMs = Date.now() - startedAt;
+      const attempt: AiAttempt = {
+        provider: model.provider,
+        model: model.id,
+        latencyMs,
+        ok: result.ok,
+        status: result.ok ? undefined : result.status,
+        failure: result.ok ? undefined : failureFor(result),
+      };
+      attempts.push(attempt);
+
+      void sink.record({
+        agent: request.agent,
+        task: request.task,
+        provider: model.provider,
+        model: model.id,
+        cost: model.cost,
+        latencyMs,
+        ok: result.ok,
+        failure: attempt.failure,
+        status: attempt.status,
+        at: now().toISOString(),
+      });
+
+      if (result.ok) {
+        return {
+          ok: true,
+          text: result.text,
+          provider: model.provider,
+          model: model.id,
+          latencyMs,
+          attempts,
+          fallbackUsed: attempts.length > 1,
+        };
+      }
+
+      if (!result.retryable) break;
+    }
+  }
+
+  const timedOut = attempts.length > 0 && attempts.every((attempt) => attempt.failure === "timeout");
+  return {
+    ok: false,
+    failure: timedOut ? "timeout" : "all_unavailable",
+    message: timedOut
+      ? "Every AI provider timed out. Try again in a moment."
+      : "All free AI providers are unavailable right now. Nothing was charged and nothing was changed.",
+    attempts,
+  };
+}
+
 async function callModel(
   model: ModelSpec,
   apiKey: string,

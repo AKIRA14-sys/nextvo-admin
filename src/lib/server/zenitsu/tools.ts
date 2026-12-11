@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { lagosDayRange } from "@/lib/lagos-time";
 import { endsBeforeShopStart, isForwardLooking, parseRange, shopStartLabel, startsBeforeShopStart } from "./dates";
+import { runSupplierTool } from "./supplier-tools";
 
 /**
  * Zenitsu's tool layer.
@@ -75,7 +76,36 @@ export type ToolName =
   | "top_products"
   | "orders_needing_attention"
   | "catalog_summary"
-  | "request_approval";
+  | "request_approval"
+  // Supplier intelligence and web research. Every one of these is implemented in
+  // `supplier-tools.ts` with real database and network integration; none of them is a
+  // prompt-only capability.
+  | "search_web_products"
+  | "research_product_market"
+  | "discover_supplier_products"
+  | "crawl_ebizan_products"
+  | "search_international_suppliers"
+  | "match_researched_products"
+  | "compare_supplier_prices"
+  | "get_supplier_product_details"
+  | "prepare_product_import"
+  | "get_product_import_reviews"
+  | "get_crawler_status";
+
+/** Tools that reach outside the shop's own tables (web search and supplier crawling). */
+export const SUPPLIER_TOOL_NAMES: ReadonlySet<ToolName> = new Set<ToolName>([
+  "search_web_products",
+  "research_product_market",
+  "discover_supplier_products",
+  "crawl_ebizan_products",
+  "search_international_suppliers",
+  "match_researched_products",
+  "compare_supplier_prices",
+  "get_supplier_product_details",
+  "prepare_product_import",
+  "get_product_import_reviews",
+  "get_crawler_status",
+]);
 
 export type ToolDefinition = {
   name: ToolName;
@@ -138,6 +168,91 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     description:
       "Raise a request for the owner to approve something you are not permitted to do yourself (purchases, refunds, emails, price changes, publishing). Use this instead of attempting the action.",
     args: '{"action": string, "summary": string, "reason": string, "estimated_cost_ngn": number|null}',
+  },
+  // -----------------------------------------------------------------------------------
+  // Supplier intelligence and web research
+  //
+  // Web search and supplier crawling are different services. `search_web_products` and
+  // `research_product_market` read the wider web through Tavily; the discovery tools read
+  // only the configured supplier sources. Use both when the owner asks for research and
+  // then "search our suppliers for these".
+  // -----------------------------------------------------------------------------------
+  {
+    name: "search_web_products",
+    kind: "read",
+    description:
+      "Search the wider web for products matching a query. Returns titles, snippets, source URLs, relevance scores and image leads, plus a stored research_id. Relevance is not popularity and never a sales figure.",
+    args: '{"query": string, "category": string|null, "limit": number}',
+  },
+  {
+    name: "research_product_market",
+    kind: "read",
+    description:
+      "Multi-angle market research for a product or category: observed prices, demand and trend indicators, and use cases, across several web searches. Stores one research row and labels each evidence type.",
+    args: '{"query": string, "category": string|null}',
+  },
+  {
+    name: "discover_supplier_products",
+    kind: "read",
+    description:
+      "Search the configured supplier sources for listings matching a query or category, and store what is found. Say which source you used.",
+    args: '{"query": string|null, "category": string|null, "source": "ebizan"|"international", "limit": number}',
+  },
+  {
+    name: "crawl_ebizan_products",
+    kind: "read",
+    description:
+      "Search the Ebizan marketplace (Nigerian B2B source) for listings. Public pages only: robots.txt, pacing and hourly limits are enforced and refusals are reported honestly.",
+    args: '{"query": string|null, "category": string|null, "limit": number}',
+  },
+  {
+    name: "search_international_suppliers",
+    kind: "read",
+    description:
+      "Search the configured international wholesale source. Requires an authorised API or recorded written permission; if it is not configured, the result says exactly what is missing.",
+    args: '{"query": string|null, "category": string|null, "limit": number}',
+  },
+  {
+    name: "match_researched_products",
+    kind: "read",
+    description:
+      "Match researched products against stored supplier listings using name, brand, model, SKU, specs and variants. Classifies exact / strong / possible / none with evidence. Images alone never make an exact match.",
+    args: '{"research_id": string|null, "limit_per_product": number}',
+  },
+  {
+    name: "compare_supplier_prices",
+    kind: "read",
+    description:
+      "Compare a supplier listing's price with market prices observed in stored research, converting currencies only when the owner has configured a rate.",
+    args: '{"supplier_product_id": string}',
+  },
+  {
+    name: "get_supplier_product_details",
+    kind: "read",
+    description:
+      "Read one stored supplier listing with its supplier record: price, stock, MOQ, shipping, images, source URL and when it was discovered.",
+    args: '{"supplier_product_id": string|null, "source_url": string|null}',
+  },
+  {
+    name: "prepare_product_import",
+    kind: "prepare",
+    description:
+      "Queue a supplier listing as a product import review candidate for the owner: full product and supplier data, research references and an estimated NGN price with its assumptions. Nothing is published or ordered.",
+    args: '{"supplier_product_id": string, "research_id": string|null, "target_margin_pct": number|null}',
+  },
+  {
+    name: "get_product_import_reviews",
+    kind: "read",
+    description:
+      "List queued product import review candidates and their status, so you can tell the owner what is waiting for approval.",
+    args: '{"status": "pending"|"handed_off"|"rejected", "limit": number}',
+  },
+  {
+    name: "get_crawler_status",
+    kind: "read",
+    description:
+      "Recent crawler runs with counts and errors, supplier source configuration and readiness, and whether Tavily web search is configured.",
+    args: "{} — no arguments",
   },
 ];
 
@@ -229,8 +344,14 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
         return await catalogSummary(context, now);
       case "request_approval":
         return await requestApproval(call.args ?? {}, context, now);
-      default:
+      default: {
+        // Supplier-intelligence tools live in their own module but run through the same
+        // dispatch, so a tool is either in this switch or in the supplier registry —
+        // never merely mentioned in the prompt.
+        const supplierResult = await runSupplierTool(call.name, call.args ?? {}, context.supabase, now);
+        if (supplierResult) return supplierResult;
         return failure(String((call as ToolCall).name), "Unknown tool.", now);
+      }
     }
   } catch (error) {
     // The message is deliberately generic to the model but specific in logs upstream.

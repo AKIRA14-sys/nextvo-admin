@@ -20,6 +20,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import CallConsole from "@/components/zenitsu/CallConsole";
 
 /**
  * Zenitsu chat with permanent history.
@@ -74,6 +75,18 @@ const TOOL_LABELS: Record<string, string> = {
   top_products: "product sales",
   orders_needing_attention: "orders needing attention",
   request_approval: "an approval request",
+  // Supplier intelligence and web research.
+  search_web_products: "a web search",
+  research_product_market: "market research",
+  discover_supplier_products: "supplier listings",
+  crawl_ebizan_products: "Ebizan listings",
+  search_international_suppliers: "international suppliers",
+  match_researched_products: "supplier matches",
+  compare_supplier_prices: "price comparisons",
+  get_supplier_product_details: "a supplier listing",
+  prepare_product_import: "an import review candidate",
+  get_product_import_reviews: "the import review queue",
+  get_crawler_status: "crawler activity",
 };
 
 const MEMORY_LABELS: Record<Memory["kind"], string> = {
@@ -272,11 +285,127 @@ export default function ZenitsuPage() {
 
       try {
         // No history is sent. The server reads it from the database.
+        //
+        // `stream: true` asks for NDJSON events instead of one JSON object. Same
+        // endpoint, same rules, same persistence — the answer simply arrives while it
+        // is being written. `done` is authoritative: whatever was streamed is replaced
+        // by it, so a retried provider attempt can never leave duplicated text behind.
         const response = await fetch("/api/zenitsu/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message, conversation_id: conversationId }),
+          body: JSON.stringify({ message, conversation_id: conversationId, stream: true }),
         });
+
+        const isStream =
+          response.ok && Boolean(response.body) && (response.headers.get("content-type") ?? "").includes("ndjson");
+
+        if (isStream && response.body) {
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          let provisional = "";
+
+          // Replaces the most recent assistant bubble — the provisional one. Never an
+          // index: React may run state updaters more than once.
+          const paintAssistant = (content: string) =>
+            setTurns((current) => {
+              const next = [...current];
+              for (let index = next.length - 1; index >= 0; index -= 1) {
+                if (next[index].role === "assistant") {
+                  next[index] = { ...next[index], content };
+                  break;
+                }
+              }
+              return next;
+            });
+
+          // Reserve the bubble before the first byte arrives, so text has somewhere to go.
+          setTurns((current) => [...current, { role: "assistant", content: "" }]);
+
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() ?? "";
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const event = JSON.parse(line) as {
+                type?: string;
+                text?: string;
+                tools?: string[];
+                reply?: string;
+                conversation_id?: string;
+                model?: string;
+                tool_results?: ToolResult[];
+                error?: string;
+              };
+
+              if (event.type === "delta" && typeof event.text === "string") {
+                provisional += event.text;
+                paintAssistant(provisional);
+              } else if (event.type === "tool") {
+                // The round was a tool call, not prose: drop what was streamed.
+                provisional = "";
+                paintAssistant("");
+              } else if (event.type === "done") {
+                if (event.conversation_id) setConversationId(event.conversation_id);
+                const tools = describeTools(event.tool_results);
+                const finalText = event.reply ?? "";
+                setTurns((current) => {
+                  const next = [...current];
+                  for (let index = next.length - 1; index >= 0; index -= 1) {
+                    if (next[index].role === "assistant") {
+                      next[index] = {
+                        ...next[index],
+                        content: finalText,
+                        meta: [tools, event.model ? `answered by ${event.model}` : null].filter(Boolean).join(" · "),
+                      };
+                      break;
+                    }
+                  }
+                  return next;
+                });
+                void loadHistory({ archived: showArchived, search: searchDebounced });
+                return;
+              } else if (event.type === "error") {
+                setError(event.error || "Zenitsu could not answer that. Nothing was changed.");
+                setTurns((current) => {
+                  const next = [...current];
+                  for (let index = next.length - 1; index >= 0; index -= 1) {
+                    if (next[index].role === "assistant") {
+                      next[index] = {
+                        ...next[index],
+                        content: event.error || "No answer came back.",
+                        failed: true,
+                      };
+                      break;
+                    }
+                  }
+                  return next;
+                });
+                return;
+              }
+            }
+          }
+
+          // The stream ended without a terminal event: say so rather than leaving an
+          // empty bubble on screen.
+          setError("The answer stopped part-way through. Nothing was changed.");
+          setTurns((current) => {
+            const next = [...current];
+            for (let index = next.length - 1; index >= 0; index -= 1) {
+              if (next[index].role === "assistant" && !next[index].content) {
+                next[index] = { ...next[index], content: "The answer stopped part-way through.", failed: true };
+                break;
+              }
+            }
+            return next;
+          });
+          return;
+        }
+
+        // Non-stream fallback: a proxy that stripped the stream, or an error body.
         const payload = (await response.json().catch(() => ({}))) as {
           reply?: string;
           error?: string;
@@ -717,6 +846,15 @@ export default function ZenitsuPage() {
         )}
 
         <div style={{ minWidth: 0 }}>
+          {/*
+            The call console lives on the assistant's own page: logo, name, an explicit
+            state, a green button that starts a call and a red one that ends or declines
+            it. It never starts on its own — see CallConsole for the full rule.
+          */}
+          <div style={{ marginBottom: 16 }}>
+            <CallConsole />
+          </div>
+
           <div
             ref={scrollRef}
             style={{
