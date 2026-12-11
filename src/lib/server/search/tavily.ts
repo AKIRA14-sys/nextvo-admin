@@ -83,7 +83,12 @@ type TavilyPayload = {
 
 export async function searchWeb(
   query: string,
-  options: { maxResults?: number; now?: () => Date; fetcher?: TavilyFetch; env?: Record<string, string | undefined> } = {},
+  options: {
+    maxResults?: number;
+    now?: () => Date;
+    fetcher?: TavilyFetch;
+    env?: Record<string, string | undefined>;
+  } = {},
 ): Promise<WebResearchResult> {
   const now = options.now ?? (() => new Date());
   const readAt = now().toISOString();
