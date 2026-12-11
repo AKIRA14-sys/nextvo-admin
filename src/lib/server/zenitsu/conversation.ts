@@ -33,6 +33,17 @@ const BUSINESS_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "top_products",
   "orders_needing_attention",
   "catalog_summary",
+  // Supplier intelligence reads that return real stored records. A turn that answered from
+  // discovered listings has data behind it, exactly as a revenue turn does. Crawls are
+  // included because a completed crawl reads the marketplace and stores what it found.
+  "discover_supplier_products",
+  "get_supplier_product_details",
+  "match_researched_products",
+  "compare_supplier_prices",
+  "get_product_import_reviews",
+  "get_crawler_status",
+  "crawl_ebizan_products",
+  "search_international_suppliers",
 ]);
 
 /**
@@ -60,6 +71,19 @@ export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "orders_needing_attention",
   "catalog_summary",
   "request_approval",
+  // Supplier intelligence. Reads and crawls are allowed; the only writer,
+  // `prepare_product_import`, creates a review candidate and never a catalogue product.
+  "search_web_products",
+  "research_product_market",
+  "discover_supplier_products",
+  "crawl_ebizan_products",
+  "search_international_suppliers",
+  "match_researched_products",
+  "compare_supplier_prices",
+  "get_supplier_product_details",
+  "prepare_product_import",
+  "get_product_import_reviews",
+  "get_crawler_status",
 ]);
 
 export const MAX_TOOL_ROUNDS = 4;

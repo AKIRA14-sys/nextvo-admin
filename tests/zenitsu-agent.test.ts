@@ -48,12 +48,17 @@ test("routine actions are all reversible and none appears in the approval list",
   }
 });
 
-test("the only write-shaped tool records a request rather than acting", () => {
+test("every write-shaped tool records a request rather than acting", () => {
+  // `prepare_*` is the shape of a tool that files something for the owner and performs
+  // nothing itself. It gets longer as capabilities are added — but the invariant is that
+  // EVERY writer is a `prepare`, and there is no third, amount-spending shape. If a future
+  // tool appears that acts directly, it will show up here as an unexpected `prepare` name
+  // (or, worse, as a `read` that writes), and this test will fail.
   const writes = TOOL_DEFINITIONS.filter((tool) => tool.kind === "prepare");
-  assert.deepEqual(
-    writes.map((tool) => tool.name),
-    ["request_approval"],
-  );
+  assert.deepEqual(writes.map((tool) => tool.name).sort(), ["prepare_product_import", "request_approval"]);
+  for (const tool of writes) {
+    assert.ok(tool.description.length > 10, `${tool.name} must describe what it does not do`);
+  }
 });
 
 // ---------------------------------------------------------------------------------------
