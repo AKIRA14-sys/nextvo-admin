@@ -627,8 +627,10 @@ test("the chat page renders the call console and the suppliers page is reachable
   assert.match(chat, /<CallConsole \/>/, "the assistant's page carries the call console");
   assert.ok(!/surface:\s*"call"/.test(chat), "the chat's own speech path is not the call voice");
 
-  const shell = read("src/components/AdminShell.tsx");
-  assert.match(shell, /\/zenitsu\/suppliers/, "the suppliers screen is in the nav");
+  // The nav data moved out of the shell into its own module (Stage Two navigation
+  // restructure) so it can be unit-tested; the screen must still be offered there.
+  const navSource = read("src/lib/admin-nav.ts");
+  assert.match(navSource, /\/zenitsu\/suppliers/, "the suppliers screen is in the nav");
 
   const suppliers = read("src/app/(admin)/zenitsu/suppliers/page.tsx");
   assert.match(suppliers, /Send to product editor/, "the queue can hand a candidate to the editor");

@@ -2,63 +2,11 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState } from "react";
-import {
-  BarChart3,
-  Bell,
-  Bot,
-  Boxes,
-  ChevronLeft,
-  ChevronRight,
-  CircleDollarSign,
-  ClipboardCheck,
-  ClipboardList,
-  CreditCard,
-  FolderTree,
-  Globe,
-  House,
-  LogOut,
-  Menu,
-  Package,
-  Phone,
-  Plus,
-  Settings,
-  ShieldCheck,
-  SlidersHorizontal,
-  Star,
-  ToggleRight,
-  TrendingDown,
-  Truck,
-  Users,
-  X,
-} from "lucide-react";
+import { useEffect, useState } from "react";
+import { Bell, ChevronLeft, ChevronRight, LogOut, Menu, X, type LucideIcon } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { PwaClient } from "@/components/PwaClient";
-
-const nav = [
-  { label: "Dashboard", href: "/dashboard", icon: House, group: "STORE" },
-  { label: "Products", href: "/products", icon: Package, group: "STORE" },
-  { label: "Import Products", href: "/import", icon: Plus, group: "STORE" },
-  { label: "Categories", href: "/categories", icon: FolderTree, group: "STORE" },
-  { label: "Inventory", href: "/inventory", icon: Boxes, group: "OPERATIONS" },
-  { label: "Orders", href: "/orders", icon: ClipboardList, group: "OPERATIONS" },
-  { label: "Payments", href: "/payments", icon: CreditCard, group: "OPERATIONS" },
-  { label: "Customers", href: "/customers", icon: Users, group: "OPERATIONS" },
-  { label: "Profit Calculator", href: "/profit", icon: CircleDollarSign, group: "INSIGHTS" },
-  { label: "Margin Watch", href: "/margin", icon: TrendingDown, group: "INSIGHTS" },
-  { label: "Analytics", href: "/analytics", icon: BarChart3, group: "INSIGHTS" },
-  { label: "Storefront Control", href: "/storefront-settings", icon: ToggleRight, group: "MANAGE" },
-  { label: "Delivery Zones", href: "/shipping-zones", icon: Truck, group: "MANAGE" },
-  { label: "Customer Reviews", href: "/reviews", icon: Star, group: "MANAGE" },
-  { label: "Store Settings", href: "/settings", icon: Settings, group: "MANAGE" },
-  { label: "Zenitsu", href: "/zenitsu", icon: Bot, group: "MANAGE" },
-  { label: "Call Zenitsu", href: "/zenitsu/call", icon: Phone, group: "MANAGE" },
-  { label: "Zenitsu Settings", href: "/zenitsu/settings", icon: SlidersHorizontal, group: "MANAGE" },
-  { label: "Zenitsu Suppliers", href: "/zenitsu/suppliers", icon: Globe, group: "MANAGE" },
-  { label: "Approvals", href: "/approvals", icon: ClipboardCheck, group: "MANAGE" },
-  { label: "Admin Account", href: "/account", icon: ShieldCheck, group: "MANAGE" },
-];
-const bottomNav = [nav[0], nav[1], nav[5], nav[6]];
+import { ADMIN_NAV_GROUPS, adminNav, bottomNav, navActiveHref, navCurrent } from "@/lib/admin-nav";
 
 function Brand() {
   return (
@@ -72,17 +20,19 @@ function Brand() {
 }
 function NavLinks({ collapsed, onNavigate }: { collapsed?: boolean; onNavigate?: () => void }) {
   const pathname = usePathname();
+  // One active entry, always the most specific match: /zenitsu/suppliers highlights
+  // "Zenitsu Suppliers" alone, never also "Zenitsu Chat".
+  const activeHref = navActiveHref(pathname);
   return (
-    <div>
-      {["STORE", "OPERATIONS", "INSIGHTS", "MANAGE"].map((group) => (
+    <nav className="side-nav" aria-label="Main navigation">
+      {ADMIN_NAV_GROUPS.map((group) => (
         <div key={group} style={{ marginBottom: 17 }}>
           <div className="side-label">{collapsed ? "···" : group}</div>
           <div className="nav-stack">
-            {nav
+            {adminNav
               .filter((item) => item.group === group)
               .map((item) => {
-                const active =
-                  pathname === item.href || (item.href !== "/dashboard" && pathname.startsWith(`${item.href}/`));
+                const active = item.href === activeHref;
                 const Icon = item.icon;
                 return (
                   <Link
@@ -90,6 +40,7 @@ function NavLinks({ collapsed, onNavigate }: { collapsed?: boolean; onNavigate?:
                     href={item.href}
                     onClick={onNavigate}
                     title={collapsed ? item.label : undefined}
+                    aria-current={active ? "page" : undefined}
                     className={`nav-link${active ? " active" : ""}`}
                   >
                     <span className="nav-icon">
@@ -102,7 +53,7 @@ function NavLinks({ collapsed, onNavigate }: { collapsed?: boolean; onNavigate?:
           </div>
         </div>
       ))}
-    </div>
+    </nav>
   );
 }
 
@@ -111,10 +62,24 @@ export function AdminShell({ children, email }: { children: React.ReactNode; ema
   const [drawer, setDrawer] = useState(false);
   const router = useRouter();
   const pathname = usePathname();
-  const current =
-    nav.find((item) => pathname === item.href || (item.href !== "/dashboard" && pathname.startsWith(`${item.href}/`)))
-      ?.label || "Dashboard";
-  const mobileItems = [...bottomNav, { label: "More", href: "#more", icon: Menu, group: "" }];
+  const current = navCurrent(pathname);
+  const activeHref = navActiveHref(pathname);
+  const mobileItems: Array<{ label: string; href: string; icon: LucideIcon }> = [
+    ...bottomNav.map(({ label, href, icon }) => ({ label, href, icon })),
+    { label: "More", href: "#more", icon: Menu },
+  ];
+
+  // Escape closes the mobile drawer: the backdrop click already did, and keyboard users
+  // deserve the same exit. The listener exists only while the drawer is open, so there
+  // is nothing to clean up when it is shut.
+  useEffect(() => {
+    if (!drawer) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDrawer(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawer]);
   async function logout() {
     await getSupabaseBrowserClient().auth.signOut({ scope: "local" });
     router.replace("/login");
@@ -152,7 +117,9 @@ export function AdminShell({ children, email }: { children: React.ReactNode; ema
           <div className="topbar-left">
             <span className="topbar-title">Workspace</span>
             <ChevronRight size={14} color="#5f6d84" />
-            <b style={{ fontSize: 13 }}>{current}</b>
+            <span style={{ fontSize: 12, color: "#5f6d84" }}>{current.group}</span>
+            <ChevronRight size={14} color="#5f6d84" />
+            <b style={{ fontSize: 13 }}>{current.label}</b>
           </div>
           <div className="topbar-actions">
             <span className="connection">
@@ -188,17 +155,18 @@ export function AdminShell({ children, email }: { children: React.ReactNode; ema
           <div className="page-footer">NEXTVO Admin · Private workspace · No push notifications enabled</div>
         </main>
       </div>
-      <nav className="bottom-nav mobile-safe">
+      <nav className="bottom-nav mobile-safe" aria-label="Quick links">
         {mobileItems.map((item) => {
           const Icon = item.icon;
+          // "More" reads as active only when the page belongs to no quick-bar
+          // destination — the same most-specific-match rule the sidebar uses.
           const active =
-            item.href === "#more"
-              ? !mobileItems.slice(0, 4).some((link) => pathname === link.href || pathname.startsWith(`${link.href}/`))
-              : pathname === item.href || pathname.startsWith(`${item.href}/`);
+            item.href === "#more" ? !bottomNav.some((link) => link.href === activeHref) : item.href === activeHref;
           return (
             <button
               key={item.label}
               className={`bottom-link${active ? " active" : ""}`}
+              aria-current={active ? "page" : undefined}
               onClick={() => (item.href === "#more" ? setDrawer(true) : router.push(item.href))}
             >
               <Icon size={20} strokeWidth={1.8} />
@@ -210,7 +178,7 @@ export function AdminShell({ children, email }: { children: React.ReactNode; ema
       {drawer && (
         <>
           <div className="drawer-backdrop" onClick={() => setDrawer(false)} />
-          <div className="mobile-drawer">
+          <div className="mobile-drawer" role="dialog" aria-modal="true" aria-label="Navigation">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <Brand />
               <button className="icon-button" onClick={() => setDrawer(false)} aria-label="Close navigation">
