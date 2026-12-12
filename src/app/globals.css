@@ -144,6 +144,16 @@ textarea:focus-visible {
   font-size: 13px;
   font-weight: 500;
 }
+/* The sidebar is a fixed-height column; with five groups the list scrolls while the
+   brand and the foot stay put. min-height:0 is what lets a flex child scroll at all. */
+.side-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #2a3548 transparent;
+  padding-bottom: 4px;
+}
 .side-spacer {
   flex: 1;
 }
