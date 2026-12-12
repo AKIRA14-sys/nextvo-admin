@@ -67,6 +67,10 @@ export default function CallPage() {
   const [listening, setListening] = useState(false);
   const [thinking, setThinking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Why the call is over when Zenitsu hung up — shown with the ended state. */
+  const [hangup, setHangup] = useState<string | null>(null);
+  /** The owner's setting: written replies during calls. Defaults to visible. */
+  const [showWritten, setShowWritten] = useState(true);
   const [voiceState, setVoiceState] = useState<"unknown" | "on" | "off">("unknown");
   // The server already says why no audio was made; showing a guess instead of its reason
   // is how "no voice configured" gets reported for a provider that simply rejected the key.
@@ -132,6 +136,30 @@ export default function CallPage() {
     // until playback ends, and stop() is what releases it.
     return () => {
       playerRef.current?.stop();
+    };
+  }, []);
+
+  // The owner's "show written responses during calls" setting governs this surface too.
+  // The chat console already honours it; a setting that only half applies is one the
+  // owner cannot trust. A failed read leaves the transcript visible — hiding the only
+  // text on screen because a settings request failed would be the worse default.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const response = await fetch("/api/zenitsu/settings");
+        if (!response.ok) return;
+        const payload = (await response.json().catch(() => ({}))) as {
+          settings?: { showWrittenResponsesDuringCalls?: boolean };
+        };
+        const value = payload.settings?.showWrittenResponsesDuringCalls;
+        if (!cancelled && typeof value === "boolean") setShowWritten(value);
+      } catch {
+        /* keep the default */
+      }
+    })();
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -298,6 +326,7 @@ export default function CallPage() {
           voice?: { generated: boolean; reason?: string; audioBase64?: string; contentType?: string };
           unavailable?: string[];
           ended?: boolean;
+          endMessage?: string;
         };
         if (!response.ok) {
           if (payload.ended) {
@@ -309,6 +338,16 @@ export default function CallPage() {
         }
         const reply = payload.reply ?? "";
         setTurns((prev) => [...prev, { role: "zenitsu", text: reply, at: at ?? 0 }]);
+
+        // Zenitsu hung up (the end_current_call tool, confirmed by the server as
+        // `ended`). Stop playback, the microphone, pending audio and any recognition
+        // restart at once, show why, and return before anything is spoken — a reply
+        // for a call that is already over must never reach the speaker.
+        if (payload.ended) {
+          await endCall("owner");
+          setHangup(payload.endMessage ?? "Zenitsu ended the call.");
+          return;
+        }
 
         // Speak it — with the audio this turn already generated. Regenerating it through
         // /api/zenitsu/speak was the double-generation bug, and it also meant the call
@@ -532,6 +571,7 @@ export default function CallPage() {
         startedAtRef.current = Date.now();
         endedRef.current = false;
         setElapsed(0);
+        setHangup(null);
 
         // The server wrote the opening line as turn 1; show it before listening.
         setTurns(opening ? [{ role: "zenitsu", text: opening, at: 0 }] : []);
@@ -593,6 +633,7 @@ export default function CallPage() {
       endedRef.current = false;
       setElapsed(0);
       setTurns([]);
+      setHangup(null);
       setState("live");
 
       startRecognition();
@@ -725,6 +766,7 @@ export default function CallPage() {
           {state === "ended" && (
             <>
               <span className="pill">Call ended</span>
+              {hangup && <span style={{ fontSize: 13, opacity: 0.85 }}>{hangup}</span>}
               <button className="button" onClick={() => void startCall()}>
                 <PhoneCall size={16} /> Start again
               </button>
@@ -816,21 +858,29 @@ export default function CallPage() {
           </div>
         )}
 
-        {turns.map((turn, index) => (
-          <div
-            key={`${turn.role}-${index}`}
-            style={{
-              margin: "0 0 14px",
-              paddingLeft: 12,
-              borderLeft: `2px solid ${turn.role === "owner" ? "#4c7bf0" : "#2f9e6e"}`,
-            }}
-          >
-            <div style={{ fontSize: 11.5, letterSpacing: "0.06em", opacity: 0.6, textTransform: "uppercase" }}>
-              {turn.role === "owner" ? "You" : "Zenitsu"} · {Math.floor(turn.at)}s
+        {turns
+          .filter((turn) => turn.role === "owner" || showWritten)
+          .map((turn, index) => (
+            <div
+              key={`${turn.role}-${index}`}
+              style={{
+                margin: "0 0 14px",
+                paddingLeft: 12,
+                borderLeft: `2px solid ${turn.role === "owner" ? "#4c7bf0" : "#2f9e6e"}`,
+              }}
+            >
+              <div style={{ fontSize: 11.5, letterSpacing: "0.06em", opacity: 0.6, textTransform: "uppercase" }}>
+                {turn.role === "owner" ? "You" : "Zenitsu"} · {Math.floor(turn.at)}s
+              </div>
+              <p style={{ margin: "4px 0 0", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{turn.text}</p>
             </div>
-            <p style={{ margin: "4px 0 0", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{turn.text}</p>
-          </div>
-        ))}
+          ))}
+
+        {state === "live" && !showWritten && turns.some((turn) => turn.role === "zenitsu") && (
+          <p style={{ margin: "0 0 14px", opacity: 0.55, fontSize: 12.5, fontStyle: "italic" }}>
+            Written responses are hidden during calls (your setting). ZENITSU is still speaking.
+          </p>
+        )}
 
         {interim && <p style={{ margin: "0 0 14px", opacity: 0.55, fontStyle: "italic" }}>{interim}…</p>}
         {thinking && (

@@ -20,20 +20,20 @@ import { describeTools, runTool, TOOL_DEFINITIONS, type ToolCall, type ToolName,
  */
 
 /**
- * Tools that read the shop's real figures.
+ * Every tool that reads a record — business figures and supplier records alike.
  *
- * `request_approval` is excluded: it is an action, not evidence, so a turn that only asked
- * for approval must not be reported as having data behind it.
+ * This is what `dataAvailable` means: a successful read the reply can cite with its
+ * `read_at` freshness. Derived from the definitions so a new read tool is counted the
+ * moment it exists, instead of being added to a hand-kept list and forgotten.
+ *
+ * Prepare tools are excluded — `request_approval`, `prepare_product_import` and
+ * `end_current_call` change state rather than read it, so a turn whose only tool asked
+ * for approval is not reported as having data behind it (the existing test that pins
+ * this is the reason the set is built this way).
  */
-const BUSINESS_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
-  "revenue_summary",
-  "order_status_breakdown",
-  "customer_registrations",
-  "low_stock_products",
-  "top_products",
-  "orders_needing_attention",
-  "catalog_summary",
-]);
+const READ_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>(
+  TOOL_DEFINITIONS.filter((tool) => tool.kind === "read").map((tool) => tool.name),
+);
 
 /**
  * Words that mean "this is about the shop's numbers".
@@ -42,9 +42,12 @@ const BUSINESS_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
  * calling any tool. A false positive costs one honest "I could not read the figures"
  * instead of an invented revenue figure, which is the right way round. Greetings,
  * writing help and questions about Zenitsu itself do not match.
+ *
+ * Supplier, import-review and crawler questions are included for the same reason as
+ * revenue: answered from nothing, they get invented supplier prices and stock levels.
  */
 const BUSINESS_QUESTION =
-  /\b(revenue|sales?|sold|orders?|earn(?:ed|ings)?|made|make|profit|income|turnover|money|paid|payments?|customers?|products?|catalogue|catalog|inventory|stock|how (?:much|many)|total|report|figures?|numbers?|dashboard|today|yesterday|week|month|year|best.?sell\w*|top.?sell\w*|trend|compare|performance)\b/i;
+  /\b(revenue|sales?|sold|orders?|earn(?:ed|ings)?|made|make|profit|income|turnover|money|paid|payments?|customers?|products?|catalogue|catalog|inventory|stock|supplier\w*|import reviews?|crawler|how (?:much|many)|total|report|figures?|numbers?|dashboard|today|yesterday|week|month|year|best.?sell\w*|top.?sell\w*|trend|compare|performance)\b/i;
 
 function looksLikeBusinessQuestion(message: string): boolean {
   return BUSINESS_QUESTION.test(message);
@@ -77,6 +80,36 @@ export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "prepare_product_import",
   "get_product_import_reviews",
   "get_crawler_status",
+]);
+
+/**
+ * What a voice call may ask for — a deliberate, smaller set than chat.
+ *
+ * The call is for the owner talking to ZENITSU in real time: business figures, store
+ * inventory and catalogue, the supplier and import records those figures are grounded
+ * in, approval requests (raise and read — never decide), and the way to hang up. Web
+ * search, crawling, discovery and comparison are deliberately absent: they are slow,
+ * network-bound and unnecessary for a spoken answer, and enabling every chat capability
+ * on the call screen is exactly the surface creep this set exists to prevent.
+ *
+ * The chat interface passes CHAT_TOOLS instead; both are enforced the same way —
+ * server-side, in `parseToolCalls` and again in `runTool` — so any future interface
+ * must pick a set rather than inherit everything.
+ */
+export const CALL_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
+  "revenue_summary",
+  "order_status_breakdown",
+  "customer_registrations",
+  "low_stock_products",
+  "top_products",
+  "orders_needing_attention",
+  "catalog_summary",
+  "get_supplier_product_details",
+  "get_product_import_reviews",
+  "get_crawler_status",
+  "request_approval",
+  "get_approval_requests",
+  "end_current_call",
 ]);
 
 export const MAX_TOOL_ROUNDS = 4;
@@ -123,39 +156,84 @@ export function parseToolCall(text: string): ToolCall | null {
 }
 
 /**
- * Parses *all* the tool calls a single reply asks for.
+ * One tool request as the model wrote it, judged against the surface's permissions.
+ *
+ * `permitted` is the security decision, made before anything runs: false for a tool
+ * this surface does not offer (even when the tool exists) and false for a name that is
+ * not a tool at all. A refused request is still returned so the loop can answer the
+ * model with "nothing ran" instead of leaving it to assume success.
+ */
+export type ParsedToolRequest = {
+  name: string;
+  args?: Record<string, unknown>;
+  permitted: boolean;
+  /** Why it was refused: the surface withholds it, or it is not a known tool. */
+  refusal?: "not_offered" | "unknown";
+};
+
+/** Existence and permission, decided together — the gate every request passes through. */
+function judgeToolRequest(
+  name: string,
+  args: Record<string, unknown> | undefined,
+  allowed: ReadonlySet<ToolName>,
+): ParsedToolRequest {
+  if (!TOOL_DEFINITIONS.some((tool) => tool.name === name)) {
+    return { name, args, permitted: false, refusal: "unknown" };
+  }
+  if (!allowed.has(name as ToolName)) {
+    return { name, args, permitted: false, refusal: "not_offered" };
+  }
+  return { name, args, permitted: true };
+}
+
+/**
+ * Parses *all* the tool calls a single reply asks for, each judged against `allowed`.
  *
  * The protocol has always been one call per reply, but independent calls (a catalogue
  * lookup beside a stock lookup) cost a full model round each when serialised. A reply
  * may therefore ask for several, as `{"tools":[...]}`; anything else is treated as the
  * single-call form. The order of the returned array is the order the model wrote, and
  * results are reported back in that same order.
+ *
+ * This used to validate only "does the tool exist", never "may this surface run it", so
+ * a model could gain a capability purely by returning the right JSON. Permission is
+ * now decided here, server-side, before execution — `runTool` re-checks the same set as
+ * defence in depth, so no path executes a tool the surface withheld.
  */
-export function parseToolCalls(text: string): ToolCall[] {
+export function parseToolCalls(text: string, allowed: ReadonlySet<ToolName>): ParsedToolRequest[] {
   const candidate = extractFirstJsonObject(text);
   if (!candidate) return [];
   const record = candidate as Record<string, unknown>;
   const list = record.tools ?? record.tool_calls ?? (Array.isArray(candidate) ? candidate : null);
   if (Array.isArray(list)) {
-    const calls: ToolCall[] = [];
+    const requests: ParsedToolRequest[] = [];
     for (const entry of list) {
       if (!entry || typeof entry !== "object") continue;
       const inner = entry as Record<string, unknown>;
       const name = inner.tool ?? inner.name;
-      if (typeof name !== "string" || !TOOL_DEFINITIONS.some((tool) => tool.name === name)) continue;
+      if (typeof name !== "string") continue;
       const argsRaw = inner.args ?? inner.arguments;
-      calls.push({
-        name: name as ToolName,
-        args:
-          argsRaw && typeof argsRaw === "object" && !Array.isArray(argsRaw)
-            ? (argsRaw as Record<string, unknown>)
-            : undefined,
-      });
+      const args =
+        argsRaw && typeof argsRaw === "object" && !Array.isArray(argsRaw)
+          ? (argsRaw as Record<string, unknown>)
+          : undefined;
+      requests.push(judgeToolRequest(name, args, allowed));
     }
-    return calls;
+    return requests;
   }
+
   const single = parseToolCall(text);
-  return single ? [single] : [];
+  if (single) return [judgeToolRequest(single.name, single.args, allowed)];
+
+  // A request for a tool that does not exist: `parseToolCall` treats it as prose, which
+  // would leave the model free to claim the tool ran. Recognise the shape anyway so the
+  // loop can refuse it explicitly. A JSON object without a `tool` key is still prose —
+  // `{"answer": ...}` must stay a final answer, not become a phantom refusal.
+  const nested = (record.tool_call ?? record.toolCall ?? null) as Record<string, unknown> | null;
+  const nestedName = nested ? (nested.tool ?? nested.name) : null;
+  const intentName = typeof record.tool === "string" ? record.tool : typeof nestedName === "string" ? nestedName : null;
+  if (intentName !== null) return [judgeToolRequest(intentName, undefined, allowed)];
+  return [];
 }
 
 function extractFirstJsonObject(text: string): unknown | null {
@@ -224,6 +302,12 @@ export type ConversationOptions = {
    * not actually restrict what the assistant was offered.
    */
   allowed?: ReadonlySet<ToolName>;
+  /**
+   * The voice-call session this turn is running inside, supplied by the authenticated
+   * turn route. `end_current_call` ends exactly this session and no other; absent on
+   * every chat surface, where the tool is not offered at all.
+   */
+  callSessionId?: string;
   gateway?: GatewayOptions;
   now?: () => Date;
   maxRounds?: number;
@@ -253,8 +337,8 @@ export const MAX_PARALLEL_TOOLS = 4;
  * cannot take the others down; the caller sees per-tool availability.
  */
 async function runToolsParallel(
-  calls: ToolCall[],
-  context: { supabase: SupabaseClient; now?: () => Date },
+  calls: Array<{ name: string; args?: Record<string, unknown> }>,
+  context: { supabase: SupabaseClient; now?: () => Date; allowed?: ReadonlySet<ToolName>; callSessionId?: string },
 ): Promise<ToolResult[]> {
   const results = new Array<ToolResult>(calls.length);
   let next = 0;
@@ -263,7 +347,9 @@ async function runToolsParallel(
       const index = next;
       next += 1;
       if (index >= calls.length) return;
-      results[index] = await runTool(calls[index], context);
+      // `runTool` re-checks `allowed` before touching the database, so a request the
+      // surface refused comes back as a refusal result and never executes.
+      results[index] = await runTool({ name: calls[index].name as ToolName, args: calls[index].args }, context);
     }
   });
   await Promise.all(workers);
@@ -276,9 +362,11 @@ function toolResultMessage(name: string, outcome: ToolResult): string {
     `Tool result for ${name}:`,
     JSON.stringify(outcome, null, 2),
     "",
-    outcome.data_available
-      ? "Continue. Use only these figures."
-      : "This data could not be read. Tell the owner what is unavailable and why. Do not estimate.",
+    outcome.refused
+      ? "This tool is not available on this interface, so it did NOT run. Nothing happened. Use an offered tool or tell the owner the capability is unavailable here — never claim the tool ran."
+      : outcome.data_available
+        ? "Continue. Use only these figures."
+        : "This data could not be read. Tell the owner what is unavailable and why. Do not estimate.",
   ].join("\n");
 }
 
@@ -364,8 +452,9 @@ export async function converse(options: ConversationOptions): Promise<Conversati
     }
 
     // One reply may ask for several independent tools; they run together and come back
-    // in the order the model wrote them.
-    const calls = parseToolCalls(result.text);
+    // in the order the model wrote them. Each request is judged against this surface's
+    // `allowed` set before anything executes — see `parseToolCalls`.
+    const calls = parseToolCalls(result.text, allowed);
     if (calls.length === 0) {
       // No tool requested. This is only an acceptable answer to a question that does not
       // concern the shop's numbers.
@@ -402,8 +491,16 @@ export async function converse(options: ConversationOptions): Promise<Conversati
     messages.push({ role: "assistant", content: result.text });
 
     // Independent calls run concurrently; results are appended in the model's order so
-    // "the second result" always means the second call the model made.
-    const outcomes = await runToolsParallel(calls, { supabase: options.supabase, now });
+    // "the second result" always means the second call the model made. `allowed` and
+    // `callSessionId` travel with the context: the first is the permission gate inside
+    // `runTool`, the second lets `end_current_call` reach only the session this turn is
+    // running in — never one the model names.
+    const outcomes = await runToolsParallel(calls, {
+      supabase: options.supabase,
+      now,
+      allowed,
+      callSessionId: options.callSessionId,
+    });
     for (const [index, outcome] of outcomes.entries()) {
       toolResults.push(outcome);
       messages.push({ role: "user", content: toolResultMessage(calls[index].name, outcome) });
@@ -441,11 +538,20 @@ export async function runZenitsuTurn(options: {
   message: string;
   conversationId?: string | null;
   allowed?: ReadonlySet<ToolName>;
+  /** Active call session for this turn; lets `end_current_call` end only this call. */
+  callSessionId?: string;
   gateway?: GatewayOptions;
   now?: () => Date;
   /** Owner settings; the call route reads them so a call speaks the configured voice. */
   settings?: ZenitsuSettings;
-}): Promise<{ text: string; provider: string | null; dataAvailable: boolean; unavailable: string[] }> {
+}): Promise<{
+  text: string;
+  provider: string | null;
+  dataAvailable: boolean;
+  unavailable: string[];
+  /** Every tool result of the turn, in the model's order — refusals included. */
+  toolResults: ToolResult[];
+}> {
   const { loadRecentTurns } = await import("./history");
   const { loadMemories, memoryPromptBlock } = await import("./memory");
 
@@ -478,26 +584,30 @@ export async function runZenitsuTurn(options: {
     settings: options.settings,
     // Previously dropped here, so every call surface silently received all chat tools.
     allowed: options.allowed,
+    callSessionId: options.callSessionId,
     gateway: options.gateway,
     now: options.now,
   });
 
   if (!result.ok) {
-    return { text: result.message, provider: null, dataAvailable: false, unavailable };
+    return { text: result.message, provider: null, dataAvailable: false, unavailable, toolResults: [] };
   }
 
   const failedReads = result.toolResults.filter((entry) => !entry.data_available).map((entry) => entry.tool);
+  // Read tools are what "data available" means: business figures *and* supplier records
+  // (listings, crawler state, research) are real database reads the reply can cite with a
+  // freshness timestamp. Refused tools report `data_available: false` like any failure, so
+  // a withheld capability never counts as data — and neither does a turn where no tool ran
+  // or the only tool was an approval request, which the existing tests pin.
   return {
     text: result.reply,
     provider: result.provider ?? null,
-    // "Data available" must mean business figures were actually read this turn.
-    //
-    // This used to be `failedReads.length === 0`, which is true when *no tool ran at all* —
-    // so a turn that quoted nothing but invention was labelled "Live data". It now requires
-    // a business tool to have succeeded.
     dataAvailable:
       failedReads.length === 0 &&
-      result.toolResults.some((entry) => BUSINESS_TOOLS.has(entry.tool as ToolName) && entry.data_available),
+      result.toolResults.some(
+        (entry) => entry.data_available && !entry.refused && READ_TOOLS.has(entry.tool as ToolName),
+      ),
     unavailable: [...unavailable, ...failedReads],
+    toolResults: result.toolResults,
   };
 }

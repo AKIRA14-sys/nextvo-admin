@@ -114,20 +114,32 @@ test("a supplier tool that throws is converted into a failure result, never an e
 });
 
 test("one reply may ask for several independent tools, in order", () => {
-  const single = parseToolCalls('{"tool": "low_stock_products", "args": {}}');
+  const single = parseToolCalls('{"tool": "low_stock_products", "args": {}}', CHAT_TOOLS);
   assert.equal(single.length, 1);
   assert.equal(single[0].name, "low_stock_products");
+  assert.equal(single[0].permitted, true, "an offered tool is permitted");
 
   const many = parseToolCalls(
     '{"tools": [{"tool": "revenue_summary"}, {"tool": "get_crawler_status"}, {"tool": "not_a_tool"}]}',
+    CHAT_TOOLS,
   );
   assert.deepEqual(
     many.map((call) => call.name),
-    ["revenue_summary", "get_crawler_status"],
-    "results keep the model's order and unknown names are dropped",
+    ["revenue_summary", "get_crawler_status", "not_a_tool"],
+    "results keep the model's order, and an unknown name is kept as a refusal so the loop can say nothing ran",
   );
+  assert.equal(many[2].permitted, false, "an unknown tool is never permitted");
+  assert.equal(many[2].refusal, "unknown");
 
-  assert.deepEqual(parseToolCalls("just prose"), []);
+  // Permission is decided per surface: a tool chat offers but the call withholds is
+  // refused here, before execution — this is the Stage Two security fix.
+  const callSet = new Set<ToolName>(["revenue_summary"]);
+  const withheld = parseToolCalls('{"tool": "get_crawler_status"}', callSet);
+  assert.equal(withheld.length, 1, "the request is still reported, so the model is answered");
+  assert.equal(withheld[0].permitted, false);
+  assert.equal(withheld[0].refusal, "not_offered");
+
+  assert.deepEqual(parseToolCalls("just prose", CHAT_TOOLS), []);
   assert.ok(MAX_PARALLEL_TOOLS >= 2, "parallel execution must actually be parallel");
 });
 

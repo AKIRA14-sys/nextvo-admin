@@ -4,10 +4,9 @@ import { isDenied, json, requireAdmin } from "@/lib/server/zenitsu/guard";
 import { isUuid } from "@/lib/server/zenitsu/history";
 import { readFishConfig, speak } from "@/lib/server/voice/fish";
 import { MAX_CALL_SECONDS, MAX_TURN_CHARS, voiceForCall } from "@/lib/server/zenitsu/call";
-import { runZenitsuTurn } from "@/lib/server/zenitsu/conversation";
+import { CALL_TOOLS, runZenitsuTurn } from "@/lib/server/zenitsu/conversation";
 import { loadZenitsuSettings } from "@/lib/zenitsu-settings";
 import { getSupabaseAdminClient } from "@/lib/supabase/admin";
-import type { ToolName } from "@/lib/server/zenitsu/tools";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -100,21 +99,24 @@ export async function POST(request: NextRequest) {
   if (ownerTurn.error) return json({ error: ownerTurn.error.message }, 409);
 
   // The answer comes from the same engine as chat — same tools, same permissions, same
-  // memory — because a call is a different channel, not a different assistant.
-  let answer: { text: string; provider: string | null; dataAvailable: boolean; unavailable: string[] };
+  // memory — because a call is a different channel, not a different assistant. What
+  // differs is the permission set: the deliberate CALL_TOOLS list, enforced server-side.
+  let answer: {
+    text: string;
+    provider: string | null;
+    dataAvailable: boolean;
+    unavailable: string[];
+    toolResults: Array<{ tool: string; data_available: boolean; refused?: boolean }>;
+  };
   try {
     answer = await runZenitsuTurn({
       supabase: context.supabase,
       message: text,
       conversationId: row.conversation_id,
-      allowed: new Set<ToolName>([
-        "revenue_summary",
-        "order_status_breakdown",
-        "customer_registrations",
-        "low_stock_products",
-        "top_products",
-        "orders_needing_attention",
-      ]),
+      allowed: CALL_TOOLS,
+      // The session this turn runs inside. `end_current_call` ends exactly this one —
+      // the id comes from the authenticated request, never from the model's arguments.
+      callSessionId: sessionId,
       // Read before the answer so the voice and manner match what the owner configured.
       settings: await loadZenitsuSettings(context.supabase as never),
     });
@@ -122,6 +124,38 @@ export async function POST(request: NextRequest) {
     // A failed answer ends the call rather than leaving a half-open session behind.
     await context.supabase.rpc("nextvo_call_end", { p_id: sessionId, p_reason: "error" });
     return json({ error: error instanceof Error ? error.message.slice(0, 300) : "Zenitsu could not answer." }, 502);
+  }
+
+  // Did ZENITSU ask to hang up? The only way is the end_current_call tool, which reuses
+  // nextvo_call_end against the session the server holds. The response claims an end only
+  // after the session row confirms ended_at — never on the tool's word alone.
+  const endedRequest = answer.toolResults.some(
+    (entry) => entry.tool === "end_current_call" && entry.data_available && !entry.refused,
+  );
+  if (endedRequest) {
+    const confirm = await context.supabase
+      .from("nextvo_call_sessions")
+      .select("ended_at,ended_reason")
+      .eq("id", sessionId)
+      .maybeSingle();
+    const confirmedRow = confirm.data as { ended_at?: string | null; ended_reason?: string | null } | null;
+    if (!confirm.error && confirmedRow?.ended_at) {
+      // No transcript write: nextvo_call_add_turn refuses turns on an ended session, by
+      // design. And no voice: generating audio for a call that is already over is work
+      // the owner will never hear.
+      return json({
+        reply: answer.text,
+        provider: answer.provider,
+        dataAvailable: answer.dataAvailable,
+        unavailable: answer.unavailable,
+        voice: { generated: false, reason: "The call ended, so no audio was generated." },
+        ended: true,
+        end_reason: confirmedRow.ended_reason ?? "owner",
+        endMessage: "Zenitsu ended the call.",
+      });
+    }
+    // The tool reported success but the session still reads as active: fall through and
+    // answer normally rather than claim an end the database does not show.
   }
 
   // Zenitsu's own answer is recorded with origin 'server', which only a service-role

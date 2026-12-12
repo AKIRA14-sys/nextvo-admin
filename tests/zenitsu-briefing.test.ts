@@ -189,8 +189,18 @@ test("the WhatsApp text leads with the store name and states the period", () => 
 // ---------------------------------------------------------------------------------------
 
 test("a failed read is reported as unavailable rather than as a zero", async () => {
+  // The stub models the whole client because revenue_summary now issues its independent
+  // reads in parallel: the RPCs and the orders query all run, and the first real error
+  // is the one reported. A missing `from` would surface as a TypeError instead — a
+  // failure either way, but not the one this test is about.
+  const denied = { message: "permission denied for table orders" };
   const stub = {
-    rpc: async () => ({ data: null, error: { message: "permission denied for table orders" } }),
+    rpc: async () => ({ data: null, error: denied }),
+    from: () => ({
+      select: () => ({
+        gte: () => ({ lt: async () => ({ data: null, error: denied }) }),
+      }),
+    }),
   } as never;
   const result = await runTool(
     { name: "revenue_summary", args: {} },
