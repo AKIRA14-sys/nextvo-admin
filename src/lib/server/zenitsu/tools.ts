@@ -28,6 +28,8 @@ export type ToolResult = {
   note?: string;
   /** ISO timestamp of when this was read, so the model can state its freshness. */
   read_at: string;
+  /** True when the surface refused the tool before execution: nothing ran. */
+  refused?: boolean;
   /** The reporting window, present on every time-bounded tool. */
   period?: { start: string; end: string; timezone: string };
   data?: unknown;
@@ -77,6 +79,8 @@ export type ToolName =
   | "orders_needing_attention"
   | "catalog_summary"
   | "request_approval"
+  | "get_approval_requests"
+  | "end_current_call"
   // Supplier intelligence and web research. Every one of these is implemented in
   // `supplier-tools.ts` with real database and network integration; none of them is a
   // prompt-only capability.
@@ -168,6 +172,20 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     description:
       "Raise a request for the owner to approve something you are not permitted to do yourself (purchases, refunds, emails, price changes, publishing). Use this instead of attempting the action.",
     args: '{"action": string, "summary": string, "reason": string, "estimated_cost_ngn": number|null}',
+  },
+  {
+    name: "get_approval_requests",
+    kind: "read",
+    description:
+      "Read approval requests and their status: pending, approved, rejected, plus the owner's decision note and timestamp. A decision belongs to the owner in the approval centre — this tool only reads it. Supplier purchases, refunds, commitments, publishing and price changes always need approval; never act on them without one.",
+    args: '{"status": "pending"|"approved"|"rejected"|"expired", "limit": number} — omit both for pending',
+  },
+  {
+    name: "end_current_call",
+    kind: "prepare",
+    description:
+      "End the voice call you are currently on, when the owner asks you to hang up or says goodbye. Ends the active session of this authenticated call only. Say the call has ended and nothing more will be spoken.",
+    args: "{} — no arguments; the active session is taken from the server, never from the model",
   },
   // -----------------------------------------------------------------------------------
   // Supplier intelligence and web research
@@ -267,6 +285,17 @@ export type ToolContext = {
   /** Admin-scoped client. RPCs re-check admin rights server-side. */
   supabase: SupabaseClient;
   now?: () => Date;
+  /**
+   * The surface's permission set. When present, `runTool` refuses any tool outside it
+   * before touching the database — the model can never gain a capability by returning
+   * JSON. Absent only in direct unit tests; every production caller passes a set.
+   */
+  allowed?: ReadonlySet<ToolName>;
+  /**
+   * The active call session, supplied by the turn route from the authenticated request —
+   * never from the model. `end_current_call` needs it and does nothing without it.
+   */
+  callSessionId?: string;
 };
 
 export type ToolCall = {
@@ -326,6 +355,19 @@ function resolvePeriod(
 export async function runTool(call: ToolCall, context: ToolContext): Promise<ToolResult> {
   const now = context.now?.() ?? new Date();
 
+  // The permission gate, enforced here as well as in the conversation loop: the prompt
+  // lists only the surface's tools, but a model can return any JSON it likes. A request
+  // for a tool this surface does not offer dies here, before a single query runs.
+  if (context.allowed && !context.allowed.has(call.name)) {
+    return {
+      tool: String(call.name),
+      data_available: false,
+      refused: true,
+      note: `The tool "${String(call.name)}" is not available on this interface. Nothing was run for it. Use an offered tool, or tell the owner this capability is unavailable here.`,
+      read_at: now.toISOString(),
+    };
+  }
+
   try {
     switch (call.name) {
       case "revenue_summary":
@@ -344,6 +386,10 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
         return await catalogSummary(context, now);
       case "request_approval":
         return await requestApproval(call.args ?? {}, context, now);
+      case "get_approval_requests":
+        return await getApprovalRequests(call.args ?? {}, context, now);
+      case "end_current_call":
+        return await endCurrentCall(context, now);
       default: {
         // Supplier-intelligence tools live in their own module but run through the same
         // dispatch, so a tool is either in this switch or in the supplier registry —
@@ -365,37 +411,39 @@ async function revenueSummary(args: Record<string, unknown>, context: ToolContex
   const { start, end, truncated } = window;
   const supabase = context.supabase;
 
-  // Verified revenue: the only figure treated as received money.
-  const revenue = await supabase.rpc("nextvo_admin_verified_revenue", {
-    p_start: start.toISOString(),
-    p_end: end.toISOString(),
-  });
+  // Four independent reads of the same window: verified revenue, status totals, the
+  // settlement split and payment states. They never depend on each other, so they are
+  // issued together — the owner's question should not cost four round trips.
+  const [revenue, totals, split, orders] = await Promise.all([
+    supabase.rpc("nextvo_admin_verified_revenue", {
+      p_start: start.toISOString(),
+      p_end: end.toISOString(),
+    }),
+    supabase.rpc("nextvo_admin_order_totals", {
+      p_start: start.toISOString(),
+      p_end: end.toISOString(),
+    }),
+    supabase.rpc("nextvo_admin_revenue_split", {
+      p_start: start.toISOString(),
+      p_end: end.toISOString(),
+    }),
+    // Payment state as recorded on the order. Explicitly labelled as NOT proof of payment.
+    supabase
+      .from("orders")
+      .select("payment_status,total_amount_ngn")
+      .gte("created_at", start.toISOString())
+      .lt("created_at", end.toISOString()),
+  ]);
+
   if (revenue.error)
     return failure("revenue_summary", `Verified revenue could not be read: ${revenue.error.message}`, now);
-
-  // Order counts by status, so gross order value context is available without conflating it.
-  const totals = await supabase.rpc("nextvo_admin_order_totals", {
-    p_start: start.toISOString(),
-    p_end: end.toISOString(),
-  });
   if (totals.error) return failure("revenue_summary", `Order totals could not be read: ${totals.error.message}`, now);
-
-  // The settlement split needs its migration applied. If it is missing, revenue is still
-  // correct and complete; only the pending/owed breakdown is unavailable, so the turn is
-  // not failed — but the gap is named rather than shown as zeroes.
-  const split = await supabase.rpc("nextvo_admin_revenue_split", {
-    p_start: start.toISOString(),
-    p_end: end.toISOString(),
-  });
-
-  // Payment state as recorded on the order. Explicitly labelled as NOT proof of payment.
-  const orders = await supabase
-    .from("orders")
-    .select("payment_status,total_amount_ngn")
-    .gte("created_at", start.toISOString())
-    .lt("created_at", end.toISOString());
   if (orders.error)
     return failure("revenue_summary", `Order payment states could not be read: ${orders.error.message}`, now);
+  // The split needs its migration applied. If it is missing, revenue is still correct
+  // and complete; only the pending/owed breakdown is unavailable, so the turn is not
+  // failed — but the gap is named rather than shown as zeroes. Its failure is checked
+  // after the reads that must succeed, exactly as it was when they ran one by one.
 
   const byPaymentStatus: Record<string, { count: number; order_value_ngn: number }> = {};
   for (const row of orders.data ?? []) {
@@ -457,18 +505,20 @@ async function orderStatusBreakdown(
   if (!window.ok) return window.result;
   const { start, end, truncated } = window;
 
-  const totals = await context.supabase.rpc("nextvo_admin_order_totals", {
-    p_start: start.toISOString(),
-    p_end: end.toISOString(),
-  });
+  // Status totals and outstanding balances are independent reads of the same window.
+  const [totals, unpaid] = await Promise.all([
+    context.supabase.rpc("nextvo_admin_order_totals", {
+      p_start: start.toISOString(),
+      p_end: end.toISOString(),
+    }),
+    context.supabase
+      .from("orders")
+      .select("id,payment_status,balance_due_ngn")
+      .gte("created_at", start.toISOString())
+      .lt("created_at", end.toISOString())
+      .gt("balance_due_ngn", 0),
+  ]);
   if (totals.error) return failure("order_status_breakdown", totals.error.message, now);
-
-  const unpaid = await context.supabase
-    .from("orders")
-    .select("id,payment_status,balance_due_ngn")
-    .gte("created_at", start.toISOString())
-    .lt("created_at", end.toISOString())
-    .gt("balance_due_ngn", 0);
   if (unpaid.error) return failure("order_status_breakdown", unpaid.error.message, now);
 
   return {
@@ -531,20 +581,103 @@ async function lowStockProducts(args: Record<string, unknown>, context: ToolCont
   const thresholdRaw = Number(args.threshold);
   const threshold = Number.isFinite(thresholdRaw) && thresholdRaw >= 0 ? Math.floor(thresholdRaw) : 5;
 
-  const products = await context.supabase
-    .from("products")
-    .select("id,name,stock_quantity,price_ngn,active")
-    .eq("active", true)
-    .lte("stock_quantity", threshold)
-    .order("stock_quantity", { ascending: true })
-    .limit(25);
+  // Two independent reads of the same question — what is running low in the store — so
+  // they run in series only if one fails. The variant read is supplementary by design:
+  // if it fails, the product rows are still real and the gap is named, never implied away.
+  const VARIANT_SCAN_CAP = 500;
+  const [products, variants] = await Promise.all([
+    context.supabase
+      .from("products")
+      .select("id,name,stock_quantity,price_ngn,active")
+      .eq("active", true)
+      .lte("stock_quantity", threshold)
+      .order("stock_quantity", { ascending: true })
+      .limit(25),
+    context.supabase
+      .from("product_variants")
+      .select("id,product_id,label,sku,stock_quantity,active,product:products(id,name,stock_quantity,active)")
+      .eq("active", true)
+      .order("stock_quantity", { ascending: true })
+      .limit(VARIANT_SCAN_CAP),
+  ]);
+
   if (products.error) return failure("low_stock_products", products.error.message, now);
+
+  type VariantRow = {
+    id: string;
+    product_id: string;
+    label?: string;
+    sku?: string | null;
+    stock_quantity?: number;
+    product?: { id?: string; name?: string; stock_quantity?: number; active?: boolean } | null;
+  };
+  const variantRows: VariantRow[] | null = variants.error ? null : ((variants.data ?? []) as VariantRow[]);
+  const scanTruncated = variantRows !== null && variantRows.length >= VARIANT_SCAN_CAP;
+
+  // Variant stock at or below the threshold, so "what is running low" covers options too.
+  const variantStock =
+    variantRows === null
+      ? null
+      : variantRows
+          .filter((row) => Number(row.stock_quantity ?? 0) <= threshold)
+          .map((row) => ({
+            variant_id: row.id,
+            product_id: row.product_id,
+            product_name: row.product?.name ?? "Unknown product",
+            label: row.label ?? "Option",
+            sku: row.sku ?? null,
+            stock_quantity: Number(row.stock_quantity ?? 0),
+          }));
+
+  // Products whose own stock row disagrees with the sum of their active variants. Only
+  // computable from a complete scan — a partial one would invent the disagreement.
+  let stockIssues: Array<Record<string, unknown>> | null = null;
+  if (variantRows !== null && !scanTruncated) {
+    const byProduct = new Map<string, { name: string; productStock: number; variantSum: number; active: boolean }>();
+    for (const row of variantRows) {
+      const product = row.product;
+      if (!product?.id) continue;
+      const id = String(product.id);
+      const entry = byProduct.get(id) ?? {
+        name: String(product.name ?? "Unknown product"),
+        productStock: Number(product.stock_quantity ?? 0),
+        variantSum: 0,
+        active: Boolean(product.active),
+      };
+      entry.variantSum += Number(row.stock_quantity ?? 0);
+      byProduct.set(id, entry);
+    }
+    stockIssues = [...byProduct.entries()]
+      .filter(([, entry]) => entry.active && entry.productStock !== entry.variantSum)
+      .map(([id, entry]) => ({
+        product_id: id,
+        name: entry.name,
+        product_stock: entry.productStock,
+        active_variant_stock: entry.variantSum,
+        issue:
+          entry.variantSum > entry.productStock
+            ? "active variants hold more stock than the product row shows"
+            : "the product row shows more stock than its active variants hold",
+      }));
+  }
 
   return {
     tool: "low_stock_products",
     data_available: true,
     read_at: readAt(now),
-    data: { threshold, products: products.data ?? [] },
+    data: {
+      threshold,
+      products: products.data ?? [],
+      variant_stock: variantStock,
+      stock_issues: stockIssues,
+      note: "This is NEXTVO's own store stock only. Supplier listing availability is separate supplier data and is never mixed into these numbers. A missing variant read is reported as unavailable, not as zero.",
+      ...(variants.error ? { variant_note: `Variant stock could not be read (${variants.error.message}).` } : {}),
+      ...(scanTruncated
+        ? {
+            variant_note: `Variant stock was scanned up to ${VARIANT_SCAN_CAP} rows, so stock issues were not computed rather than reported from a partial scan.`,
+          }
+        : {}),
+    },
   };
 }
 
@@ -696,6 +829,124 @@ async function requestApproval(args: Record<string, unknown>, context: ToolConte
       approval_id: (insert.data as { id?: string })?.id ?? null,
       status: "pending",
       note: "The request is awaiting the owner in the approval centre. The action has NOT been performed.",
+    },
+  };
+}
+
+/**
+ * Reads approval requests so ZENITSU can tell the owner what is waiting and what the
+ * owner already decided. It reads decisions; it never makes one and never performs the
+ * approved action — execution of approvals is out of scope for the assistant entirely.
+ */
+async function getApprovalRequests(
+  args: Record<string, unknown>,
+  context: ToolContext,
+  now: Date,
+): Promise<ToolResult> {
+  const status =
+    typeof args.status === "string" && /^(pending|approved|rejected|expired)$/.test(args.status)
+      ? args.status
+      : "pending";
+  const limitRaw = Number(args.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 25) : 10;
+
+  const { data, error } = await context.supabase
+    .from("nextvo_zenitsu_approvals")
+    .select(
+      "id,action,summary,reason,estimated_cost_ngn,status,requested_at,decided_at,decided_by,decision_note,executed_at",
+    )
+    .eq("status", status)
+    .order("requested_at", { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    return failure(
+      "get_approval_requests",
+      `Approval requests could not be read (${error.message}). Do not claim any status — nothing is known until this read succeeds.`,
+      now,
+    );
+  }
+
+  return {
+    tool: "get_approval_requests",
+    data_available: true,
+    read_at: readAt(now),
+    data: {
+      status,
+      requests: data ?? [],
+      note: "Read from the owner's approval centre. Only the owner decides; a decision recorded here was made by the owner, and even an approved request does not mean the action has been performed.",
+    },
+  };
+}
+
+/**
+ * Hangs up the active call — the only tool that changes the session itself.
+ *
+ * The session id comes from the server context (the authenticated turn route), never
+ * from the model's arguments, so this can only ever end the call it is running inside.
+ * It reuses `nextvo_call_end`, which is admin-gated, ownership-scoped and idempotent:
+ * repeating it on an already-ended session is safe and reports the same truth.
+ */
+async function endCurrentCall(context: ToolContext, now: Date): Promise<ToolResult> {
+  const sessionId = context.callSessionId;
+  if (!sessionId) {
+    return failure(
+      "end_current_call",
+      "There is no active call on this interface, so nothing can be ended. This tool only works inside a voice call.",
+      now,
+    );
+  }
+
+  const existing = await context.supabase
+    .from("nextvo_call_sessions")
+    .select("id,status,ended_at,ended_reason")
+    .eq("id", sessionId)
+    .maybeSingle();
+
+  if (existing.error) {
+    return failure("end_current_call", `The call could not be verified (${existing.error.message}).`, now);
+  }
+  if (!existing.data) {
+    return failure("end_current_call", "That call does not exist, so there is nothing to end.", now);
+  }
+
+  const row = existing.data as { ended_at?: string | null; ended_reason?: string | null };
+  if (row.ended_at) {
+    return {
+      tool: "end_current_call",
+      data_available: true,
+      read_at: readAt(now),
+      data: {
+        ended: true,
+        already_ended: true,
+        session_id: sessionId,
+        ended_at: row.ended_at,
+        note: "This call had already ended. No further speech will follow.",
+      },
+    };
+  }
+
+  // Reuse the RPC the red End Call button already uses: it validates the reason, scopes
+  // the update to this admin's own session, and coalesces ended_at so a repeat call is
+  // harmless. "owner" is the recorded reason because the owner asked for the goodbye.
+  const ended = await context.supabase.rpc("nextvo_call_end", { p_id: sessionId, p_reason: "owner" });
+  if (ended.error) {
+    return failure(
+      "end_current_call",
+      `The call could not be ended (${ended.error.message}). Do not tell the owner the call has ended.`,
+      now,
+    );
+  }
+
+  return {
+    tool: "end_current_call",
+    data_available: true,
+    read_at: readAt(now),
+    data: {
+      ended: true,
+      session_id: sessionId,
+      ended_reason: "owner",
+      note: "The call has ended. Say a short goodbye as the final words; nothing further will be spoken or heard.",
     },
   };
 }

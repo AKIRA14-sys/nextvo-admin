@@ -423,6 +423,7 @@ export default function CallConsole() {
           voice?: { generated: boolean; reason?: string; audioBase64?: string; contentType?: string };
           unavailable?: string[];
           ended?: boolean;
+          endMessage?: string;
         };
 
         if (!response.ok) {
@@ -436,6 +437,15 @@ export default function CallConsole() {
 
         const reply = payload.reply ?? "";
         setTurns((prev) => [...prev, { role: "zenitsu", text: reply, at }]);
+
+        // Zenitsu hung up (the server confirmed the session ended): stop playback, the
+        // microphone, pending audio and any recognition restart at once, show why, and
+        // return before anything is spoken — no further voice for a call that is over.
+        if (payload.ended) {
+          await endCall("owner");
+          setError(payload.endMessage ?? "Zenitsu ended the call.");
+          return;
+        }
 
         if (payload.voice?.generated && payload.voice.audioBase64) {
           await speak(reply, { base64: payload.voice.audioBase64, contentType: payload.voice.contentType });

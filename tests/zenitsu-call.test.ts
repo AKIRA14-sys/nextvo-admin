@@ -136,12 +136,33 @@ test("the owner's speech is recorded as browser origin", () => {
   assert.match(turnRoute(), /p_origin: "browser"/);
 });
 
-test("a call runs the same engine as chat, with the same tools", () => {
+test("a call runs the same engine as chat, with a deliberate allow-list", () => {
   const source = turnRoute();
   assert.match(source, /runZenitsuTurn/, "a call is a channel, not a different assistant");
-  // Read-only tools only: a call must not be able to request an approval it then approves.
-  assert.match(source, /"revenue_summary"/);
-  assert.ok(!/request_approval/.test(source), "a voice call must not be able to raise approvals");
+  // Stage Two: the call's set is the exported CALL_TOOLS — business, inventory, supplier
+  // detail, import review, crawler, approvals (raise and read) and ending this call —
+  // decided in one place rather than an inline list that silently drifts.
+  assert.match(source, /allowed:\s*CALL_TOOLS/, "the route passes the deliberate call set");
+  assert.match(
+    source,
+    /callSessionId:\s*sessionId/,
+    "the session id comes from the authenticated request, never from the model",
+  );
+  // A voice call may raise an approval request — the owner asked for that — but no tool
+  // on any surface can decide one: the decision RPC is reachable only from the owner's
+  // approval centre, so a call can never approve what it just asked for.
+  for (const file of [
+    "src/lib/server/zenitsu/tools.ts",
+    "src/lib/server/zenitsu/supplier-tools.ts",
+    "src/lib/server/zenitsu/conversation.ts",
+    "src/app/api/zenitsu/call/turn/route.ts",
+  ]) {
+    const toolSource = readFileSync(join(process.cwd(), file), "utf8");
+    assert.ok(
+      !toolSource.includes("nextvo_zenitsu_decide_approval"),
+      `${file} must not reach the approval decision RPC`,
+    );
+  }
 });
 
 // -------------------------------------------------------------------------------------
