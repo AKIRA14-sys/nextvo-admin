@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { generateBriefing, briefingAsText, type BriefingKind } from "@/lib/server/zenitsu/briefing";
 import { supabaseSink } from "@/lib/server/ai/usage";
 import { readWhatsAppConfig, sendWhatsAppMessage } from "@/lib/server/whatsapp";
+import { dispatchBriefingCall, pushRingingCalls } from "@/lib/server/mobile/calls";
 import { readFishConfig, speak } from "@/lib/server/voice/fish";
 import { getSupabaseAdminClient } from "@/lib/supabase/admin";
 import {
@@ -122,6 +123,7 @@ export async function GET(request: NextRequest) {
       delivery: "suppressed",
       suppressed_because: gate.reason,
       detail: gate.explanation,
+      ring: { dispatched: 0, pushed: 0 },
     });
   }
 
@@ -138,6 +140,25 @@ export async function GET(request: NextRequest) {
     detail: outcome.status === "sent" ? result.provider : outcome.reason,
     now,
   });
+
+  // The same briefing, rung on the owner's phone as well as sent to WhatsApp. Only
+  // reached when the gate allowed this briefing, so the once-a-day rule, quiet hours and
+  // dedup still decide whether a briefing happens at all. A ring is an additional surface
+  // for the same output, not a second schedule; if the owner has no registered device or
+  // FCM is unconfigured, nothing is created and the response says so.
+  const ring = { dispatched: 0, pushed: 0 };
+  try {
+    const label = `${kind === "morning" ? "Morning" : "Evening"} briefing`;
+    const ringResult = await dispatchBriefingCall(kind, `${result.header}. ${result.text}`, label);
+    ring.dispatched = ringResult.outcomes.filter((entry) => entry.outcome === "ringing").length;
+    if (ring.dispatched > 0) {
+      const pushed = await pushRingingCalls();
+      ring.pushed = pushed.outcomes.filter((entry) => entry.status === "sent").length;
+    }
+  } catch (error) {
+    // A failed ring must not fail a briefing that was already written and delivered.
+    console.warn("[cron/briefing] phone ring skipped", { message: (error as Error).message.slice(0, 200) });
+  }
 
   // Voice is attempted only when a key and a chosen voice are both configured. It is
   // deliberately last and non-fatal: if the text was written, the briefing exists. Audio
@@ -165,6 +186,7 @@ export async function GET(request: NextRequest) {
         model: fish.model,
         audio_base64: spoken.ok ? Buffer.from(spoken.audio).toString("base64") : undefined,
       },
+      ring,
     });
   }
 
@@ -179,5 +201,6 @@ export async function GET(request: NextRequest) {
     delivery: outcome.status,
     detail: outcome.status === "failed" || outcome.status === "skipped" ? outcome.reason : undefined,
     voice,
+    ring,
   });
 }

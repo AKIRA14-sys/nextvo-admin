@@ -50,6 +50,11 @@ export async function middleware(request: NextRequest) {
     return noStore(NextResponse.next());
   }
 
+  // The Android client authenticates with a bearer token, not a cookie session. These
+  // routes verify the token themselves (requireMobileAdmin), so the cookie middleware has
+  // nothing to refresh and should not spend an auth round-trip on every mobile request.
+  if (pathname.startsWith("/api/mobile/")) return noStore(NextResponse.next());
+
   // Public pages and the share landing route need no session. Answering before
   // `getUser()` keeps them fast and avoids establishing cookies on public HTML.
   if (pathname !== "/" && matchesPrefix(pathname, PUBLIC_PATHS)) return noStore(NextResponse.next());

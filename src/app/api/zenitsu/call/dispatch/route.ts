@@ -1,5 +1,6 @@
 import { isDenied, json, requireAdmin } from "@/lib/server/zenitsu/guard";
 import { dispatchPendingEventCalls, recoverStaleWork, sweepMissedCalls } from "@/lib/server/zenitsu/event-calls";
+import { pushRingingCalls } from "@/lib/server/mobile/calls";
 
 /**
  * Drains the event outbox.
@@ -28,11 +29,16 @@ export async function POST() {
     await recoverStaleWork();
 
     const [dispatched, missed] = await Promise.all([dispatchPendingEventCalls(), sweepMissedCalls()]);
+    // Deliver a data push to the owner's registered phones for any call that is ringing
+    // and has not been pushed yet. Optional: with no FCM configuration this is a no-op
+    // and the phone still finds the ring by polling while the app is open.
+    const pushed = await pushRingingCalls().catch(() => null);
     return json({
       dispatched: dispatched.filter((result) => result.outcome === "ringing").length,
       deferred: dispatched.filter((result) => result.outcome === "deferred").length,
       suppressed: dispatched.filter((result) => result.outcome === "suppressed").length,
       missed,
+      pushed: pushed?.outcomes.filter((outcome) => outcome.status === "sent").length ?? 0,
       // Only this admin's own results are returned; the caller is one signed-in owner.
       results: dispatched
         .filter((result) => result.callId !== null)
