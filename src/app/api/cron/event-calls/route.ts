@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { dispatchPendingEventCalls, recoverStaleWork, sweepMissedCalls } from "@/lib/server/zenitsu/event-calls";
+import { pushRingingCalls } from "@/lib/server/mobile/calls";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -52,6 +53,8 @@ export async function GET(request: NextRequest) {
     const recovered = await recoverStaleWork();
     const results = await dispatchPendingEventCalls();
     const missed = await sweepMissedCalls();
+    // Push any ring that dispatch created (a no-op without FCM configuration or devices).
+    const pushed = await pushRingingCalls().catch(() => null);
 
     return json({
       ok: true,
@@ -61,6 +64,7 @@ export async function GET(request: NextRequest) {
       suppressed: results.filter((result) => result.outcome === "suppressed").length,
       failed: results.filter((result) => result.outcome === "failed").length,
       missed,
+      pushed: pushed?.outcomes.filter((outcome) => outcome.status === "sent").length ?? 0,
       recoveredEvents: recovered.recoveredEvents,
       sweptCalls: recovered.sweptCalls,
     });

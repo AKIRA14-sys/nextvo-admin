@@ -193,6 +193,26 @@ export const ZENITSU_ANALYSIS_TASK_BLOCK = [
 /** The composed analysis prompt: shared voice plus the analysis task. */
 export const ZENITSU_ANALYSIS_PROMPT = zenitsuPrompt(ZENITSU_ANALYSIS_TASK_BLOCK);
 
+/**
+ * A call summary task block, for the written recap stored after a call ends.
+ *
+ * A summary is a report of what was said, not a new conversation. It carries the same
+ * voice and the same two integrity rules as every other surface, so a summary can never
+ * claim a figure the call did not read or an action the call did not confirm.
+ */
+export const ZENITSU_SUMMARY_TASK_BLOCK = [
+  "## This task: a call summary",
+  "Write a short recap of a finished voice call between the owner and Zenitsu.",
+  "Return one JSON object with exactly two fields:",
+  '  "summary": two to four plain sentences on what was discussed and what was concluded.',
+  '  "follow_ups": an array of at most five short imperative items — something the owner may want to do next, e.g. "Approve the blender restock".',
+  "Only include a follow-up the transcript actually implies. If there is nothing to follow up, use an empty array.",
+  "Never invent a figure, a decision or an action that is not in the transcript. If the call ended before anything was said, say so in the summary and return an empty follow_ups array.",
+].join("\n");
+
+/** The composed summary prompt: shared voice plus the summary task. */
+export const ZENITSU_SUMMARY_PROMPT = zenitsuPrompt(ZENITSU_SUMMARY_TASK_BLOCK);
+
 /** Task used for a chat turn. Briefings use their own. */
 export const ZENITSU_CHAT_TASK: AiTask = "conversation";
 export const ZENITSU_BRIEFING_TASK: AiTask = "briefing";

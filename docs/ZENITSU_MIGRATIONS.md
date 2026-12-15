@@ -20,20 +20,21 @@ application tests instead, not by these.
 
 ## Apply order
 
-| #   | File                                                      | Stage | Kind                             |
-| --- | --------------------------------------------------------- | ----- | -------------------------------- |
-| 1   | `20261207090000_nextvo_zenitsu_history_memory.sql`        | 1     | additive                         |
-| 2   | `20261207120000_nextvo_bi_revenue_accuracy.sql`           | 2     | additive + one replace           |
-| 3   | `20261207180000_nextvo_zenitsu_execution_audit.sql`       | 3     | additive + one replace           |
-| 4   | `20261207210000_nextvo_zenitsu_notifications.sql`         | 4     | additive                         |
-| 5   | `20261207230000_nextvo_zenitsu_calls.sql`                 | 6     | additive + one amend             |
-| 6   | `20261207233000_nextvo_call_history_security.sql`         | 8     | additive                         |
-| 7   | `20261208090000_nextvo_zenitsu_product_event_calls.sql`   | 10    | additive + one widen             |
-| 8   | `20261209090000_nextvo_publication_capture_fix.sql`       | fix   | replaces trigger + 2 fns; adds 3 |
-| 9   | `20261211100000_nextvo_zenitsu_supplier_intelligence.sql` | 15    | additive                         |
+| #   | File                                                      | Stage | Kind                              |
+| --- | --------------------------------------------------------- | ----- | --------------------------------- |
+| 1   | `20261207090000_nextvo_zenitsu_history_memory.sql`        | 1     | additive                          |
+| 2   | `20261207120000_nextvo_bi_revenue_accuracy.sql`           | 2     | additive + one replace            |
+| 3   | `20261207180000_nextvo_zenitsu_execution_audit.sql`       | 3     | additive + one replace            |
+| 4   | `20261207210000_nextvo_zenitsu_notifications.sql`         | 4     | additive                          |
+| 5   | `20261207230000_nextvo_zenitsu_calls.sql`                 | 6     | additive + one amend              |
+| 6   | `20261207233000_nextvo_call_history_security.sql`         | 8     | additive                          |
+| 7   | `20261208090000_nextvo_zenitsu_product_event_calls.sql`   | 10    | additive + one widen              |
+| 8   | `20261209090000_nextvo_publication_capture_fix.sql`       | fix   | replaces trigger + 2 fns; adds 3  |
+| 9   | `20261211100000_nextvo_zenitsu_supplier_intelligence.sql` | 15    | additive                          |
+| 10  | `20261215100000_nextvo_zenitsu_mobile.sql`                | 16    | additive + two widens + 1 replace |
 
 Everything earlier than these is already in `main` and should already be applied. These
-eight files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
+nine files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
 and each assumes the one before it.
 
 **File 8 fixes file 7 and must be applied after it.** File 7's trigger was
@@ -456,6 +457,61 @@ exercised by `tests/sql/db-supplier-intelligence.test.ts`: apply → roll back �
 
 **Nothing in this file writes to `products`.** Import happens only through the review
 queue and the existing product editor, on the owner's decision.
+
+---
+
+---
+
+## Stage 16 — `20261215100000_nextvo_zenitsu_mobile.sql`
+
+The backend additions the Android app (separate repository: `AKIRA14-sys/zenitsu-android-`)
+calls. Additive and non-destructive: nothing is dropped or deleted, and no existing policy
+is weakened.
+
+| Object                                                    | Kind      | Holds                                                                                                                                                                                                                                        |
+| --------------------------------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nextvo_push_devices`                                     | new table | One FCM token per installation, owned by `admin_id`, with `active`/`revoked_at`/`last_error`. No client write grant: registered and revoked only through the two definer functions below.                                                    |
+| `nextvo_call_events`                                      | new table | Append-only call lifecycle log (`created`, `status_changed`, `push_sent`, `push_skipped`, `push_failed`, `summary_saved`), written by a trigger on `nextvo_call_sessions` and by the service role for push outcomes. Read-only to the owner. |
+| `nextvo_call_summaries`                                   | new table | One summary + up to ten follow-ups per finished call, keyed uniquely by `session_id`. Read-only to the owner; written only through `nextvo_call_summary_save`.                                                                               |
+| `nextvo_call_start_mobile(uuid)`                          | function  | Starts an outgoing call with `transport = 'mobile'`, `direction = 'outgoing'`. Same one-live-call rule as `nextvo_call_start`.                                                                                                               |
+| `nextvo_call_summary_save(uuid, text, jsonb, text, text)` | function  | Saves a summary for a finished call the caller owns; refuses a live call; idempotent (a second save returns the first row).                                                                                                                  |
+| `nextvo_push_device_register(text, text, text, text)`     | function  | Validates and upserts this admin's FCM token. A repeat registration of the same token updates the same row.                                                                                                                                  |
+| `nextvo_push_device_revoke(text)`                         | function  | Marks this admin's token inactive. Another admin's token is untouched and returns `false`.                                                                                                                                                   |
+| `nextvo_dispatch_briefing_call(text, text, text)`         | function  | Service-role only. Turns an _already allowed_ morning/evening briefing into a ringing incoming call for each admin with an active device, honouring `event_calls_enabled`, the daily ceiling and one-ring-at-a-time.                         |
+| `nextvo_call_history_mobile(text, integer, integer)`      | function  | Paged history with `direction`, `transport`, `ring_reason` and the stored summary; scoped to `auth.uid()`.                                                                                                                                   |
+| `nextvo_call_detail(uuid)`                                | function  | One call as jsonb: session, full transcript, summary. `null` when the call is not the caller's.                                                                                                                                              |
+| `nextvo_record_call_event()` + trigger                    | trigger   | Records `created` and status transitions into `nextvo_call_events`. Never changes the session row and never raises.                                                                                                                          |
+
+Two checks are widened, each a superset of the previous set:
+
+- `nextvo_call_sessions.transport` accepts `'mobile'` as well as `'browser'`.
+- `nextvo_call_turns.origin` accepts `'device'` as well as `'browser'`, `'server'` and `'typed'`.
+
+`nextvo_call_add_turn` is replaced to accept `'device'` from a signed-in admin (the phone's
+own speech recogniser — the same unverified trust level as `'browser'`). `'server'` remains
+exclusive to the service role.
+
+The requested "call settings" surface is **not** a new table: it reuses
+`nextvo_zenitsu_call_preferences` (incoming calls, ring length, daily cap),
+`nextvo_notification_rules` (`morning_briefing`/`evening_briefing` enabled + quiet hours)
+and the existing `zenitsu` row in `nextvo_store_settings` (voice id, address). The app's
+Settings screen edits those through `/api/mobile/settings`.
+
+**What this deliberately does not create:** a second `nextvo_call_sessions` table, a second
+preferences store, a parallel briefing scheduler, or any server-side speech-to-text. The
+existing `nextvo_call_*` tables are reused as they are.
+
+**Rollback.** `supabase/migrations/down/20261215100000_nextvo_zenitsu_mobile.down.sql`
+drops exactly the objects above and restores the two checks and `nextvo_call_add_turn` to
+their previous definitions. It is exercised by `tests/sql/db-mobile.test.ts`: apply →
+roll back → assert gone → re-apply.
+
+**New environment variables (all optional; absent features fail closed):**
+
+| Variable                                                               | Used by                             | If unset                                                                |
+| ---------------------------------------------------------------------- | ----------------------------------- | ----------------------------------------------------------------------- |
+| `FIREBASE_SERVICE_ACCOUNT_JSON`                                        | `src/lib/server/mobile/fcm.ts`      | No ring push is sent; the app still finds a ring by polling while open. |
+| `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` | same (alternative to the JSON blob) | as above                                                                |
 
 ---
 
