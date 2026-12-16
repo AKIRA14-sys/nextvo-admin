@@ -274,14 +274,17 @@ or relayed through Supabase Realtime. Text-to-speech is the existing Fish Audio 
 
 ### 9.3 Devices and push
 
-| Route                 | Method | Purpose                                                                                                                                            |
-| --------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/api/mobile/devices` | GET    | This admin's registered push devices (no token is ever echoed).                                                                                    |
-| `/api/mobile/devices` | POST   | `{ token, device_name?, app_version?, platform?: "android" }` → registers/refreshes this installation's FCM token (`nextvo_push_device_register`). |
-| `/api/mobile/devices` | DELETE | `{ token }` → revokes it (`nextvo_push_device_revoke`).                                                                                            |
+| Route                           | Method | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/api/mobile/devices`           | GET    | This admin's registered push devices (no token is ever echoed).                                                                                                                                                                                                                                                                                                                                                             |
+| `/api/mobile/devices`           | POST   | `{ token, device_name?, app_version?, platform?: "android" }` → registers/refreshes this installation's FCM token (`nextvo_push_device_register`).                                                                                                                                                                                                                                                                          |
+| `/api/mobile/devices`           | DELETE | `{ token }` → revokes it (`nextvo_push_device_revoke`).                                                                                                                                                                                                                                                                                                                                                                     |
+| `/api/mobile/devices/test-push` | POST   | Sends the harmless `{ type: "test", title: "Zenitsu Connection Test", message: "Firebase push notifications are working!" }` data message to **this admin's own** active devices. The request body is ignored (never a token source): 200 with `sent`/`invalidTokens`/`failed` counts, 409 with no active device, 502 when FCM rejects everything, 503 when FCM is unconfigured. No call session, no dispatcher, no outbox. |
 
 Only devices with `admin_id = auth.uid()` can be registered or revoked, and the server pushes
-a ring **only** to `admin_id = session.admin_id`. A token is never logged or returned.
+a ring **only** to `admin_id = session.admin_id`. A token is never logged or returned. The
+test push follows the same scoping: its tokens are read through the caller's RLS-filtered
+session, so one admin can never aim it at another admin's device.
 
 **Push delivery:** `src/lib/server/mobile/fcm.ts` sends FCM HTTP v1 **data-only** messages
 (`android.priority = HIGH`, TTL bounded to the ring expiry) — no dependency beyond
