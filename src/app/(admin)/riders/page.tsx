@@ -19,20 +19,9 @@ import { safeError } from "@/lib/format";
  * stays on orders.payment_status — the two vocabularies never mix.
  */
 
-// Module-local on purpose: Next.js page files reject extra `export` fields.
-const DELIVERY_STATUSES = [
-  "awaiting_assignment",
-  "assigned",
-  "accepted",
-  "picked_up",
-  "in_transit",
-  "delivered",
-  "failed",
-  "returned",
-] as const;
-type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
-
-const STATUS_LABELS: Record<DeliveryStatus, string> = {
+// Module-local on purpose: Next.js page files reject extra `export` fields. The
+// label map doubles as the closed status vocabulary (its keys are the eight values).
+const STATUS_LABELS = {
   awaiting_assignment: "Awaiting assignment",
   assigned: "Assigned",
   accepted: "Accepted",
@@ -41,7 +30,8 @@ const STATUS_LABELS: Record<DeliveryStatus, string> = {
   delivered: "Delivered",
   failed: "Failed",
   returned: "Returned",
-};
+} as const;
+type DeliveryStatus = keyof typeof STATUS_LABELS;
 
 type Rider = {
   id: string;
