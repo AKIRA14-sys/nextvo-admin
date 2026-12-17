@@ -1,5 +1,6 @@
 import {
   BarChart3,
+  Bike,
   Bot,
   Boxes,
   CircleDollarSign,
@@ -53,6 +54,7 @@ export const adminNav: readonly AdminNavItem[] = [
   { label: "Orders", href: "/orders", icon: ClipboardList, group: "OPERATIONS" },
   { label: "Payments", href: "/payments", icon: CreditCard, group: "OPERATIONS" },
   { label: "Customers", href: "/customers", icon: Users, group: "OPERATIONS" },
+  { label: "Riders", href: "/riders", icon: Bike, group: "OPERATIONS" },
   // INSIGHTS
   { label: "Profit Calculator", href: "/profit", icon: CircleDollarSign, group: "INSIGHTS" },
   { label: "Margin Watch", href: "/margin", icon: TrendingDown, group: "INSIGHTS" },
