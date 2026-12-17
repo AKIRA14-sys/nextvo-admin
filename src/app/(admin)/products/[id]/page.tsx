@@ -8,13 +8,17 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  Copy,
   Crop,
+  Download,
   ExternalLink,
   ImagePlus,
   Link2,
   LoaderCircle,
   PackagePlus,
   Plus,
+  Printer,
+  QrCode,
   Sparkles,
   Save,
   Trash2,
@@ -39,6 +43,7 @@ import {
   PRODUCT_CARD_IMAGE_SUFFIX,
 } from "@/lib/product-image-processing";
 import { formatMoney, safeError, slugify } from "@/lib/format";
+import { buildProductQr, downloadQrDataUrl, printQrDataUrl, type ProductQr } from "@/lib/qr";
 import { normalizeFeatures, templateForSubcategory } from "@/lib/product-specifications";
 import {
   GUIDE_LABELS,
@@ -285,6 +290,13 @@ export default function ProductEditorPage() {
   const [privateSchemaError, setPrivateSchemaError] = useState("");
   const [categories, setCategories] = useState<Category[]>([]);
   const [photos, setPhotos] = useState<Photo[]>([]);
+  /**
+   * The two permanent QR codes (identity + payment). Built from the canonical URLs
+   * only — deterministic, never per-buyer, never carrying an amount — and only once the
+   * product exists, so a code is never printed for a page that is not saved yet.
+   */
+  const [productQr, setProductQr] = useState<ProductQr | null>(null);
+  const [productQrNotice, setProductQrNotice] = useState<string | null>(null);
   const [fileInputKey, setFileInputKey] = useState(0);
   const [cropPhotoId, setCropPhotoId] = useState<string | null>(null);
   const [backgroundEditorPhotoId, setBackgroundEditorPhotoId] = useState<string | null>(null);
@@ -310,6 +322,45 @@ export default function ProductEditorPage() {
   const [variantList, setVariantList] = useState<Variant[]>([]);
   const [urlInput, setUrlInput] = useState("");
   const [form, setForm] = useState<ProductForm>(initialForm);
+  const qrSlug = useMemo(() => (isNew ? "" : slugify(form.slug || form.name)), [isNew, form.slug, form.name]);
+  useEffect(() => {
+    let cancelled = false;
+    if (isNew) {
+      setProductQr(null);
+      setProductQrNotice("Save the product first — its QR codes are generated from the saved slug.");
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (!STOREFRONT_URL) {
+      setProductQr(null);
+      setProductQrNotice("Set NEXT_PUBLIC_STOREFRONT_URL to generate QR codes.");
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (!qrSlug) {
+      setProductQr(null);
+      setProductQrNotice("Give the product a name or slug to generate its QR codes.");
+      return () => {
+        cancelled = true;
+      };
+    }
+    buildProductQr(STOREFRONT_URL, qrSlug)
+      .then((value) => {
+        if (cancelled) return;
+        setProductQr(value);
+        setProductQrNotice(null);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setProductQr(null);
+        setProductQrNotice(safeError(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isNew, qrSlug]);
   const [originalSourceData, setOriginalSourceData] = useState<Record<string, unknown>>({});
   const [originalSearchTerms, setOriginalSearchTerms] = useState<string[]>([]);
   const [originalAttributes, setOriginalAttributes] = useState<Record<string, unknown>>({});
@@ -3332,6 +3383,94 @@ export default function ProductEditorPage() {
                   </span>
                 </div>
               </div>
+            </section>
+            <section className="card">
+              <div className="section-title">
+                <h2>
+                  <QrCode size={16} style={{ verticalAlign: "middle", marginRight: 6 }} />
+                  QR codes
+                </h2>
+              </div>
+              {productQrNotice && <div className="notice">{productQrNotice}</div>}
+              {productQr && (
+                <div style={{ display: "grid", gap: 12 }}>
+                  <div className="helper">
+                    Permanent codes: the same QR for every customer. Neither code embeds a price or a transaction
+                    reference — the storefront resolves both when scanned.
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
+                      gap: 16,
+                    }}
+                  >
+                    {[
+                      {
+                        key: "identity" as const,
+                        title: "Product identity",
+                        note: "Opens the product page",
+                        url: productQr.identityUrl,
+                        dataUrl: productQr.identityQr,
+                        file: `product-${qrSlug}-identity.png`,
+                      },
+                      {
+                        key: "payment" as const,
+                        title: "Payment",
+                        note: "Opens checkout for this product",
+                        url: productQr.paymentUrl,
+                        dataUrl: productQr.paymentQr,
+                        file: `product-${qrSlug}-payment.png`,
+                      },
+                    ].map((entry) => (
+                      <div
+                        key={entry.key}
+                        style={{ textAlign: "center", display: "grid", gap: 6, justifyItems: "center" }}
+                      >
+                        <img
+                          src={entry.dataUrl}
+                          alt={`${entry.title} QR code`}
+                          width={168}
+                          height={168}
+                          style={{
+                            borderRadius: 8,
+                            border: "1px solid var(--line, rgba(127,127,127,0.35))",
+                            background: "#fff",
+                          }}
+                        />
+                        <b style={{ fontSize: 13 }}>{entry.title}</b>
+                        <span className="helper" style={{ fontSize: 11 }}>
+                          {entry.note}
+                        </span>
+                        <span style={{ fontSize: 11, overflowWrap: "anywhere", opacity: 0.75 }}>{entry.url}</span>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>
+                          <button
+                            type="button"
+                            className="button ghost"
+                            onClick={() => void navigator.clipboard?.writeText(entry.url)}
+                          >
+                            <Copy size={13} /> Copy
+                          </button>
+                          <button
+                            type="button"
+                            className="button ghost"
+                            onClick={() => downloadQrDataUrl(entry.dataUrl, entry.file)}
+                          >
+                            <Download size={13} /> Download
+                          </button>
+                          <button
+                            type="button"
+                            className="button ghost"
+                            onClick={() => printQrDataUrl(entry.dataUrl, entry.url)}
+                          >
+                            <Printer size={13} /> Print
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </section>
             <div className="actions" style={{ flexDirection: "column", alignItems: "stretch" }}>
               <button className="button" type="submit" disabled={saving || processingImages || !SUPABASE_CONFIGURED}>
