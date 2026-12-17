@@ -19,7 +19,8 @@ import { safeError } from "@/lib/format";
  * stays on orders.payment_status — the two vocabularies never mix.
  */
 
-export const DELIVERY_STATUSES = [
+// Module-local on purpose: Next.js page files reject extra `export` fields.
+const DELIVERY_STATUSES = [
   "awaiting_assignment",
   "assigned",
   "accepted",
@@ -29,7 +30,7 @@ export const DELIVERY_STATUSES = [
   "failed",
   "returned",
 ] as const;
-export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
+type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
 
 const STATUS_LABELS: Record<DeliveryStatus, string> = {
   awaiting_assignment: "Awaiting assignment",
