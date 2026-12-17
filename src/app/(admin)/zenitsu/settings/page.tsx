@@ -6,6 +6,7 @@ import { Bot, Info, RotateCcw, Save, ShieldAlert, Volume2 } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { safeError } from "@/lib/format";
+import { sameChoice, type ModelChoice, type ModelPanel } from "@/lib/ai-model-panel";
 import {
   DEFAULT_ZENITSU_SETTINGS,
   ZENITSU_SETTINGS_KEY,
@@ -69,6 +70,80 @@ export default function ZenitsuSettingsPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // ----------------------------------------------------------------------------------
+  // Model & provider panel (G4). Separate from the settings form above: testing or
+  // switching a model must never require saving instructions first, and the panel's
+  // writes go to their own settings row so the two can never wipe each other.
+  // ----------------------------------------------------------------------------------
+  const [panel, setPanel] = useState<ModelPanel | null>(null);
+  const [panelLoading, setPanelLoading] = useState(true);
+  const [modelBusy, setModelBusy] = useState(false);
+  const [modelError, setModelError] = useState<string | null>(null);
+  const [modelNotice, setModelNotice] = useState<string | null>(null);
+
+  const loadPanel = useCallback(async () => {
+    if (!SUPABASE_CONFIGURED) {
+      setPanelLoading(false);
+      return;
+    }
+    setPanelLoading(true);
+    try {
+      const response = await fetch("/api/ai/models", { headers: { Accept: "application/json" } });
+      const data = (await response.json().catch(() => null)) as ModelPanel | null;
+      if (!response.ok || !data || !Array.isArray(data.rows)) {
+        setModelError(
+          data && "error" in data
+            ? String((data as { error: string }).error)
+            : `Panel could not load (${response.status}).`,
+        );
+      } else {
+        setPanel(data);
+      }
+    } catch (caught) {
+      setModelError(`Model panel could not be loaded: ${safeError(caught)}`);
+    } finally {
+      setPanelLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPanel();
+  }, [loadPanel]);
+
+  async function runModelAction(action: "test" | "save" | "revert", choice?: ModelChoice & { label?: string }) {
+    setModelError(null);
+    setModelNotice(null);
+    setModelBusy(true);
+    try {
+      const response = await fetch("/api/ai/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, provider: choice?.provider, id: choice?.id }),
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        saved?: boolean;
+        error?: string;
+        latencyMs?: number;
+        tested?: { id: string };
+      };
+      if (!response.ok || data.ok !== true) {
+        setModelError(data.error ?? `The model request failed (HTTP ${response.status}).`);
+      } else if (action === "test") {
+        setModelNotice(
+          `Test passed in ${data.latencyMs ?? "?"} ms — ${choice?.label ?? data.tested?.id ?? "model"} answered. Nothing was saved.`,
+        );
+      } else {
+        setModelNotice(`Verified and saved. Zenitsu will try ${data.tested?.id ?? "the model"} first from now on.`);
+      }
+      await loadPanel();
+    } catch (caught) {
+      setModelError(`Model request failed: ${safeError(caught)}`);
+    } finally {
+      setModelBusy(false);
+    }
+  }
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -340,6 +415,82 @@ export default function ZenitsuSettingsPage() {
           </button>
         </div>
       </form>
+
+      <section className="card" style={{ marginTop: 16, display: "grid", gap: 10 }}>
+        <div className="section-title" style={{ justifyContent: "space-between" }}>
+          <h2 style={{ fontSize: 16 }}>Model &amp; provider</h2>
+          {panel?.lastKnownGood && panel.preferred && !sameChoice(panel.preferred, panel.lastKnownGood) && (
+            <button
+              className="button small ghost"
+              type="button"
+              disabled={modelBusy}
+              onClick={() => void runModelAction("revert")}
+            >
+              <RotateCcw size={13} /> Revert to last known good
+            </button>
+          )}
+        </div>
+        <p className="helper">
+          Free models only — a paid model stays locked unless NEXTVO_AI_ALLOW_PAID is exactly &quot;true&quot;. Every
+          Test sends one real completion to exactly that model (no fallback substitution) and only a passing Test &amp;
+          use is saved. API keys are never shown here.
+        </p>
+        {modelError && (
+          <div className="notice" role="alert">
+            {modelError}
+          </div>
+        )}
+        {!modelError && modelNotice && <div className="notice">{modelNotice}</div>}
+        {panelLoading ? (
+          <div className="loading-skeleton" style={{ height: 120 }} />
+        ) : panel ? (
+          <div style={{ display: "grid", gap: 8 }}>
+            {panel.rows.map((row) => (
+              <div
+                key={`${row.provider}:${row.id}`}
+                style={{ border: "1px solid var(--border, #ddd)", borderRadius: 10, padding: "10px 12px" }}
+              >
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <b>{row.label}</b>
+                  <span className={`tag ${row.cost === "free" ? "green" : "amber"}`}>{row.cost}</span>
+                  <span className="helper">{row.provider}</span>
+                  {row.preferred && <span className="tag">Preferred</span>}
+                  {row.lastKnownGood && !row.preferred && <span className="tag">Last known good</span>}
+                </div>
+                <div className="helper" style={{ marginTop: 4 }}>
+                  {row.selectable
+                    ? row.providerConfigured
+                      ? "API key configured · eligible for this deployment."
+                      : "Ready (uses the gateway's fallback chain for this provider)."
+                    : row.unavailableReason}
+                </div>
+                {row.selectable && (
+                  <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                    <button
+                      className="button small ghost"
+                      type="button"
+                      disabled={modelBusy}
+                      onClick={() => void runModelAction("test", row)}
+                    >
+                      Test
+                    </button>
+                    <button
+                      className="button small"
+                      type="button"
+                      disabled={modelBusy}
+                      onClick={() => void runModelAction("save", row)}
+                    >
+                      {modelBusy ? "Working…" : row.preferred ? "Re-test & keep" : "Test & use"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="helper">The model panel could not be loaded. Fix the error above and reopen this page.</p>
+        )}
+      </section>
     </>
   );
 }

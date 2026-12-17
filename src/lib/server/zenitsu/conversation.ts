@@ -439,6 +439,9 @@ export async function converse(options: ConversationOptions): Promise<Conversati
       // Bounded by parseZenitsuSettings: a stored 40 arrives here as 1.
       temperature: settings.temperature,
       maxTokens: settings.maxReplyTokens,
+      // Owner's panel preference (merged in by loadZenitsuSettings). The gateway only
+      // honours it when the model is eligible; otherwise the free chain runs as before.
+      forceModel: settings.modelChoice ?? undefined,
     };
 
     // Streaming only when the caller asked for it: every other surface (briefings,
