@@ -2,6 +2,7 @@ import {
   BarChart3,
   Bike,
   Bot,
+  BookOpen,
   Boxes,
   BrainCircuit,
   CircleDollarSign,
@@ -74,6 +75,7 @@ export const adminNav: readonly AdminNavItem[] = [
   { label: "Zenitsu Suppliers", href: "/zenitsu/suppliers", icon: Globe, group: "ASSISTANT" },
   { label: "Zenitsu Settings", href: "/zenitsu/settings", icon: SlidersHorizontal, group: "ASSISTANT" },
   { label: "AI Management", href: "/ai-management", icon: BrainCircuit, group: "ASSISTANT" },
+  { label: "Zenitsu Knowledge", href: "/zenitsu/knowledge", icon: BookOpen, group: "ASSISTANT" },
   { label: "Approvals", href: "/approvals", icon: ClipboardCheck, group: "ASSISTANT" },
 ];
 

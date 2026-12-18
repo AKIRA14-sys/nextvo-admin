@@ -5,6 +5,7 @@ import { ZENITSU_CHAT_TASK, ZENITSU_SYSTEM_PROMPT } from "./agent";
 import { addressRule, DEFAULT_ZENITSU_SETTINGS, instructionsBlock, type ZenitsuSettings } from "@/lib/zenitsu-settings";
 import { describeTools, runTool, TOOL_DEFINITIONS, type ToolCall, type ToolName, type ToolResult } from "./tools";
 import { clockPromptBlock } from "./clock";
+import { knowledgePromptBlock } from "./knowledge";
 
 /**
  * The Zenitsu conversation loop.
@@ -479,6 +480,12 @@ export async function converse(options: ConversationOptions): Promise<Conversati
   }
 
   if (options.memoryBlock?.trim()) systemParts.push(options.memoryBlock.trim());
+
+  // Owner-approved knowledge and Teach-Zenitsu examples, retrieved read-only for
+  // THIS message (approved rows only, capped and truncated). Failure degrades to
+  // nothing — a knowledge read never fails the turn.
+  const knowledgeBlock = await knowledgePromptBlock(options.supabase, options.message);
+  if (knowledgeBlock) systemParts.push(knowledgeBlock);
 
   const messages: AiMessage[] = [{ role: "system", content: systemParts.join("\n\n") }];
 

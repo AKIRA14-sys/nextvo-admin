@@ -31,10 +31,11 @@ application tests instead, not by these.
 | 7   | `20261208090000_nextvo_zenitsu_product_event_calls.sql`   | 10    | additive + one widen              |
 | 8   | `20261209090000_nextvo_publication_capture_fix.sql`       | fix   | replaces trigger + 2 fns; adds 3  |
 | 9   | `20261211100000_nextvo_zenitsu_supplier_intelligence.sql` | 15    | additive                          |
-| 10  | `20261215100000_nextvo_zenitsu_mobile.sql`                | 16    | additive + two widens + 1 replace |
+| 10  | `20261211140000_nextvo_zenitsu_knowledge.sql`             | 17    | additive                          |
+| 11  | `20261215100000_nextvo_zenitsu_mobile.sql`                | 16    | additive + two widens + 1 replace |
 
 Everything earlier than these is already in `main` and should already be applied. These
-nine files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
+ten files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
 and each assumes the one before it.
 
 **File 8 fixes file 7 and must be applied after it.** File 7's trigger was
@@ -527,6 +528,58 @@ that changes what "verified_at" means. If refunds should report the day the mone
 arrived, the change is a widened constraint such as
 `status in ('verified','refunded') = (verified_at is not null)` plus a `refunded_at`
 column, and it should be reviewed rather than slipped in.
+
+---
+
+## Stage 17 — `20261211140000_nextvo_zenitsu_knowledge.sql`
+
+Adds the knowledge layer for the training/knowledge work: four tables, all additive,
+all admin-gated.
+
+### Tables
+
+- `nextvo_zenitsu_knowledge` — Knowledge Base entries (10 categories, statuses
+  `draft → pending_approval → approved → archived`), with `created_by`/`updated_by`.
+- `nextvo_zenitsu_knowledge_revisions` — one row per edit (title, content, status at
+  the time), cascade-deleted with the entry.
+- `nextvo_zenitsu_teach_examples` — "Teach Zenitsu" examples: question, preferred
+  answer, explanation, category, same status workflow.
+- `nextvo_zenitsu_instruction_versions` — draft/published/archived history for the
+  system instructions. The live value stays in `nextvo_store_settings` (the zenitsu
+  key); this table is the history beside it, written in the same publish flow.
+
+### Retrieval note
+
+No vector or embedding extension exists in this schema (no `create extension` in any
+migration), so conversation retrieval is structured SQL search over **approved rows
+only** — ILIKE on sanitised tokens, capped, rendered with truncation. No new paid
+dependency is introduced.
+
+### RLS
+
+`enable row level security` on all four tables, every policy gated by
+`public.nextvo_is_admin()`, `revoke all … from anon`. AI reads happen server-side
+through the existing service-role client (never given to a browser).
+
+### Sibling file (not Zenitsu-named, same work)
+
+`20261211130000_nextvo_ai_usage_observability.sql` adds observability columns to
+`nextvo_ai_usage` (turn id, requested model, attempt index, fallback flag) for the
+usage analytics. The sink degrades to the base columns until it is applied, and the
+analytics API reports `fallback_available: false` rather than inventing a zero.
+
+### Verification
+
+- `tests/zenitsu-knowledge.test.ts` — approval state machine, approved-only
+  retrieval, instruction empty/oversized guards, rollback audit, route gating.
+- `tests/ai-usage-analytics.test.ts` — aggregation, honest degradation, caps.
+- `tests/integration.test.ts` — this document lists every file; nothing is
+  destructive; no policy widens access.
+
+### Rollback
+
+None shipped, by design: the tables are new and nothing existing is altered. If the
+work is withdrawn before applying, simply do not apply this file.
 
 ---
 

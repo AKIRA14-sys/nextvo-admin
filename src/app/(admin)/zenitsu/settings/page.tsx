@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import Image from "next/image";
 import { Bot, Info, RotateCcw, Save, ShieldAlert, Volume2 } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
@@ -40,6 +40,9 @@ const { maxInstructionsChars, minTemperature, maxTemperature, minTokens, maxToke
 
 export default function ZenitsuSettingsPage() {
   const [form, setForm] = useState<ZenitsuSettings>(DEFAULT_ZENITSU_SETTINGS);
+  // The instructions as last loaded from the database, so a save can tell whether the
+  // owner actually changed them (and therefore whether a version row is warranted).
+  const savedInstructionsRef = useRef<string>("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -59,7 +62,11 @@ export default function ZenitsuSettingsPage() {
         .eq("key", ZENITSU_SETTINGS_KEY)
         .maybeSingle();
       if (readError) setError(`Settings could not be read: ${safeError(readError)}`);
-      else setForm(parseZenitsuSettings((data as { value?: unknown } | null)?.value));
+      else {
+        const parsed = parseZenitsuSettings((data as { value?: unknown } | null)?.value);
+        setForm(parsed);
+        savedInstructionsRef.current = parsed.instructions;
+      }
     } catch (caught) {
       setError(`Settings could not be read: ${safeError(caught)}`);
     } finally {
@@ -186,8 +193,32 @@ export default function ZenitsuSettingsPage() {
           },
           updated_at: new Date().toISOString(),
         });
-      if (saveError) setError(`Settings were not saved: ${safeError(saveError)}`);
-      else setSuccess("Saved. The next message Zenitsu answers will use these settings.");
+      if (saveError) {
+        setError(`Settings were not saved: ${safeError(saveError)}`);
+      } else {
+        // Version history for the live instructions: only when the text actually
+        // changed. Best-effort beside an already-successful save — a history failure
+        // is reported, never hidden, and never rolls back the settings themselves.
+        const nextInstructions = form.instructions.trim();
+        let historyNote = "";
+        if (nextInstructions !== savedInstructionsRef.current) {
+          const client = getSupabaseBrowserClient();
+          await client
+            .from("nextvo_zenitsu_instruction_versions")
+            .update({ status: "archived" })
+            .eq("status", "published");
+          const { error: historyError } = await client.from("nextvo_zenitsu_instruction_versions").insert({
+            content: nextInstructions,
+            status: "published",
+            published_at: new Date().toISOString(),
+          });
+          if (historyError) {
+            historyNote = ` The instruction version history could not be updated (${safeError(historyError)}).`;
+          }
+          savedInstructionsRef.current = nextInstructions;
+        }
+        setSuccess(`Saved. The next message Zenitsu answers will use these settings.${historyNote}`);
+      }
     } catch (caught) {
       setError(`Settings could not be saved: ${safeError(caught)}`);
     } finally {
