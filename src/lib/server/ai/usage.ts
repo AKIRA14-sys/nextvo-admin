@@ -28,6 +28,14 @@ export type UsageRecord = {
   status?: number;
   /** ISO timestamp of when the attempt finished. */
   at: string;
+  /** Groups every attempt of one generate/stream call (observability migration). */
+  turnId?: string;
+  requestedProvider?: ProviderId;
+  requestedModel?: string;
+  /** 1-based position of this attempt inside the turn's chain. */
+  attemptIndex?: number;
+  /** True when an earlier attempt in this turn had already failed. */
+  fallbackUsed?: boolean;
 };
 
 export type UsageSink = {
@@ -217,7 +225,7 @@ export function supabaseSink(supabase: {
     },
     async record(entry) {
       try {
-        const { error } = await supabase.from("nextvo_ai_usage").insert({
+        const base = {
           agent: entry.agent,
           task: entry.task,
           provider: entry.provider,
@@ -228,7 +236,26 @@ export function supabaseSink(supabase: {
           status: entry.status ?? null,
           latency_ms: entry.latencyMs,
           created_at: entry.at,
+        };
+        // Observability columns arrive with a migration file. Until it is applied the
+        // base insert still succeeds, so logging never stops and the analytics API
+        // reports fallback_available=false instead of a fabricated zero.
+        let { error } = await supabase.from("nextvo_ai_usage").insert({
+          ...base,
+          turn_id: entry.turnId ?? null,
+          requested_provider: entry.requestedProvider ?? null,
+          requested_model: entry.requestedModel ?? null,
+          attempt_index: entry.attemptIndex ?? null,
+          fallback_used: entry.fallbackUsed ?? null,
         });
+        if (
+          error &&
+          /column|schema|does not exist|fallback_used|turn_id/i.test(
+            String((error as { message?: string }).message ?? ""),
+          )
+        ) {
+          ({ error } = await supabase.from("nextvo_ai_usage").insert(base));
+        }
         if (error) throw error;
         if (entry.ok) local[entry.task] = (local[entry.task] ?? 0) + 1;
       } catch (error) {

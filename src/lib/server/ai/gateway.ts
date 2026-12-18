@@ -168,6 +168,8 @@ export async function generate(request: AiRequest, options: GatewayOptions = {})
   }
 
   const attempts: AiAttempt[] = [];
+  // One id per generate/stream call: groups this turn's attempts in the usage log.
+  const turnId = crypto.randomUUID();
   const maxTokens = request.maxTokens ?? DEFAULT_MAX_TOKENS[request.task];
   const temperature = request.temperature ?? 0;
   const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -205,6 +207,11 @@ export async function generate(request: AiRequest, options: GatewayOptions = {})
         failure: attempt.failure,
         status: attempt.status,
         at: now().toISOString(),
+        turnId,
+        requestedProvider: requestedChoice?.provider,
+        requestedModel: requestedChoice?.id,
+        attemptIndex: attempts.length,
+        fallbackUsed: attempts.length > 1,
       });
 
       if (result.ok) {
@@ -329,6 +336,8 @@ export async function generateStream(
   }
 
   const attempts: AiAttempt[] = [];
+  // One id per generate/stream call: groups this turn's attempts in the usage log.
+  const turnId = crypto.randomUUID();
   const maxTokens = request.maxTokens ?? DEFAULT_MAX_TOKENS[request.task];
   const temperature = request.temperature ?? 0;
   const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -389,6 +398,11 @@ export async function generateStream(
         failure: attempt.failure,
         status: attempt.status,
         at: now().toISOString(),
+        turnId,
+        requestedProvider: requestedChoice?.provider,
+        requestedModel: requestedChoice?.id,
+        attemptIndex: attempts.length,
+        fallbackUsed: attempts.length > 1,
       });
 
       if (result.ok) {
