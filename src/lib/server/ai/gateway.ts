@@ -1,4 +1,5 @@
 import { candidatesFor, paidModelsAllowed } from "./registry";
+import { preferModel } from "@/lib/ai-model-panel";
 import { checkBudget, DEFAULT_BUDGETS, nullSink, type BudgetConfig, type UsageSink } from "./usage";
 import type {
   AiAttempt,
@@ -116,11 +117,16 @@ export async function generate(request: AiRequest, options: GatewayOptions = {})
   // 2. Eligibility. `availableProviders` is injected rather than read from the environment
   //    directly inside the registry, so a test can present a provider that does not exist.
   const available = availableProviders(env);
-  const candidates = candidatesFor(request.task, {
-    providerAvailable: (provider) => available.includes(provider),
-    allowPaid: paidModelsAllowed(env),
-    task: request.task,
-  });
+  // The owner's panel preference moves to the front of the *eligible* chain; it never
+  // widens it (see preferModel — an ineligible preference is an honest no-op).
+  const candidates = preferModel(
+    candidatesFor(request.task, {
+      providerAvailable: (provider) => available.includes(provider),
+      allowPaid: paidModelsAllowed(env),
+      task: request.task,
+    }),
+    request.forceModel ?? null,
+  );
 
   if (candidates.length === 0) {
     return {
@@ -244,11 +250,16 @@ export async function generateStream(
   }
 
   const available = availableProviders(env);
-  const candidates = candidatesFor(request.task, {
-    providerAvailable: (provider) => available.includes(provider),
-    allowPaid: paidModelsAllowed(env),
-    task: request.task,
-  });
+  // The owner's panel preference moves to the front of the *eligible* chain; it never
+  // widens it (see preferModel — an ineligible preference is an honest no-op).
+  const candidates = preferModel(
+    candidatesFor(request.task, {
+      providerAvailable: (provider) => available.includes(provider),
+      allowPaid: paidModelsAllowed(env),
+      task: request.task,
+    }),
+    request.forceModel ?? null,
+  );
 
   if (candidates.length === 0) {
     return {

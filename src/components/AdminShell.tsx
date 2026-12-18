@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { Bell, ChevronLeft, ChevronRight, LogOut, Menu, X, type LucideIcon } from "lucide-react";
+import { ChevronLeft, ChevronRight, LogOut, Menu, X, type LucideIcon } from "lucide-react";
+import NotificationBell from "@/components/NotificationBell";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { PwaClient } from "@/components/PwaClient";
 import { ADMIN_NAV_GROUPS, adminNav, bottomNav, navActiveHref, navCurrent } from "@/lib/admin-nav";
@@ -125,9 +126,7 @@ export function AdminShell({ children, email }: { children: React.ReactNode; ema
             <span className="connection">
               <i className="status-dot" /> Secure admin session
             </span>
-            <button className="icon-button" title="Notifications are not enabled in this version">
-              <Bell size={18} />
-            </button>
+            <NotificationBell />
             <div className="avatar" title={email}>
               {(email[0] || "A").toUpperCase()}
             </div>
@@ -141,9 +140,7 @@ export function AdminShell({ children, email }: { children: React.ReactNode; ema
             <Brand />
           </div>
           <div className="mobile-actions">
-            <button className="icon-button" title="Notifications are not enabled in this version">
-              <Bell size={18} />
-            </button>
+            <NotificationBell />
             <div className="avatar" style={{ width: 31, height: 31 }}>
               {(email[0] || "A").toUpperCase()}
             </div>

@@ -477,7 +477,7 @@ export default function ImportPage() {
                               placeItems: "center",
                               padding: 6,
                               color: "#93a0b6",
-                              fontSize: 9,
+                              fontSize: 10,
                               textAlign: "center",
                             }}
                           >
@@ -507,7 +507,7 @@ export default function ImportPage() {
                             background: "#080b12d9",
                             padding: "2px 4px",
                             borderRadius: 5,
-                            fontSize: 8,
+                            fontSize: 10,
                           }}
                         >
                           {storedImageUrls[image] ? "STORAGE COPY" : `IMAGE ${index + 1}`}
