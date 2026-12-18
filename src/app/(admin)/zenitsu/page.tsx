@@ -139,6 +139,12 @@ export default function ZenitsuPage() {
   const [error, setError] = useState<string | null>(null);
   const [speaking, setSpeaking] = useState<number | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  /**
+   * Which engine actually spoke the last Listen: Fish Audio (server TTS), the browser's
+   * own speech synthesis (fallback when Fish is unconfigured or fails), or "text" when
+   * neither is available. Shown to the owner so the voice is never a mystery.
+   */
+  const [voiceEngine, setVoiceEngine] = useState<"fish" | "browser" | "text" | null>(null);
 
   // History panel.
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
@@ -610,32 +616,74 @@ export default function ZenitsuPage() {
     }
   }
 
+  /**
+   * Speaks one reply, preferring Fish Audio and falling back to the browser's own
+   * speech synthesis — then to text only. Whatever happened, the engine is named on
+   * screen: the owner must never wonder which voice (or whether any) is speaking.
+   */
   async function speakTurn(index: number, text: string) {
     if (speaking !== null) return;
     setSpeaking(index);
     setVoiceError(null);
+
+    const speakInBrowser = (): boolean => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) return false;
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = "en-NG";
+      utterance.rate = 1;
+      window.speechSynthesis.speak(utterance);
+      setVoiceEngine("browser");
+      return true;
+    };
+
     try {
       const response = await fetch("/api/zenitsu/speak", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
       });
-      if (!response.ok) {
-        const payload = (await response.json().catch(() => ({}))) as { error?: string };
-        setVoiceError(payload.error || "Audio could not be generated.");
+      if (response.ok) {
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audio.onended = () => URL.revokeObjectURL(url);
+        await audio.play();
+        setVoiceEngine("fish");
         return;
       }
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.onended = () => URL.revokeObjectURL(url);
-      await audio.play();
+      const payload = (await response.json().catch(() => ({}))) as { error?: string };
+      // Fish refused (no key, provider error, oversized) — try the browser before giving up.
+      if (speakInBrowser()) {
+        setVoiceError(
+          `${payload.error || "Fish Audio is unavailable."} Read aloud with the browser voice instead — the written reply is unaffected.`,
+        );
+        return;
+      }
+      setVoiceEngine("text");
+      setVoiceError(
+        `${payload.error || "Audio could not be generated."} No browser voice is available either — use the written reply above.`,
+      );
     } catch {
-      setVoiceError("Audio could not be played in this browser.");
+      if (speakInBrowser()) {
+        setVoiceError("Fish Audio could not be reached. Read aloud with the browser voice instead.");
+        return;
+      }
+      setVoiceEngine("text");
+      setVoiceError("Audio could not be played in this browser, and no browser voice is available.");
     } finally {
       setSpeaking(null);
     }
   }
+
+  const voiceEngineLabel =
+    voiceEngine === "fish"
+      ? "Fish Audio"
+      : voiceEngine === "browser"
+        ? "Browser voice"
+        : voiceEngine === "text"
+          ? "Text only"
+          : null;
 
   function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -1008,6 +1056,11 @@ export default function ZenitsuPage() {
                       {speaking === index ? <Loader2 size={12} className="spin" /> : <Volume2 size={12} />}
                       {speaking === index ? "Speaking" : "Listen"}
                     </button>
+                    {voiceEngineLabel && (
+                      <span style={{ fontSize: 11.5, opacity: 0.65 }} title="Engine that spoke the last reply">
+                        {voiceEngineLabel}
+                      </span>
+                    )}
                     <button
                       onClick={() => {
                         void navigator.clipboard
