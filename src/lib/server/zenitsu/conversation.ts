@@ -4,6 +4,8 @@ import type { AiMessage } from "../ai/types";
 import { ZENITSU_CHAT_TASK, ZENITSU_SYSTEM_PROMPT } from "./agent";
 import { addressRule, DEFAULT_ZENITSU_SETTINGS, instructionsBlock, type ZenitsuSettings } from "@/lib/zenitsu-settings";
 import { describeTools, runTool, TOOL_DEFINITIONS, type ToolCall, type ToolName, type ToolResult } from "./tools";
+import { clockPromptBlock } from "./clock";
+import { knowledgePromptBlock } from "./knowledge";
 
 /**
  * The Zenitsu conversation loop.
@@ -60,6 +62,52 @@ function looksLikeBusinessQuestion(message: string): boolean {
  * are reads plus one prepare (`prepare_product_import`), so they belong here: they can
  * queue a candidate for the owner, and that is the whole of their write power.
  */
+/**
+ * The question → required-evidence mapping, filtered to the surface's own tools.
+ *
+ * A successful call to an unrelated tool must never validate a number it did not
+ * produce, so the rules are stated per figure and rebuilt for each surface: chat gets
+ * the full map, a call gets only the tools that run on a call. This is server-side
+ * prompt assembly — an interface cannot drop the block by not asking for it.
+ */
+export function evidenceProtocol(allowed: ReadonlySet<ToolName>): string {
+  const mapping: Array<[ToolName, string]> = [
+    ["catalog_summary", "How many products exist (counts) → catalog_summary."],
+    ["list_catalog_products", "Product names, prices, stock, 'which products', listing pages → list_catalog_products."],
+    ["low_stock_products", "Which products are low/out of stock → low_stock_products."],
+    ["revenue_summary", "Revenue, sales totals, money figures → revenue_summary."],
+    ["order_status_breakdown", "Order counts by status, 'how many orders' → order_status_breakdown."],
+    ["customer_registrations", "Customer counts and registrations → customer_registrations."],
+    ["top_products", "Best sellers / top products → top_products."],
+    ["orders_needing_attention", "Orders needing attention → orders_needing_attention."],
+    [
+      "get_current_datetime",
+      "Any date, time, weekday, morning/afternoon/evening, tomorrow/yesterday question → get_current_datetime.",
+    ],
+    ["get_product_import_reviews", "Pending imports / import queue → get_product_import_reviews."],
+    ["request_approval", "Raise a request that needs owner approval → request_approval."],
+    ["get_approval_requests", "Pending approvals → get_approval_requests."],
+    ["search_web_products", "External product research (NOT NEXTVO stock) → search_web_products."],
+    ["research_product_market", "Market research (NOT NEXTVO stock) → research_product_market."],
+    ["discover_supplier_products", "Supplier discoveries (NOT NEXTVO products) → discover_supplier_products."],
+    ["crawl_ebizan_products", "Ebizan crawl results (NOT NEXTVO products) → crawl_ebizan_products."],
+    ["search_international_suppliers", "International suppliers → search_international_suppliers."],
+    ["compare_supplier_prices", "Supplier price comparison (supplier data only) → compare_supplier_prices."],
+    ["get_supplier_product_details", "Supplier product details (supplier data only) → get_supplier_product_details."],
+    ["prepare_product_import", "Prepare an import for approval → prepare_product_import."],
+  ];
+  const lines = mapping.filter(([name]) => allowed.has(name)).map(([, line]) => `- ${line}`);
+  return [
+    "Evidence rules — every figure you state:",
+    ...lines,
+    "- A number is usable only if a tool in THIS reply produced it. A successful call to an unrelated tool validates nothing.",
+    "- If the tool for a figure failed or was not called, say you could not read it. Never present a failed query as a success, never turn unavailable data into zero, and never fill a gap from memory or an earlier conversation.",
+    "- An empty result is genuinely zero rows: say zero and name the tool that read it.",
+    "- Supplier discoveries, crawled offers and import-review items are not NEXTVO products: never add them to catalogue counts or present them as in stock, and never mix supplier prices or supplier stock with store figures.",
+    "- When a list is paginated, say so and offer the next page instead of implying the page was everything.",
+  ].join("\n");
+}
+
 export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "revenue_summary",
   "order_status_breakdown",
@@ -68,6 +116,8 @@ export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "top_products",
   "orders_needing_attention",
   "catalog_summary",
+  "list_catalog_products",
+  "get_current_datetime",
   "request_approval",
   "search_web_products",
   "research_product_market",
@@ -104,6 +154,8 @@ export const CALL_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "top_products",
   "orders_needing_attention",
   "catalog_summary",
+  "list_catalog_products",
+  "get_current_datetime",
   "get_supplier_product_details",
   "get_product_import_reviews",
   "get_crawler_status",
@@ -127,6 +179,10 @@ export type ConversationResult =
       provider: string;
       model: string;
       rounds: number;
+      /** Whether the fallback chain had to answer instead of the first choice. */
+      fallbackUsed?: boolean;
+      /** The owner's saved preference for this turn, and whether it actually ran. */
+      requested?: { provider: string; id: string; used: boolean; reason?: string };
     }
   | { ok: false; message: string; failure: string; toolResults: ToolResult[] };
 
@@ -400,7 +456,11 @@ export async function converse(options: ConversationOptions): Promise<Conversati
   // transcript so a stated preference is understood as context rather than as something
   // just said in this conversation.
   const settings = options.settings ?? DEFAULT_ZENITSU_SETTINGS;
-  const systemParts = [ZENITSU_SYSTEM_PROMPT, toolProtocol(allowed)];
+  const systemParts = [ZENITSU_SYSTEM_PROMPT, toolProtocol(allowed), evidenceProtocol(allowed)];
+
+  // The live clock, rebuilt from a fresh server timestamp on EVERY turn — before the
+  // address rule and instructions so no later block can talk the model out of it.
+  systemParts.push(clockPromptBlock(now()));
 
   // The address rule sits directly after the fixed layers: it is a correction to how the
   // assistant speaks, so it must be read before any owner-supplied business context.
@@ -420,6 +480,12 @@ export async function converse(options: ConversationOptions): Promise<Conversati
   }
 
   if (options.memoryBlock?.trim()) systemParts.push(options.memoryBlock.trim());
+
+  // Owner-approved knowledge and Teach-Zenitsu examples, retrieved read-only for
+  // THIS message (approved rows only, capped and truncated). Failure degrades to
+  // nothing — a knowledge read never fails the turn.
+  const knowledgeBlock = await knowledgePromptBlock(options.supabase, options.message);
+  if (knowledgeBlock) systemParts.push(knowledgeBlock);
 
   const messages: AiMessage[] = [{ role: "system", content: systemParts.join("\n\n") }];
 
@@ -442,6 +508,7 @@ export async function converse(options: ConversationOptions): Promise<Conversati
       // Owner's panel preference (merged in by loadZenitsuSettings). The gateway only
       // honours it when the model is eligible; otherwise the free chain runs as before.
       forceModel: settings.modelChoice ?? undefined,
+      strictModel: settings.modelStrict,
     };
 
     // Streaming only when the caller asked for it: every other surface (briefings,
@@ -487,6 +554,8 @@ export async function converse(options: ConversationOptions): Promise<Conversati
         provider: result.provider,
         model: result.model,
         rounds: round + 1,
+        fallbackUsed: result.fallbackUsed,
+        requested: result.requested,
       };
     }
 
@@ -550,6 +619,9 @@ export async function runZenitsuTurn(options: {
 }): Promise<{
   text: string;
   provider: string | null;
+  model?: string;
+  fallbackUsed?: boolean;
+  requested?: { provider: string; id: string; used: boolean; reason?: string };
   dataAvailable: boolean;
   unavailable: string[];
   /** Every tool result of the turn, in the model's order — refusals included. */
@@ -605,6 +677,9 @@ export async function runZenitsuTurn(options: {
   return {
     text: result.reply,
     provider: result.provider ?? null,
+    model: result.model,
+    fallbackUsed: result.fallbackUsed,
+    requested: result.requested,
     dataAvailable:
       failedReads.length === 0 &&
       result.toolResults.some(

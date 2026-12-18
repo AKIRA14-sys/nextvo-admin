@@ -69,6 +69,8 @@ export default function CallPage() {
   const [error, setError] = useState<string | null>(null);
   /** Why the call is over when Zenitsu hung up — shown with the ended state. */
   const [hangup, setHangup] = useState<string | null>(null);
+  // The model that actually answered the last turn of this call.
+  const [modelIndicator, setModelIndicator] = useState<string | null>(null);
   /** The owner's setting: written replies during calls. Defaults to visible. */
   const [showWritten, setShowWritten] = useState(true);
   const [voiceState, setVoiceState] = useState<"unknown" | "on" | "off">("unknown");
@@ -173,11 +175,14 @@ export default function CallPage() {
   }, [state]);
 
   const endCall = useCallback(async (reason: "owner" | "timeout" | "error" | "network" = "owner") => {
+    // Dedupe: a double tap, a tool-confirmed end racing the button, and a retry after
+    // failure all funnel through here — one attempt at a time.
     if (endedRef.current) return;
     endedRef.current = true;
 
     // Silence and stop listening before the network call, so the owner never hears
-    // Zenitsu finish a sentence after hanging up.
+    // Zenitsu finish a sentence after hanging up, and no recognition restart can fire
+    // after the hangup was even requested.
     playerRef.current?.stop();
     controllerRef.current?.stop();
     pendingReplyRef.current = null;
@@ -188,17 +193,43 @@ export default function CallPage() {
       return;
     }
     setState("ending");
-    try {
-      await fetch("/api/zenitsu/call", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: id, reason }),
-      });
-    } catch {
-      // The session will be swept by the timeout path; losing the end call is not worth
-      // blocking the UI on.
+
+    // The server must confirm. A non-2xx response or a dead network is a FAILED end —
+    // showing "Call ended" over it would be a fake success, and the session row would
+    // still read active behind the UI. One idempotent retry (nextvo_call_end coalesces
+    // repeats), then honest recovery: local silence kept, mic off, End call available.
+    let lastFailure = "";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const response = await fetch("/api/zenitsu/call", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId: id, reason }),
+        });
+        if (response.ok) {
+          setError(null);
+          setState("ended");
+          return;
+        }
+        const body = (await response.json().catch(() => ({}))) as { error?: string };
+        lastFailure = body.error
+          ? `The server refused to end the call: ${body.error}`
+          : `The server refused to end the call (HTTP ${response.status}).`;
+      } catch {
+        lastFailure = "The network failed while ending the call.";
+      }
+      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 500));
     }
-    setState("ended");
+
+    // Both attempts failed. The interface must not display a successful server-side
+    // hangup: the session may still be open, so we return to the live controls (mic
+    // already stopped) with the failure on screen, End call ready to press again, and
+    // the server-side timeout sweep as the backstop.
+    endedRef.current = false;
+    setState("live");
+    setError(
+      `${lastFailure} The microphone is off — press End call to retry. The session is also swept by the call timeout.`,
+    );
   }, []);
 
   // The cap is enforced server-side as well; this is the polite half.
@@ -323,11 +354,28 @@ export default function CallPage() {
         const payload = (await response.json().catch(() => ({}))) as {
           reply?: string;
           error?: string;
+          provider?: string | null;
+          model?: string | null;
+          fallbackUsed?: boolean;
+          requested?: { used?: boolean; reason?: string } | null;
           voice?: { generated: boolean; reason?: string; audioBase64?: string; contentType?: string };
           unavailable?: string[];
           ended?: boolean;
           endMessage?: string;
         };
+        setModelIndicator(
+          [
+            `Zenitsu is currently using: ${
+              [payload.provider, payload.model].filter(Boolean).join(" — ") || payload.model || "the default model"
+            }`,
+            payload.fallbackUsed ? "fallback used" : null,
+            payload.requested && !payload.requested.used
+              ? `your saved model was not used: ${payload.requested.reason ?? "it is not eligible for this task"}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        );
         if (!response.ok) {
           if (payload.ended) {
             setError(payload.error ?? "The call ended.");
@@ -757,6 +805,14 @@ export default function CallPage() {
               <button className="button danger" onClick={() => void endCall("owner")}>
                 <PhoneOff size={16} /> End call
               </button>
+              {modelIndicator && (
+                <span
+                  style={{ fontSize: 11.5, opacity: 0.65 }}
+                  title="The model that actually answered the last turn — requested vs actual"
+                >
+                  {modelIndicator}
+                </span>
+              )}
               <span style={{ fontSize: 12.5, opacity: 0.65 }}>
                 {remaining > 60 ? `${Math.ceil(remaining / 60)} min left` : `${remaining}s left`}
               </span>

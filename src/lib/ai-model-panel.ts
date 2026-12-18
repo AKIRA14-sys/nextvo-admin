@@ -65,11 +65,15 @@ export function parseModelChoice(value: unknown): ModelChoice | null {
 }
 
 /** The stored shape of the model settings row: `{"preferred":…,"lastKnownGood":…}`. */
-export type ModelRowValue = { preferred: ModelChoice | null; lastKnownGood: ModelChoice | null };
+export type ModelRowValue = { preferred: ModelChoice | null; lastKnownGood: ModelChoice | null; strict: boolean };
 
 export function parseModelRow(value: unknown): ModelRowValue {
   const record = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-  return { preferred: parseModelChoice(record.preferred), lastKnownGood: parseModelChoice(record.lastKnownGood) };
+  return {
+    preferred: parseModelChoice(record.preferred),
+    lastKnownGood: parseModelChoice(record.lastKnownGood),
+    strict: record.strict === true,
+  };
 }
 
 export function sameChoice(left: ModelChoice | null, right: ModelChoice | null): boolean {

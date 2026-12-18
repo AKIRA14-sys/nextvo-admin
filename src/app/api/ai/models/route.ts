@@ -11,6 +11,7 @@ import { isAuthorizedAdmin } from "@/lib/supabase/config";
 import { getSupabaseServerClient } from "@/lib/supabase/server";
 import { availableProviders, generate } from "@/lib/server/ai/gateway";
 import { isEligible, MODELS, paidModelsAllowed } from "@/lib/server/ai/registry";
+import { AI_TASKS } from "@/lib/server/ai/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,11 +39,20 @@ const bodySchema = z.object({
   action: z.enum(["test", "save", "revert"]),
   provider: z.string().max(40).optional(),
   id: z.string().max(200).optional(),
+  /** The task the test actually exercises. Defaults to conversation — the task chats
+   * and calls run — because testing any lighter task proved nothing about the one that
+   * matters (the defect where a classification-green model was saved and then ignored). */
+  task: z.string().max(30).optional(),
+  /** Strict mode flag written alongside a save. */
+  strict: z.boolean().optional(),
+  /** Optional playground message for a test (replaces the one-word ping). */
+  message: z.string().max(500).optional(),
 });
 
 type SettingsRowValue = {
   preferred: ModelChoice | null;
   lastKnownGood: ModelChoice | null;
+  strict: boolean;
   updatedAt?: string;
 };
 
@@ -58,7 +68,7 @@ async function readModelRow(
     const value = data ? (data as { value: unknown }).value : null;
     return parseModelRow(value);
   } catch {
-    return { preferred: null, lastKnownGood: null };
+    return { preferred: null, lastKnownGood: null, strict: false };
   }
 }
 
@@ -158,22 +168,64 @@ export async function POST(request: NextRequest) {
   // Exactly one real completion against exactly this model: single attempt, no chain,
   // so a green result is proof about THIS model and not about whichever fallback ran.
   const spec = MODELS.find((model) => model.provider === choice!.provider && model.id === choice!.id)!;
-  const eligible = isEligible(spec, {
-    providerAvailable: (provider) => available.includes(provider),
+  const eligibilityInput = {
+    providerAvailable: (provider: string) => available.includes(provider as (typeof available)[number]),
     allowPaid,
-    task: "classification",
-  });
-  if (!eligible) {
-    return json({ error: "That model is not eligible for a test call right now." }, 400);
+  };
+  const supportedTasks = Object.fromEntries(
+    (AI_TASKS as readonly string[]).map((taskName) => [
+      taskName,
+      isEligible(spec, { ...eligibilityInput, task: taskName as (typeof AI_TASKS)[number] }),
+    ]),
+  ) as Record<string, boolean>;
+
+  let task: (typeof AI_TASKS)[number] = "conversation";
+  if (parsed.data.task !== undefined) {
+    if (!(AI_TASKS as readonly string[]).includes(parsed.data.task)) {
+      return json({ error: `task must be one of: ${AI_TASKS.join(", ")}.` }, 400);
+    }
+    task = parsed.data.task as (typeof AI_TASKS)[number];
+  }
+
+  if (!supportedTasks[task]) {
+    const eligibleFor = (AI_TASKS as readonly string[]).filter((name) => supportedTasks[name]).join(", ");
+    return json(
+      {
+        error: `That model is not eligible for the "${task}" task right now, so testing it would prove nothing about how Zenitsu actually runs.${eligibleFor ? ` It is eligible for: ${eligibleFor}.` : ""}`,
+        task,
+        supportedTasks,
+      },
+      400,
+    );
+  }
+
+  // Saving the PRIMARY preference requires conversation eligibility: the gateway only
+  // honours the preference on chat and call turns, so a model that cannot converse would
+  // be saved and then silently ignored — the confirmed defect this gate exists to stop.
+  if (parsed.data.action === "save" && !supportedTasks.conversation) {
+    const eligibleFor = (AI_TASKS as readonly string[]).filter((name) => supportedTasks[name]).join(", ");
+    return json(
+      {
+        error: `That model cannot be Zenitsu's primary model: it is not eligible for the "conversation" task, so every chat and call would ignore it and fall back anyway.${eligibleFor ? ` It is eligible for: ${eligibleFor}.` : ""} Choose a conversation-capable model, or assign it to a narrower role once role assignment is available.`,
+        task,
+        supportedTasks,
+      },
+      400,
+    );
   }
 
   const startedAt = Date.now();
   const result = await generate(
     {
-      task: "classification",
+      task,
       agent: "zenitsu",
-      messages: [{ role: "user", content: "Reply with the single word: ok." }],
-      maxTokens: 16,
+      messages: [
+        {
+          role: "user",
+          content: parsed.data.message?.trim() || "Reply with the single word: ok.",
+        },
+      ],
+      maxTokens: parsed.data.message?.trim() ? 400 : 16,
       temperature: 0,
       timeoutMs: 20_000,
       forceModel: choice,
@@ -205,21 +257,33 @@ export async function POST(request: NextRequest) {
         failure,
         latencyMs,
         auditError,
+        task,
+        supportedTasks,
       },
       200,
     );
   }
 
   if (parsed.data.action === "test") {
-    return json({ ok: true, saved: false, tested: choice, latencyMs });
+    return json({
+      ok: true,
+      saved: false,
+      tested: choice,
+      latencyMs,
+      task,
+      supportedTasks,
+      // A short excerpt of what THIS model said — proof for the playground, capped so
+      // a test reply can never flood the response.
+      replyText: "text" in result ? result.text.slice(0, 400) : "",
+    });
   }
 
   // save / revert — only reached after a green result about the chosen model.
   const previous = row.preferred;
   const next: SettingsRowValue =
     parsed.data.action === "save"
-      ? { preferred: choice, lastKnownGood: choice }
-      : { preferred: choice, lastKnownGood: row.lastKnownGood };
+      ? { preferred: choice, lastKnownGood: choice, strict: parsed.data.strict ?? row.strict }
+      : { preferred: choice, lastKnownGood: row.lastKnownGood, strict: row.strict };
   const writeError = await writeModelRow(supabase, next);
   if (writeError) {
     await audit(supabase, user.id, "failed", {
@@ -236,5 +300,5 @@ export async function POST(request: NextRequest) {
     to: choice,
     latencyMs,
   });
-  return json({ ok: true, saved: true, tested: choice, previous, latencyMs, auditError });
+  return json({ ok: true, saved: true, tested: choice, previous, latencyMs, auditError, task, supportedTasks });
 }

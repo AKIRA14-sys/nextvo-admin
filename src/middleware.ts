@@ -27,6 +27,7 @@ export const PROTECTED_PATHS = [
   "/account",
   "/zenitsu",
   "/approvals",
+  "/ai-management",
 ] as const;
 
 // Pages reachable without a session. They must not perform an auth round-trip:

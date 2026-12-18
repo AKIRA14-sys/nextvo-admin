@@ -128,6 +128,33 @@ export async function generate(request: AiRequest, options: GatewayOptions = {})
     request.forceModel ?? null,
   );
 
+  // What the owner's saved preference asked for, judged against THIS task's eligible
+  // chain. A preference missing from the chain is reported with a reason — never
+  // silently dropped, which is exactly how a saved model used to vanish at runtime.
+  const requestedChoice = request.forceModel ?? null;
+  const requestedInfo = requestedChoice
+    ? candidates.some((model) => model.provider === requestedChoice.provider && model.id === requestedChoice.id)
+      ? { provider: requestedChoice.provider, id: requestedChoice.id, used: true as const }
+      : {
+          provider: requestedChoice.provider,
+          id: requestedChoice.id,
+          used: false as const,
+          reason: `The selected model is not eligible for the "${request.task}" task right now (it is not enabled for that task, its provider is unavailable, or paid models are off).`,
+        }
+    : undefined;
+
+  // Strict mode: the selected model only. An ineligible selection fails here, visibly,
+  // instead of the chain quietly answering with a different model.
+  if (request.strictModel && requestedInfo && !requestedInfo.used) {
+    return {
+      ok: false,
+      failure: "strict_model_unavailable",
+      message: `Strict model mode is on, and the selected model cannot run the "${request.task}" task: ${requestedInfo.reason} No other model was tried.`,
+      attempts: [],
+      requested: requestedInfo,
+    };
+  }
+
   if (candidates.length === 0) {
     return {
       ok: false,
@@ -141,6 +168,8 @@ export async function generate(request: AiRequest, options: GatewayOptions = {})
   }
 
   const attempts: AiAttempt[] = [];
+  // One id per generate/stream call: groups this turn's attempts in the usage log.
+  const turnId = crypto.randomUUID();
   const maxTokens = request.maxTokens ?? DEFAULT_MAX_TOKENS[request.task];
   const temperature = request.temperature ?? 0;
   const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -178,6 +207,11 @@ export async function generate(request: AiRequest, options: GatewayOptions = {})
         failure: attempt.failure,
         status: attempt.status,
         at: now().toISOString(),
+        turnId,
+        requestedProvider: requestedChoice?.provider,
+        requestedModel: requestedChoice?.id,
+        attemptIndex: attempts.length,
+        fallbackUsed: attempts.length > 1,
       });
 
       if (result.ok) {
@@ -189,6 +223,7 @@ export async function generate(request: AiRequest, options: GatewayOptions = {})
           latencyMs,
           attempts,
           fallbackUsed: attempts.length > 1,
+          requested: requestedInfo,
         };
       }
 
@@ -261,6 +296,33 @@ export async function generateStream(
     request.forceModel ?? null,
   );
 
+  // What the owner's saved preference asked for, judged against THIS task's eligible
+  // chain. A preference missing from the chain is reported with a reason — never
+  // silently dropped, which is exactly how a saved model used to vanish at runtime.
+  const requestedChoice = request.forceModel ?? null;
+  const requestedInfo = requestedChoice
+    ? candidates.some((model) => model.provider === requestedChoice.provider && model.id === requestedChoice.id)
+      ? { provider: requestedChoice.provider, id: requestedChoice.id, used: true as const }
+      : {
+          provider: requestedChoice.provider,
+          id: requestedChoice.id,
+          used: false as const,
+          reason: `The selected model is not eligible for the "${request.task}" task right now (it is not enabled for that task, its provider is unavailable, or paid models are off).`,
+        }
+    : undefined;
+
+  // Strict mode: the selected model only. An ineligible selection fails here, visibly,
+  // instead of the chain quietly answering with a different model.
+  if (request.strictModel && requestedInfo && !requestedInfo.used) {
+    return {
+      ok: false,
+      failure: "strict_model_unavailable",
+      message: `Strict model mode is on, and the selected model cannot run the "${request.task}" task: ${requestedInfo.reason} No other model was tried.`,
+      attempts: [],
+      requested: requestedInfo,
+    };
+  }
+
   if (candidates.length === 0) {
     return {
       ok: false,
@@ -274,6 +336,8 @@ export async function generateStream(
   }
 
   const attempts: AiAttempt[] = [];
+  // One id per generate/stream call: groups this turn's attempts in the usage log.
+  const turnId = crypto.randomUUID();
   const maxTokens = request.maxTokens ?? DEFAULT_MAX_TOKENS[request.task];
   const temperature = request.temperature ?? 0;
   const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -334,6 +398,11 @@ export async function generateStream(
         failure: attempt.failure,
         status: attempt.status,
         at: now().toISOString(),
+        turnId,
+        requestedProvider: requestedChoice?.provider,
+        requestedModel: requestedChoice?.id,
+        attemptIndex: attempts.length,
+        fallbackUsed: attempts.length > 1,
       });
 
       if (result.ok) {
@@ -345,6 +414,7 @@ export async function generateStream(
           latencyMs,
           attempts,
           fallbackUsed: attempts.length > 1,
+          requested: requestedInfo,
         };
       }
 

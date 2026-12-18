@@ -61,6 +61,11 @@ export type ZenitsuSettings = {
    * when the model is eligible (see ai-model-panel.ts).
    */
   modelChoice: ModelChoice | null;
+  /**
+   * Strict model mode from the model row: run ONLY the owner-selected model. An
+   * ineligible selection fails visibly instead of the chain substituting another model.
+   */
+  modelStrict: boolean;
 };
 
 export const ZENITSU_SETTINGS_LIMITS = {
@@ -82,6 +87,7 @@ export const DEFAULT_ZENITSU_SETTINGS: ZenitsuSettings = {
   askClosingQuestion: true,
   showWrittenResponsesDuringCalls: true,
   modelChoice: null,
+  modelStrict: false,
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -131,6 +137,9 @@ export function parseZenitsuSettings(value: unknown): ZenitsuSettings {
     // again by the gateway, so a stale preference degrades to "not honoured", never to
     // a crash or an unexpected call.
     modelChoice: parseModelChoice(record.modelChoice),
+    // Strict mode lives in the model row, not this record; loadZenitsuSettings merges it
+    // in after the parse. Here it defaults to off — the safe automatic-fallback default.
+    modelStrict: false,
   };
 }
 
@@ -207,7 +216,9 @@ export async function loadZenitsuSettings(supabase: {
         .eq("key", MODEL_SETTINGS_KEY)
         .maybeSingle();
       if (!modelRow.error && modelRow.data) {
-        settings.modelChoice = parseModelRow((modelRow.data as SettingRow).value).preferred;
+        const parsedModel = parseModelRow((modelRow.data as SettingRow).value);
+        settings.modelChoice = parsedModel.preferred;
+        settings.modelStrict = parsedModel.strict;
       }
     } catch {
       // A missing model row simply means "no preference"; the gateway default order runs.
