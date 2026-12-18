@@ -97,8 +97,6 @@ const cardStyle: React.CSSProperties = {
   padding: "14px 16px",
 };
 
-const labelStyle: React.CSSProperties = { fontSize: 12, opacity: 0.65, display: "block", marginBottom: 6 };
-
 function statusPill(status: Status): React.CSSProperties {
   const color =
     status === "approved"
