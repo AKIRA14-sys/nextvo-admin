@@ -65,6 +65,12 @@ export type AiRequest = {
   timeoutMs?: number;
   /** Which agent is calling. Recorded with usage; never used to select a model. */
   agent: "zenitsu" | "nezuko" | "system";
+  /**
+   * The owner's preferred model from the control panel, tried first when it is
+   * eligible. It never bypasses eligibility: a disabled, unconfigured or paid-without-
+   * opt-in preference is ignored by the gateway and the normal free chain runs.
+   */
+  forceModel?: { provider: ProviderId; id: string };
 };
 
 /**

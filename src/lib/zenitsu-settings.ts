@@ -20,6 +20,8 @@
  *   credential leak waiting to be screenshotted.
  */
 
+import { MODEL_SETTINGS_KEY, parseModelChoice, parseModelRow, type ModelChoice } from "./ai-model-panel";
+
 export const ZENITSU_SETTINGS_KEY = "zenitsu";
 
 /** One row in `nextvo_store_settings`. */
@@ -51,6 +53,14 @@ export type ZenitsuSettings = {
    * hidden — the switch applies to Zenitsu's words, nothing else.
    */
   showWrittenResponsesDuringCalls: boolean;
+  /**
+   * The owner's preferred model from the control panel (stored under its own settings
+   * key and merged in by loadZenitsuSettings). Null means "gateway default order".
+   * The panel's save path never writes the "zenitsu" row, so an instructions save can
+   * never wipe it — and it is a preference, not a mandate: the gateway only honours it
+   * when the model is eligible (see ai-model-panel.ts).
+   */
+  modelChoice: ModelChoice | null;
 };
 
 export const ZENITSU_SETTINGS_LIMITS = {
@@ -71,6 +81,7 @@ export const DEFAULT_ZENITSU_SETTINGS: ZenitsuSettings = {
   addressAs: "sir",
   askClosingQuestion: true,
   showWrittenResponsesDuringCalls: true,
+  modelChoice: null,
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -116,6 +127,10 @@ export function parseZenitsuSettings(value: unknown): ZenitsuSettings {
       typeof record.showWrittenResponsesDuringCalls === "boolean"
         ? record.showWrittenResponsesDuringCalls
         : DEFAULT_ZENITSU_SETTINGS.showWrittenResponsesDuringCalls,
+    // Shape-only validation; eligibility is enforced where the choice is written and
+    // again by the gateway, so a stale preference degrades to "not honoured", never to
+    // a crash or an unexpected call.
+    modelChoice: parseModelChoice(record.modelChoice),
   };
 }
 
@@ -181,7 +196,23 @@ export async function loadZenitsuSettings(supabase: {
 
     if (error || !data) return DEFAULT_ZENITSU_SETTINGS;
     const row = data as SettingRow;
-    return parseZenitsuSettings(row.value);
+    const settings = parseZenitsuSettings(row.value);
+
+    // The preferred model lives in its own row so an instructions/temperature save
+    // (which upserts the "zenitsu" row wholesale) can never wipe it.
+    try {
+      const modelRow = await supabase
+        .from("nextvo_store_settings")
+        .select("key, value")
+        .eq("key", MODEL_SETTINGS_KEY)
+        .maybeSingle();
+      if (!modelRow.error && modelRow.data) {
+        settings.modelChoice = parseModelRow((modelRow.data as SettingRow).value).preferred;
+      }
+    } catch {
+      // A missing model row simply means "no preference"; the gateway default order runs.
+    }
+    return settings;
   } catch {
     return DEFAULT_ZENITSU_SETTINGS;
   }

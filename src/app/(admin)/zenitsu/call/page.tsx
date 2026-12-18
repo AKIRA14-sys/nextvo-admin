@@ -384,7 +384,11 @@ export default function CallPage() {
       hasGetUserMedia: typeof navigator.mediaDevices?.getUserMedia === "function",
       isSecureContext: window.isSecureContext,
       request: async () => {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          // Acoustic feedback suppression: without echo cancellation the speaker's
+          // voice re-enters the mic and the call howls on loudspeaker.
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
         const label = stream.getAudioTracks()[0]?.label ?? null;
         // Not recorded; the tracks are released at once and the recogniser opens its own
         // capture. Holding the device would light the recording indicator for nothing.

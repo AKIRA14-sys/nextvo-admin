@@ -17,6 +17,20 @@ import type { OrderRow } from "@/types/database";
 type Order = OrderRow;
 
 const statuses = ["awaiting_payment", "confirmed", "processing", "shipped", "delivered", "cancelled"];
+
+// The delivery workflow is a separate, append-only timeline (nextvo_delivery_events) —
+// deliberately NOT the fulfilment/payment vocabulary above. Payment status lives on
+// orders.payment_status and is never written from this block.
+const DELIVERY_STATUSES = [
+  ["awaiting_assignment", "Awaiting assignment"],
+  ["assigned", "Assigned"],
+  ["accepted", "Accepted"],
+  ["picked_up", "Picked up"],
+  ["in_transit", "In transit"],
+  ["delivered", "Delivered"],
+  ["failed", "Failed"],
+  ["returned", "Returned"],
+] as const;
 export default function OrdersPage() {
   const [rows, setRows] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
@@ -35,7 +49,108 @@ export default function OrdersPage() {
   const [crmBusy, setCrmBusy] = useState(false);
   const [crmNotice, setCrmNotice] = useState("");
   const [nudgeBusy, setNudgeBusy] = useState(false);
+  // Delivery block: rider options for assignment plus the order's latest timeline event.
+  const [riderOptions, setRiderOptions] = useState<{ id: string; name: string; phone: string | null }[]>([]);
+  const [deliveryStatus, setDeliveryStatus] = useState<string>("awaiting_assignment");
+  const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const [deliveryNotice, setDeliveryNotice] = useState("");
   const request = useRef(0);
+
+  useEffect(() => {
+    if (!SUPABASE_CONFIGURED) return;
+    let cancelled = false;
+    void (async () => {
+      const { data } = await getSupabaseBrowserClient()
+        .from("nextvo_riders")
+        .select("id,name,phone")
+        .eq("active", true)
+        .order("name", { ascending: true })
+        .limit(100);
+      if (!cancelled) setRiderOptions((data ?? []) as { id: string; name: string; phone: string | null }[]);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Latest delivery event for the open order drives the status dropdown.
+  useEffect(() => {
+    if (!SUPABASE_CONFIGURED || !selected) {
+      if (!selected) setDeliveryStatus("awaiting_assignment");
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const { data } = await getSupabaseBrowserClient()
+        .from("nextvo_delivery_events")
+        .select("status")
+        .eq("order_id", selected.id)
+        .order("created_at", { ascending: false })
+        .limit(1);
+      if (!cancelled) setDeliveryStatus((data?.[0]?.status as string) ?? "awaiting_assignment");
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selected]);
+
+  async function assignRider(order: Order, riderId: string) {
+    const rider = riderOptions.find((option) => option.id === riderId);
+    if (!rider) return;
+    setDeliveryBusy(true);
+    setDeliveryNotice("");
+    try {
+      const client = getSupabaseBrowserClient();
+      const { error: updateError } = await client
+        .from("orders")
+        .update({ rider_name: rider.name, rider_phone: rider.phone ?? "" })
+        .eq("id", order.id);
+      if (updateError) throw updateError;
+      const { data: auth, error: authError } = await client.auth.getUser();
+      if (authError || !auth.user) throw new Error("Your session is no longer valid. Sign in again.");
+      const { error: eventError } = await client.from("nextvo_delivery_events").insert({
+        admin_id: auth.user.id,
+        order_id: order.id,
+        rider_id: rider.id,
+        status: "assigned",
+        note: `Assigned to ${rider.name}`,
+      });
+      if (eventError) throw eventError;
+      setSelected({ ...order, rider_name: rider.name, rider_phone: rider.phone ?? "" });
+      setDeliveryStatus("assigned");
+      setDeliveryNotice(`Assigned to ${rider.name}. Delivery event recorded.`);
+    } catch (caught) {
+      setError(`Rider assignment failed: ${safeError(caught)}`);
+    } finally {
+      setDeliveryBusy(false);
+    }
+  }
+
+  async function recordDeliveryStatus(order: Order, status: string) {
+    if (status === deliveryStatus) return;
+    setDeliveryBusy(true);
+    setDeliveryNotice("");
+    try {
+      const client = getSupabaseBrowserClient();
+      const { data: auth, error: authError } = await client.auth.getUser();
+      if (authError || !auth.user) throw new Error("Your session is no longer valid. Sign in again.");
+      const riderId = riderOptions.find((rider) => rider.name === order.rider_name)?.id ?? null;
+      const { error } = await client.from("nextvo_delivery_events").insert({
+        admin_id: auth.user.id,
+        order_id: order.id,
+        rider_id: riderId,
+        status,
+        note: null,
+      });
+      if (error) throw error;
+      setDeliveryStatus(status);
+      setDeliveryNotice(`Delivery status recorded: ${status.replace(/_/g, " ")}.`);
+    } catch (caught) {
+      setError(`Delivery status was not recorded: ${safeError(caught)}`);
+    } finally {
+      setDeliveryBusy(false);
+    }
+  }
   const load = useCallback(async () => {
     const current = ++request.current;
     if (!SUPABASE_CONFIGURED) {
@@ -411,6 +526,55 @@ export default function OrdersPage() {
                   trusted provider backend and appears under Payments.
                 </span>
               </div>
+              <div className="subtle-divider" style={{ margin: "15px 0" }} />
+              <b>Delivery</b>
+              <div className="field" style={{ marginTop: 10 }}>
+                <label>Assigned rider</label>
+                <select
+                  className="select"
+                  value={riderOptions.find((r) => r.name === selected.rider_name)?.id ?? ""}
+                  disabled={deliveryBusy}
+                  onChange={(event) => void assignRider(selected, event.target.value)}
+                >
+                  <option value="">{selected.rider_name || "Not assigned"}</option>
+                  {riderOptions
+                    .filter((rider) => rider.name !== selected.rider_name)
+                    .map((rider) => (
+                      <option key={rider.id} value={rider.id}>
+                        {rider.name}
+                        {rider.phone ? ` · ${rider.phone}` : ""}
+                      </option>
+                    ))}
+                </select>
+                <span className="field-note">
+                  Writes the rider onto the order (the packing slip keeps working) and appends an &quot;assigned&quot;
+                  event to the delivery timeline.
+                </span>
+              </div>
+              <div className="field">
+                <label>Delivery status</label>
+                <select
+                  className="select"
+                  value={deliveryStatus}
+                  disabled={deliveryBusy}
+                  onChange={(event) => void recordDeliveryStatus(selected, event.target.value)}
+                >
+                  {DELIVERY_STATUSES.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <span className="field-note">
+                  Append-only timeline; every change is stored as a timestamped event with who recorded it. This never
+                  changes the fulfilment or payment status above.
+                </span>
+              </div>
+              {deliveryNotice && (
+                <div className="notice" style={{ marginTop: 8 }}>
+                  {deliveryNotice}
+                </div>
+              )}
               <div className="subtle-divider" style={{ margin: "15px 0" }} />
               <b>Customer follow-up</b>
               <div className="field" style={{ marginTop: 10 }}>

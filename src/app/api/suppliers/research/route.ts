@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { isDenied, json, requireAdmin } from "@/lib/server/zenitsu/guard";
 import { matchResearchToSuppliers } from "@/lib/server/suppliers/service";
+import { classifySourcing, prioritiseBySourcing, signalsFromMatch } from "@/lib/server/suppliers/priority";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,7 +39,12 @@ export async function GET(request: NextRequest) {
       .order("confidence", { ascending: false })
       .limit(100);
 
-    return json({ research: data, matches: matchError ? [] : (matches ?? []), matches_error: matchError?.message });
+    // Sourcing priorities: Ibadan in-stock → other Nigerian → international → unknown
+    // location, with confidence preserved inside each tier (stable sort). Evidence
+    // only — a seller with no published location stays "unknown", never "Nigerian".
+    const ordered = prioritiseBySourcing(matches ?? [], (row) => classifySourcing(signalsFromMatch(row)));
+
+    return json({ research: data, matches: matchError ? [] : ordered, matches_error: matchError?.message });
   }
 
   const limit = Math.min(Math.max(Number(request.nextUrl.searchParams.get("limit") ?? 25) || 25, 1), 100);
