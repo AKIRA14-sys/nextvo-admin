@@ -79,6 +79,7 @@ export type ToolName =
   | "top_products"
   | "orders_needing_attention"
   | "catalog_summary"
+  | "list_catalog_products"
   | "get_current_datetime"
   | "request_approval"
   | "get_approval_requests"
@@ -181,6 +182,14 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     description:
       "Read approval requests and their status: pending, approved, rejected, plus the owner's decision note and timestamp. A decision belongs to the owner in the approval centre — this tool only reads it. Supplier purchases, refunds, commitments, publishing and price changes always need approval; never act on them without one.",
     args: '{"status": "pending"|"approved"|"rejected"|"expired", "limit": number} — omit both for pending',
+  },
+  {
+    name: "list_catalog_products",
+    description:
+      "List real products from the NEXTVO storefront catalogue (public.products) with exact totals and pagination: name, price, stock, active status, created date, description/image when present. Use for any question about specific product names, prices, stock or 'which products'. Supplier discoveries and import-review items are NOT products and never appear here.",
+    args:
+      '{ status?: "active" | "inactive" | "all", search?: string (matches product name), page?: number (1-based), page_size?: number (1-50, default 12) }',
+    kind: "read",
   },
   {
     name: "get_current_datetime",
@@ -391,6 +400,8 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
         return await topProducts(call.args ?? {}, context, now);
       case "orders_needing_attention":
         return await ordersNeedingAttention(call.args ?? {}, context, now);
+      case "list_catalog_products":
+        return listCatalogProducts(context, now, call.args);
       case "get_current_datetime": {
         const clock = currentLagosClock(now);
         return {
@@ -699,6 +710,132 @@ async function lowStockProducts(args: Record<string, unknown>, context: ToolCont
   };
 }
 
+type CatalogListArgs = {
+  status?: unknown;
+  search?: unknown;
+  page?: unknown;
+  page_size?: unknown;
+};
+
+/**
+ * Lists real catalogue rows with exact, page-independent totals.
+ *
+ * Every figure comes from `public.products` count queries (`count: "exact"`) — never
+ * from the length of a page — so pagination can never lie about how many products
+ * exist. Rows are mapped field by field: a column that is null is omitted from the
+ * payload rather than filled with a guess. The `source` line exists so the model can
+ * tell the owner exactly where the numbers came from, and the note keeps supplier
+ * discoveries and the import-review queue — which live in their own tables — out of
+ * what this tool reports.
+ */
+async function listCatalogProducts(
+  context: ToolContext,
+  now: Date,
+  rawArgs: unknown,
+): Promise<ToolResult> {
+  const args = (rawArgs ?? {}) as CatalogListArgs;
+  const status = args.status === "active" || args.status === "inactive" ? args.status : "all";
+  const search =
+    typeof args.search === "string"
+      ? args.search.replace(/[%_,()]/g, " ").replace(/\s+/g, " ").trim().slice(0, 100)
+      : "";
+  const page = typeof args.page === "number" && Number.isFinite(args.page) && args.page >= 1 ? Math.floor(args.page) : 1;
+  const pageSize =
+    typeof args.page_size === "number" && Number.isFinite(args.page_size) && args.page_size >= 1 && args.page_size <= 50
+      ? Math.floor(args.page_size)
+      : 12;
+
+  const [totalResult, activeResult, inactiveResult] = await Promise.all([
+    context.supabase.from("products").select("id", { count: "exact", head: true }),
+    context.supabase.from("products").select("id", { count: "exact", head: true }).eq("active", true),
+    context.supabase.from("products").select("id", { count: "exact", head: true }).eq("active", false),
+  ]);
+  const countFailure = [totalResult, activeResult, inactiveResult].find((entry) => entry.error);
+  if (countFailure?.error) return failure("list_catalog_products", countFailure.error.message, now);
+  if (totalResult.count === null) {
+    return failure("list_catalog_products", "The catalogue total could not be read.", now);
+  }
+
+  const from = (page - 1) * pageSize;
+  let pageQuery = context.supabase
+    .from("products")
+    .select(
+      "id,name,category_id,subcategory_id,description,price_ngn,stock_quantity,active,created_at,image_url",
+      { count: "exact" },
+    );
+  if (status !== "all") pageQuery = pageQuery.eq("active", status === "active");
+  if (search) pageQuery = pageQuery.ilike("name", `%${search}%`);
+  const { data, error, count } = await pageQuery.order("created_at", { ascending: false }).range(from, from + pageSize - 1);
+  if (error) return failure("list_catalog_products", error.message, now);
+
+  const rows = (data ?? []) as Array<Record<string, unknown>>;
+
+  // Resolve category/subcategory names only for ids the page actually returned.
+  const categoryIds = [...new Set(rows.map((row) => row.category_id).filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const subcategoryIds = [...new Set(rows.map((row) => row.subcategory_id).filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const nameMap = new Map<string, string>();
+  if (categoryIds.length > 0) {
+    const cats = await context.supabase.from("categories").select("id,name").in("id", categoryIds);
+    if (cats.error) return failure("list_catalog_products", cats.error.message, now);
+    for (const row of (cats.data ?? []) as Array<{ id: string; name: string }>) nameMap.set(`c:${row.id}`, row.name);
+  }
+  if (subcategoryIds.length > 0) {
+    const subs = await context.supabase.from("subcategories").select("id,name").in("id", subcategoryIds);
+    if (subs.error) return failure("list_catalog_products", subs.error.message, now);
+    for (const row of (subs.data ?? []) as Array<{ id: string; name: string }>) nameMap.set(`s:${row.id}`, row.name);
+  }
+
+  const products = rows.map((row) => {
+    const mapped: Record<string, unknown> = {
+      id: row.id,
+      name: row.name,
+      selling_price_ngn: row.price_ngn === null || row.price_ngn === undefined ? null : Number(row.price_ngn),
+      stock_quantity: Number(row.stock_quantity ?? 0),
+      active: row.active === true,
+      created_at: row.created_at,
+    };
+    if (typeof row.description === "string" && row.description.trim()) mapped.description = row.description;
+    if (typeof row.image_url === "string" && row.image_url.trim()) mapped.image_url = row.image_url;
+    if (typeof row.category_id === "string") {
+      const name = nameMap.get(`c:${row.category_id}`);
+      if (name) mapped.category = name;
+    }
+    if (typeof row.subcategory_id === "string") {
+      const name = nameMap.get(`s:${row.subcategory_id}`);
+      if (name) mapped.subcategory = name;
+    }
+    return mapped;
+  });
+
+  const filteredTotal = count ?? 0;
+  const totalPages = filteredTotal === 0 ? 0 : Math.ceil(filteredTotal / pageSize);
+  const filterNote =
+    status === "all" && !search
+      ? ""
+      : ` Counts are for the current filter (status=${status}${search ? `, search="${search}"` : ""}); catalog_total_active and catalog_total_inactive are the unfiltered catalogue.`;
+
+  return {
+    tool: "list_catalog_products",
+    data_available: true,
+    read_at: readAt(now),
+    data: {
+      products,
+      pagination: {
+        page,
+        page_size: pageSize,
+        returned: products.length,
+        total_records: filteredTotal,
+        catalog_total_active: activeResult.count ?? 0,
+        catalog_total_inactive: inactiveResult.count ?? 0,
+        total_pages: totalPages,
+        more: page < totalPages,
+      },
+      source: "public.products — the NEXTVO storefront catalogue only.",
+      note: `Supplier discoveries, crawled offers and import-review items are not NEXTVO products and are never included here.${filterNote}${products.length === 0 && filteredTotal === 0 ? " The filter matched zero products." : ""}`,
+    },
+  };
+}
+
 /**
  * Counts the catalogue, and says plainly that a catalogue is not a sales figure.
  *
@@ -726,6 +863,7 @@ async function catalogSummary(context: ToolContext, now: Date): Promise<ToolResu
       total_products: total.count,
       active_products: active.count ?? 0,
       inactive_products: inactive.count ?? 0,
+      source: "public.products — exact count queries, never a page estimate.",
       note: "These are catalogue counts only. They are not sales, and no revenue is implied by a product existing.",
     },
   };
