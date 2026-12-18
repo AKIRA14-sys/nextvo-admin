@@ -7,15 +7,18 @@ import {
   ArchiveRestore,
   Brain,
   Check,
+  Copy,
   CornerDownLeft,
   Download,
   History,
   Loader2,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   ShieldAlert,
   Sparkles,
+  Square,
   Volume2,
   VolumeX,
   X,
@@ -37,6 +40,8 @@ type Turn = {
   content: string;
   meta?: string;
   failed?: boolean;
+  /** Set when the owner pressed Stop: incomplete on purpose, not a failure. */
+  stopped?: boolean;
 };
 
 type ToolResult = { tool: string; data_available: boolean; note?: string; read_at?: string };
@@ -126,6 +131,9 @@ export default function ZenitsuPage() {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  // The in-flight answer's abort handle: Stop cancels the stream on this screen.
+  const abortRef = useRef<AbortController | null>(null);
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversationTitle, setConversationTitle] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
@@ -273,15 +281,18 @@ export default function ZenitsuPage() {
   }
 
   const send = useCallback(
-    async (text: string) => {
+    async (text: string, options?: { keepUser?: boolean }) => {
       const message = text.trim();
       if (!message || sending) return;
 
       // The optimistic user bubble has no id; it is replaced on reload by the stored row.
-      setTurns((current) => [...current, { role: "user", content: message }]);
-      setInput("");
+      // A retry keeps the existing bubble — the message was already sent once.
+      if (!options?.keepUser) setTurns((current) => [...current, { role: "user", content: message }]);
+      if (!options?.keepUser) setInput("");
       setSending(true);
       setError(null);
+      const controller = new AbortController();
+      abortRef.current = controller;
 
       try {
         // No history is sent. The server reads it from the database.
@@ -294,6 +305,7 @@ export default function ZenitsuPage() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message, conversation_id: conversationId, stream: true }),
+          signal: controller.signal,
         });
 
         const isStream =
@@ -389,6 +401,26 @@ export default function ZenitsuPage() {
             }
           }
 
+          // An owner Stop is not a failure: keep whatever text arrived and label it.
+          if (controller.signal.aborted) {
+            setTurns((current) => {
+              const next = [...current];
+              for (let index = next.length - 1; index >= 0; index -= 1) {
+                if (next[index].role === "assistant") {
+                  next[index] = {
+                    ...next[index],
+                    content: next[index].content || "Stopped before an answer arrived.",
+                    stopped: true,
+                    meta: "Stopped by you.",
+                  };
+                  break;
+                }
+              }
+              return next;
+            });
+            return;
+          }
+
           // The stream ended without a terminal event: say so rather than leaving an
           // empty bubble on screen.
           setError("The answer stopped part-way through. Nothing was changed.");
@@ -436,19 +468,61 @@ export default function ZenitsuPage() {
         ]);
         // Refresh the list so titles and ordering reflect the new message.
         void loadHistory({ archived: showArchived, search: searchDebounced });
-      } catch {
-        setError("Could not reach the server. Check your connection and try again.");
-        setTurns((current) => [
-          ...current,
-          { role: "assistant", content: "I could not reach the server.", failed: true },
-        ]);
+      } catch (caught) {
+        const aborted = caught instanceof DOMException && caught.name === "AbortError";
+        if (aborted) {
+          // Owner pressed Stop: keep the partial answer, never call it a server failure.
+          setTurns((current) => {
+            const next = [...current];
+            for (let index = next.length - 1; index >= 0; index -= 1) {
+              if (next[index].role === "assistant") {
+                next[index] = {
+                  ...next[index],
+                  content: next[index].content || "Stopped before an answer arrived.",
+                  stopped: true,
+                  meta: "Stopped by you.",
+                };
+                break;
+              }
+            }
+            return next;
+          });
+        } else {
+          setError("Could not reach the server. Check your connection and try again.");
+          setTurns((current) => [
+            ...current,
+            { role: "assistant", content: "I could not reach the server.", failed: true },
+          ]);
+        }
       } finally {
+        abortRef.current = null;
         setSending(false);
         inputRef.current?.focus();
       }
     },
     [conversationId, sending, loadHistory, showArchived, searchDebounced],
   );
+
+  /**
+   * Re-asks the last user message after a failed or stopped answer. The user bubble is
+   * kept exactly once — a retry must never look like the owner typed the same thing
+   * twice — and the broken assistant bubble is dropped before the new attempt.
+   */
+  const retryLast = useCallback(() => {
+    if (sending) return;
+    const lastUser = [...turns].reverse().find((turn) => turn.role === "user");
+    if (!lastUser) return;
+    setTurns((current) => {
+      const next = [...current];
+      while (next.length > 0) {
+        const last = next[next.length - 1];
+        if (last.role === "assistant" && (last.failed || last.stopped)) next.pop();
+        else break;
+      }
+      return next;
+    });
+    void send(lastUser.content, { keepUser: true });
+  }, [turns, sending, send]);
 
   function startNew() {
     setConversationId(null);
@@ -906,8 +980,15 @@ export default function ZenitsuPage() {
                 style={{
                   alignSelf: turn.role === "user" ? "flex-end" : "flex-start",
                   maxWidth: "86%",
-                  background: turn.role === "user" ? "var(--accent, #4b7dff)" : turn.failed ? "#2a1f22" : "#151b2b",
-                  color: turn.role === "user" ? "#fff" : turn.failed ? "#ffb3bd" : "inherit",
+                  background:
+                    turn.role === "user"
+                      ? "var(--accent, #4b7dff)"
+                      : turn.failed
+                        ? "#2a1f22"
+                        : turn.stopped
+                          ? "#241f14"
+                          : "#151b2b",
+                  color: turn.role === "user" ? "#fff" : turn.failed ? "#ffb3bd" : turn.stopped ? "#ffd9a0" : "inherit",
                   padding: "11px 14px",
                   borderRadius: 14,
                   whiteSpace: "pre-wrap",
@@ -916,7 +997,7 @@ export default function ZenitsuPage() {
                 }}
               >
                 {turn.content}
-                {turn.role === "assistant" && !turn.failed && (
+                {turn.role === "assistant" && !turn.failed && !turn.stopped && (
                   <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
                     <button
                       onClick={() => void speakTurn(index, turn.content)}
@@ -927,6 +1008,30 @@ export default function ZenitsuPage() {
                       {speaking === index ? <Loader2 size={12} className="spin" /> : <Volume2 size={12} />}
                       {speaking === index ? "Speaking" : "Listen"}
                     </button>
+                    <button
+                      onClick={() => {
+                        void navigator.clipboard
+                          .writeText(turn.content)
+                          .then(() => {
+                            setCopiedIndex(index);
+                            window.setTimeout(() => setCopiedIndex(null), 1600);
+                          })
+                          .catch(() => setError("Could not copy — your browser blocked clipboard access."));
+                      }}
+                      title="Copy this reply"
+                      style={listenButton}
+                    >
+                      {copiedIndex === index ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedIndex === index ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                )}
+                {turn.role === "assistant" && (turn.failed || turn.stopped) && (
+                  <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
+                    <button onClick={() => retryLast()} disabled={sending} title="Ask that again" style={listenButton}>
+                      <RotateCcw size={12} /> Retry
+                    </button>
+                    {turn.stopped && <span style={{ fontSize: 11.5, opacity: 0.7 }}>Stopped by you.</span>}
                   </div>
                 )}
                 {turn.meta && (
@@ -969,6 +1074,15 @@ export default function ZenitsuPage() {
               style={{ resize: "none", flex: 1, paddingTop: 11 }}
               disabled={sending}
             />
+            {sending && (
+              <button
+                className="button"
+                onClick={() => abortRef.current?.abort()}
+                title="Stop the answer — the reply so far stays on screen"
+              >
+                <Square size={15} /> Stop
+              </button>
+            )}
             <button className="button primary" onClick={() => void send(input)} disabled={sending || !input.trim()}>
               {sending ? <Loader2 size={16} className="spin" /> : <CornerDownLeft size={16} />} Send
             </button>
