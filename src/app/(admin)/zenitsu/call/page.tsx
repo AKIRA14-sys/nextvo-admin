@@ -69,6 +69,8 @@ export default function CallPage() {
   const [error, setError] = useState<string | null>(null);
   /** Why the call is over when Zenitsu hung up — shown with the ended state. */
   const [hangup, setHangup] = useState<string | null>(null);
+  // The model that actually answered the last turn of this call.
+  const [modelIndicator, setModelIndicator] = useState<string | null>(null);
   /** The owner's setting: written replies during calls. Defaults to visible. */
   const [showWritten, setShowWritten] = useState(true);
   const [voiceState, setVoiceState] = useState<"unknown" | "on" | "off">("unknown");
@@ -352,11 +354,28 @@ export default function CallPage() {
         const payload = (await response.json().catch(() => ({}))) as {
           reply?: string;
           error?: string;
+          provider?: string | null;
+          model?: string | null;
+          fallbackUsed?: boolean;
+          requested?: { used?: boolean; reason?: string } | null;
           voice?: { generated: boolean; reason?: string; audioBase64?: string; contentType?: string };
           unavailable?: string[];
           ended?: boolean;
           endMessage?: string;
         };
+        setModelIndicator(
+          [
+            `Zenitsu is currently using: ${
+              [payload.provider, payload.model].filter(Boolean).join(" — ") || payload.model || "the default model"
+            }`,
+            payload.fallbackUsed ? "fallback used" : null,
+            payload.requested && !payload.requested.used
+              ? `your saved model was not used: ${payload.requested.reason ?? "it is not eligible for this task"}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        );
         if (!response.ok) {
           if (payload.ended) {
             setError(payload.error ?? "The call ended.");
@@ -786,6 +805,14 @@ export default function CallPage() {
               <button className="button danger" onClick={() => void endCall("owner")}>
                 <PhoneOff size={16} /> End call
               </button>
+              {modelIndicator && (
+                <span
+                  style={{ fontSize: 11.5, opacity: 0.65 }}
+                  title="The model that actually answered the last turn — requested vs actual"
+                >
+                  {modelIndicator}
+                </span>
+              )}
               <span style={{ fontSize: 12.5, opacity: 0.65 }}>
                 {remaining > 60 ? `${Math.ceil(remaining / 60)} min left` : `${remaining}s left`}
               </span>

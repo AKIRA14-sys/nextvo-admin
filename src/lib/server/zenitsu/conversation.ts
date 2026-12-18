@@ -79,7 +79,10 @@ export function evidenceProtocol(allowed: ReadonlySet<ToolName>): string {
     ["customer_registrations", "Customer counts and registrations → customer_registrations."],
     ["top_products", "Best sellers / top products → top_products."],
     ["orders_needing_attention", "Orders needing attention → orders_needing_attention."],
-    ["get_current_datetime", "Any date, time, weekday, morning/afternoon/evening, tomorrow/yesterday question → get_current_datetime."],
+    [
+      "get_current_datetime",
+      "Any date, time, weekday, morning/afternoon/evening, tomorrow/yesterday question → get_current_datetime.",
+    ],
     ["get_product_import_reviews", "Pending imports / import queue → get_product_import_reviews."],
     ["request_approval", "Raise a request that needs owner approval → request_approval."],
     ["get_approval_requests", "Pending approvals → get_approval_requests."],
@@ -175,6 +178,10 @@ export type ConversationResult =
       provider: string;
       model: string;
       rounds: number;
+      /** Whether the fallback chain had to answer instead of the first choice. */
+      fallbackUsed?: boolean;
+      /** The owner's saved preference for this turn, and whether it actually ran. */
+      requested?: { provider: string; id: string; used: boolean; reason?: string };
     }
   | { ok: false; message: string; failure: string; toolResults: ToolResult[] };
 
@@ -494,6 +501,7 @@ export async function converse(options: ConversationOptions): Promise<Conversati
       // Owner's panel preference (merged in by loadZenitsuSettings). The gateway only
       // honours it when the model is eligible; otherwise the free chain runs as before.
       forceModel: settings.modelChoice ?? undefined,
+      strictModel: settings.modelStrict,
     };
 
     // Streaming only when the caller asked for it: every other surface (briefings,
@@ -539,6 +547,8 @@ export async function converse(options: ConversationOptions): Promise<Conversati
         provider: result.provider,
         model: result.model,
         rounds: round + 1,
+        fallbackUsed: result.fallbackUsed,
+        requested: result.requested,
       };
     }
 
@@ -602,6 +612,9 @@ export async function runZenitsuTurn(options: {
 }): Promise<{
   text: string;
   provider: string | null;
+  model?: string;
+  fallbackUsed?: boolean;
+  requested?: { provider: string; id: string; used: boolean; reason?: string };
   dataAvailable: boolean;
   unavailable: string[];
   /** Every tool result of the turn, in the model's order — refusals included. */
@@ -657,6 +670,9 @@ export async function runZenitsuTurn(options: {
   return {
     text: result.reply,
     provider: result.provider ?? null,
+    model: result.model,
+    fallbackUsed: result.fallbackUsed,
+    requested: result.requested,
     dataAvailable:
       failedReads.length === 0 &&
       result.toolResults.some(

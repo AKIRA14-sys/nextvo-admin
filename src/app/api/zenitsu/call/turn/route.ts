@@ -153,6 +153,9 @@ export async function POST(request: NextRequest) {
   let answer: {
     text: string;
     provider: string | null;
+    model?: string;
+    fallbackUsed?: boolean;
+    requested?: { provider: string; id: string; used: boolean; reason?: string };
     dataAvailable: boolean;
     unavailable: string[];
     toolResults: Array<{ tool: string; data_available: boolean; refused?: boolean }>;
@@ -258,6 +261,9 @@ export async function POST(request: NextRequest) {
   return json({
     reply: answer.text,
     provider: answer.provider,
+    model: answer.model ?? null,
+    fallbackUsed: answer.fallbackUsed ?? false,
+    requested: answer.requested ?? null,
     dataAvailable: answer.dataAvailable,
     unavailable: answer.unavailable,
     voice,

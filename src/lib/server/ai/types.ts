@@ -25,6 +25,17 @@ export type AiTask =
   | "conversation" // interactive chat with the owner
   | "translation"; // short text, low stakes
 
+/** Every task the gateway knows, for validation and per-task eligibility reports. */
+export const AI_TASKS = [
+  "product_draft",
+  "product_copy",
+  "briefing",
+  "analysis",
+  "classification",
+  "conversation",
+  "translation",
+] as const satisfies readonly AiTask[];
+
 /**
  * Cost class. `paid` models are refused by the registry unless the owner has explicitly
  * opted in, which is the "free-only financial protection" requirement expressed as code
@@ -71,6 +82,8 @@ export type AiRequest = {
    * opt-in preference is ignored by the gateway and the normal free chain runs.
    */
   forceModel?: { provider: ProviderId; id: string };
+  /** Run ONLY the selected model: an ineligible selection fails visibly, never substitutes. */
+  strictModel?: boolean;
 };
 
 /**
@@ -79,7 +92,13 @@ export type AiRequest = {
  * means the model misbehaved rather than the network.
  */
 export type AiFailure =
-  "no_eligible_model" | "budget_exhausted" | "all_unavailable" | "invalid_output" | "timeout" | "provider_error";
+  | "no_eligible_model"
+  | "budget_exhausted"
+  | "all_unavailable"
+  | "invalid_output"
+  | "timeout"
+  | "provider_error"
+  | "strict_model_unavailable";
 
 export type AiAttempt = {
   provider: ProviderId;
@@ -101,6 +120,8 @@ export type AiSuccess = {
   attempts: AiAttempt[];
   /** True when the first choice failed and a later one answered. */
   fallbackUsed: boolean;
+  /** The owner's saved preference for this call, and whether it actually ran. */
+  requested?: { provider: ProviderId; id: string; used: boolean; reason?: string };
 };
 
 export type AiFailureResult = {
@@ -108,6 +129,8 @@ export type AiFailureResult = {
   failure: AiFailure;
   message: string;
   attempts: AiAttempt[];
+  /** Present when a strict-mode selection was the reason nothing ran. */
+  requested?: { provider: ProviderId; id: string; used: boolean; reason?: string };
 };
 
 export type AiResult = AiSuccess | AiFailureResult;

@@ -238,6 +238,8 @@ export async function POST(request: NextRequest) {
       conversation_id: conversationId,
       provider: result.provider,
       model: result.model,
+      fallbackUsed: result.fallbackUsed ?? false,
+      requested: result.requested ?? null,
       stored,
       tool_results: result.toolResults.map((tool) => ({
         tool: tool.tool,
@@ -373,6 +375,8 @@ function buildTurnStream(args: {
             conversation_id: args.conversationId,
             provider: result.provider,
             model: result.model,
+            fallbackUsed: result.fallbackUsed ?? false,
+            requested: result.requested ?? null,
             stored,
             tool_results: result.toolResults.map((tool) => ({
               tool: tool.tool,

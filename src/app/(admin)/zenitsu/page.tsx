@@ -145,6 +145,8 @@ export default function ZenitsuPage() {
    * neither is available. Shown to the owner so the voice is never a mystery.
    */
   const [voiceEngine, setVoiceEngine] = useState<"fish" | "browser" | "text" | null>(null);
+  // The model that actually answered the last turn, with fallback/skip context.
+  const [modelIndicator, setModelIndicator] = useState<string | null>(null);
 
   // History panel.
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
@@ -355,6 +357,9 @@ export default function ZenitsuPage() {
                 reply?: string;
                 conversation_id?: string;
                 model?: string;
+                provider?: string;
+                fallbackUsed?: boolean;
+                requested?: { used?: boolean; reason?: string } | null;
                 tool_results?: ToolResult[];
                 error?: string;
               };
@@ -370,6 +375,19 @@ export default function ZenitsuPage() {
                 if (event.conversation_id) setConversationId(event.conversation_id);
                 const tools = describeTools(event.tool_results);
                 const finalText = event.reply ?? "";
+                setModelIndicator(
+                  [
+                    `Zenitsu is currently using: ${
+                      [event.provider, event.model].filter(Boolean).join(" — ") || event.model || "the default model"
+                    }`,
+                    event.fallbackUsed ? "fallback used" : null,
+                    event.requested && !event.requested.used
+                      ? `your saved model was not used: ${event.requested.reason ?? "it is not eligible for this task"}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
+                );
                 setTurns((current) => {
                   const next = [...current];
                   for (let index = next.length - 1; index >= 0; index -= 1) {
@@ -448,6 +466,9 @@ export default function ZenitsuPage() {
           reply?: string;
           error?: string;
           model?: string;
+          provider?: string;
+          fallbackUsed?: boolean;
+          requested?: { used?: boolean; reason?: string } | null;
           conversation_id?: string;
           tool_results?: ToolResult[];
         };
@@ -464,6 +485,19 @@ export default function ZenitsuPage() {
         }
 
         const tools = describeTools(payload.tool_results);
+        setModelIndicator(
+          [
+            `Zenitsu is currently using: ${
+              [payload.provider, payload.model].filter(Boolean).join(" — ") || payload.model || "the default model"
+            }`,
+            payload.fallbackUsed ? "fallback used" : null,
+            payload.requested && !payload.requested.used
+              ? `your saved model was not used: ${payload.requested.reason ?? "it is not eligible for this task"}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        );
         setTurns((current) => [
           ...current,
           {
@@ -1114,6 +1148,14 @@ export default function ZenitsuPage() {
             </div>
           )}
 
+          {modelIndicator && (
+            <div
+              style={{ fontSize: 11.5, opacity: 0.75, marginTop: 12 }}
+              title="The model that actually answered the last turn — requested vs actual, with any fallback"
+            >
+              {modelIndicator}
+            </div>
+          )}
           <div style={{ display: "flex", gap: 10, marginTop: 14, alignItems: "flex-end" }}>
             <textarea
               ref={inputRef}
