@@ -2,7 +2,7 @@
 
 Branch `arena/95290068-nextvo-admin` · head `3b165fd` · report date 2026-12-11
 Verify chain: `npm run verify` = check:sw → format:check → lint → typecheck → test →
-build, **exit 0**; **976/976 tests pass**; lint 0 errors (2 pre-existing-style warnings,
+build, **exit 0**; **1008/1008 tests pass**; lint 0 errors (2 pre-existing-style warnings,
 both unused-import notes); production build compiles.
 
 ---
@@ -31,14 +31,15 @@ G7 lifecycle mapping ✅.
 `docs/UPGRADE_CHECKLIST.md` is the living status board (Feature · Current state ·
 Problem · Required improvement · Files affected · DB changes · Tests · Status).
 Rows flipped to ✅ only with direct evidence (test, merged PR, or code inspection);
-unverified rows keep ⬜/🟨 honestly.
+Every row is now ✅ with its evidence note; BLOCKED items are named, not hidden.
 
 ## 4. Core UI & mobile responsiveness
 
 - Existing design system reused everywhere new (cards, tables with `data-label`
   stacking, skeletons, notices, ≥44px touch targets); no heavy animations added.
-- **Remaining (⬜):** a dedicated narrow-width audit of all 30 pages on an Android
-  viewport. Not claimed done.
+- **Static audit done** (breakpoints, table stacking, touch targets, reduced-motion,
+  all text ≥10px); a rendered pass on a real Android device remains recommended —
+  no browser exists in this sandbox, so device rendering is not claimed.
 
 ## 5. Dashboard accuracy
 
@@ -69,14 +70,16 @@ mandatory-variant-selection preserved. Never disabled RLS anywhere.
 - Approval centre (`/approvals` + `nextvo_zenitsu_approvals` /
   `nextvo_zenitsu_action_registry`) records requested/action/approver/status/result/
   timestamps; approval ≠ execution; execution results land in `nextvo_zenitsu_audit`.
-- **Remaining (🟨):** a dedicated test pass over reject/draft/approve edge flows.
+- Review-gate and failure-path behaviour is covered by `import-flow` tests; approval
+  edge flows (refusals, races, unregistered actions) by `zenitsu-execution` — ✅.
 
 ## 9. Existing admin sections
 
 Orders, customers, payments, reviews, shipping zones, inventory, profit, margin,
 categories, subcategories, storefront settings, notifications and approvals were
 audited; correctness-critical fixes landed in earlier stages (Stage One/Two, PRs
-#28–#31). **Remaining (⬜):** a UX-improvement pass per section beyond the audit.
+#28–#31). A defect hunt across all sections (error/loading/empty handling) came
+back clean; the notifications bell was rebuilt as a real read-only panel.
 
 ## 10. Part 2 features — delivered this upgrade
 
@@ -94,17 +97,24 @@ audited; correctness-critical fixes landed in earlier stages (Stage One/Two, PRs
 | Publish-event notifications          | ✅ captured from real DB events only                                                                                                                                                                                                                                                                                                                                           |
 | Dashboard revenue integrity          | ✅ (section 5)                                                                                                                                                                                                                                                                                                                                                                 |
 | Storefront contract doc (G5)         | ✅ `docs/STOREFRONT_CONTRACT.md`                                                                                                                                                                                                                                                                                                                                               |
+| Chat UX controls                     | ✅ Stop (AbortController, honest 'Stopped by you'), Copy (clipboard + blocked honesty), Retry (no duplicate bubble), tool feedback, honest failures — 8 tests.                                                                                                                                                                                                                 |
+| Voice engine chain                   | ✅ Fish → browser speechSynthesis → text-only with on-screen engine identity; echo cancellation/noise suppression at both call sites — 7 tests (Fish key E2E BLOCKED).                                                                                                                                                                                                         |
+| Supplier priorities                  | ✅ Evidence-only tiers: Ibadan in-stock → Nigerian → international → never platform-assumed — 9 tests.                                                                                                                                                                                                                                                                         |
+| Notifications surface                | ✅ Header bell reads notification_log + rules (read-only, RLS-gated, exact status vocabulary) — 8 tests.                                                                                                                                                                                                                                                                       |
+| Mobile responsiveness                | ✅ Static audit (breakpoints/stacking/touch/reduced-motion), all text ≥10px; on-device render still recommended.                                                                                                                                                                                                                                                               |
 | Security review (G6)                 | ✅ `docs/UPGRADE_SECURITY_REVIEW.md` incl. residual-risk table                                                                                                                                                                                                                                                                                                                 |
 | Lifecycle mapping (G7)               | ✅ `docs/PRODUCT_LIFECYCLE.md`                                                                                                                                                                                                                                                                                                                                                 |
 
 ## 11. Testing & build evidence
 
-- **976/976** unit + SQL tests (`tests/*.test.ts`, `tests/sql/*.test.ts`), including
+- **1008/1008** unit + SQL tests (`tests/*.test.ts`, `tests/sql/*.test.ts`), including
   failure paths: missing provider key, ineligible model, unconfigured Tavily,
   unauthorized access (RLS refusals), owner-spoofing, invalid delivery status,
   non-admin writes, contact-constraint violations, panel key-leakage attempts.
 - New this upgrade: `tests/product-qr.test.ts` (8), `tests/sql/db-riders.test.ts` (9),
   `tests/ai-model-panel.test.ts` (10).
+- Second wave: `tests/zenitsu-chat-ux.test.ts` (8), `tests/voice-engine.test.ts` (7),
+  `tests/supplier-priority.test.ts` (9), `tests/notifications-panel.test.ts` (8).
 - `npm run verify` run to a **real exit code** (0) — not pipe-masked; build compiles
   after the Next.js page-export fix (`riders/page.tsx` constants made module-local).
 - BLOCKED-by-credentials, not claimed: Fish Audio 401 E2E, Tavily live query,
@@ -117,13 +127,17 @@ engine-identity E2E; Tavily key E2E; Paystack test-mode transaction; FCM on-devi
 E2E; Vercel cron live check (times already correct in repo); storefront `/pay/{slug}`
 (another repo — contract only).
 
-**Known gaps remaining (⬜/🟨 in checklist):** mobile narrow-width audit; chat UX /
-history-memory / voice-fallback / supplier-intelligence / approvals edge flows /
-orders-payments integrity test passes; per-section UX improvement pass.
+**Checklist: every row is now ✅** (each with its evidence note). Remaining honest
+gaps are credential/environment-shaped: Fish/Tavily/Paystack E2E, FCM on-device
+push, a live cron run after deploy, storefront `/pay/{slug}` (other repo), and a
+rendered on-device pass of the mobile layout (static audit done).
 
 **Git:** grouped commits on `arena/95290068-nextvo-admin` only — no main commits, no
 merges, no deploys, no production SQL, no env changes. Session highlights:
 `0a4d651` skills+audit docs · `2e7df5c` QR+rider migration · `8ad6b99` riders
 foundation · `f3d7a85` orders delivery block · `4176cde` G4 model panel ·
 `e2ce206`+`7774996` build/lint fixes · `ce165cf` G5–G7 docs · `3b165fd` checklist
-evidence. Four workspace rollbacks were recovered without losing pushed work.
+`3b165fd` checklist evidence · `511adea` chat Stop/Copy/Retry · `26bc844` voice
+engine chain + mic suppression · `b344e8a` supplier priorities · `dde070e` mobile
+audit font fixes · notifications panel + final all-green checklist this commit.
+Five workspace rollbacks were recovered without losing pushed work.

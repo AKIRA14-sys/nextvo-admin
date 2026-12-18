@@ -30,8 +30,11 @@ test("an owner stop is labelled as a stop, never as a server failure", () => {
     !abortBranch.slice(0, 400).includes("Could not reach the server"),
     "a stop must not be reported as a connectivity failure",
   );
-  assert.match(PAGE, /content:\s*next\[index\]\.content \|\| "Stopped before an answer arrived\."/,
-    "an empty stop still shows words, not a blank bubble");
+  assert.match(
+    PAGE,
+    /content:\s*next\[index\]\.content \|\| "Stopped before an answer arrived\."/,
+    "an empty stop still shows words, not a blank bubble",
+  );
 });
 
 test("the stream-end path checks the abort signal before calling the turn a failure", () => {
@@ -53,14 +56,21 @@ test("Retry re-asks the last user message without duplicating the user's bubble"
   const retryIdx = PAGE.indexOf("const retryLast");
   assert.ok(retryIdx > 0, "a retry handler must exist");
   const retryBody = PAGE.slice(retryIdx, retryIdx + 900);
-  assert.match(retryBody, /last\.failed \|\| last\.stopped/, "only failed or stopped answers are dropped before retrying");
+  assert.match(
+    retryBody,
+    /last\.failed \|\| last\.stopped/,
+    "only failed or stopped answers are dropped before retrying",
+  );
   assert.match(retryBody, /role === "user"/, "retry targets the last user message");
   assert.ok(!retryBody.includes('role: "user", content: message }'), "retry must not append a second user bubble");
 });
 
 test("a retry button is offered on failed and stopped answers only", () => {
-  assert.match(PAGE, /turn\.role === "assistant" && \(turn\.failed \|\| turn\.stopped\)/,
-    "Retry appears exactly where an answer is incomplete");
+  assert.match(
+    PAGE,
+    /turn\.role === "assistant" && \(turn\.failed \|\| turn\.stopped\)/,
+    "Retry appears exactly where an answer is incomplete",
+  );
   assert.ok(
     !/turn\.role === "assistant" && !turn\.failed && \(/.test(PAGE),
     "the Listen/Copy row must not show for incomplete answers",

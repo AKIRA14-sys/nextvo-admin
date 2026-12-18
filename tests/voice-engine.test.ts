@@ -30,8 +30,11 @@ test("a Fish failure falls back to the browser's speech synthesis, guarded by a 
 });
 
 test("when neither engine exists the reply says text-only instead of pretending", () => {
-  assert.match(CHAT, /No browser voice is available either — use the written reply above\./,
-    "the total-failure message names the written reply");
+  assert.match(
+    CHAT,
+    /No browser voice is available either — use the written reply above\./,
+    "the total-failure message names the written reply",
+  );
   assert.match(CHAT, /voiceEngine\("text"\)|setVoiceEngine\("text"\)/, "the engine state records text-only");
 });
 
