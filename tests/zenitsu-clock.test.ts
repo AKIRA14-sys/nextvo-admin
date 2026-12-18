@@ -108,7 +108,7 @@ describe("prompt injection — fresh every turn, never cached", () => {
 describe("get_current_datetime tool", () => {
   it("is declared, dispatched and allowed in both chat and call", () => {
     assert.ok(toolsSrc.includes('name: "get_current_datetime"'), "definition exists");
-    assert.ok(toolsSrc.includes('currentLagosClock(now)'), "dispatch reads the live clock");
+    assert.ok(toolsSrc.includes("currentLagosClock(now)"), "dispatch reads the live clock");
     assert.ok(toolsSrc.includes('| "get_current_datetime"'), "part of the ToolName union");
     assert.ok(conversationSrc.includes('"get_current_datetime"'), "present in the tool sets");
     const chatIdx = conversationSrc.indexOf("export const CHAT_TOOLS");

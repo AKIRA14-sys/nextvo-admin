@@ -80,7 +80,10 @@ describe("evidence protocol — question → required tool", () => {
     assert.ok(/not NEXTVO products/.test(chat), "supplier/import data is excluded");
     assert.ok(/never mix supplier prices or supplier stock with store figures/.test(chat));
     assert.ok(/offer the next page/.test(chat), "pagination is explained, not hidden");
-    assert.ok(/usable only if a tool in THIS reply produced it/.test(chat), "model-written numbers need same-turn evidence");
+    assert.ok(
+      /usable only if a tool in THIS reply produced it/.test(chat),
+      "model-written numbers need same-turn evidence",
+    );
   });
 
   it("is filtered to the surface: a call only gets rules for tools a call can run", () => {

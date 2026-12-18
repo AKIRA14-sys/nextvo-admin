@@ -187,8 +187,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     name: "list_catalog_products",
     description:
       "List real products from the NEXTVO storefront catalogue (public.products) with exact totals and pagination: name, price, stock, active status, created date, description/image when present. Use for any question about specific product names, prices, stock or 'which products'. Supplier discoveries and import-review items are NOT products and never appear here.",
-    args:
-      '{ status?: "active" | "inactive" | "all", search?: string (matches product name), page?: number (1-based), page_size?: number (1-50, default 12) }',
+    args: '{ status?: "active" | "inactive" | "all", search?: string (matches product name), page?: number (1-based), page_size?: number (1-50, default 12) }',
     kind: "read",
   },
   {
@@ -728,18 +727,19 @@ type CatalogListArgs = {
  * discoveries and the import-review queue — which live in their own tables — out of
  * what this tool reports.
  */
-async function listCatalogProducts(
-  context: ToolContext,
-  now: Date,
-  rawArgs: unknown,
-): Promise<ToolResult> {
+async function listCatalogProducts(context: ToolContext, now: Date, rawArgs: unknown): Promise<ToolResult> {
   const args = (rawArgs ?? {}) as CatalogListArgs;
   const status = args.status === "active" || args.status === "inactive" ? args.status : "all";
   const search =
     typeof args.search === "string"
-      ? args.search.replace(/[%_,()]/g, " ").replace(/\s+/g, " ").trim().slice(0, 100)
+      ? args.search
+          .replace(/[%_,()]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 100)
       : "";
-  const page = typeof args.page === "number" && Number.isFinite(args.page) && args.page >= 1 ? Math.floor(args.page) : 1;
+  const page =
+    typeof args.page === "number" && Number.isFinite(args.page) && args.page >= 1 ? Math.floor(args.page) : 1;
   const pageSize =
     typeof args.page_size === "number" && Number.isFinite(args.page_size) && args.page_size >= 1 && args.page_size <= 50
       ? Math.floor(args.page_size)
@@ -759,20 +759,29 @@ async function listCatalogProducts(
   const from = (page - 1) * pageSize;
   let pageQuery = context.supabase
     .from("products")
-    .select(
-      "id,name,category_id,subcategory_id,description,price_ngn,stock_quantity,active,created_at,image_url",
-      { count: "exact" },
-    );
+    .select("id,name,category_id,subcategory_id,description,price_ngn,stock_quantity,active,created_at,image_url", {
+      count: "exact",
+    });
   if (status !== "all") pageQuery = pageQuery.eq("active", status === "active");
   if (search) pageQuery = pageQuery.ilike("name", `%${search}%`);
-  const { data, error, count } = await pageQuery.order("created_at", { ascending: false }).range(from, from + pageSize - 1);
+  const { data, error, count } = await pageQuery
+    .order("created_at", { ascending: false })
+    .range(from, from + pageSize - 1);
   if (error) return failure("list_catalog_products", error.message, now);
 
   const rows = (data ?? []) as Array<Record<string, unknown>>;
 
   // Resolve category/subcategory names only for ids the page actually returned.
-  const categoryIds = [...new Set(rows.map((row) => row.category_id).filter((id): id is string => typeof id === "string" && id.length > 0))];
-  const subcategoryIds = [...new Set(rows.map((row) => row.subcategory_id).filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const categoryIds = [
+    ...new Set(
+      rows.map((row) => row.category_id).filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  ];
+  const subcategoryIds = [
+    ...new Set(
+      rows.map((row) => row.subcategory_id).filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  ];
   const nameMap = new Map<string, string>();
   if (categoryIds.length > 0) {
     const cats = await context.supabase.from("categories").select("id,name").in("id", categoryIds);

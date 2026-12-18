@@ -68,10 +68,8 @@ function mockClient(config: MockConfig): { client: SupabaseClient; log: QueryRec
       qb.in = (col: string) => chain(`in:${col}`)();
       qb.order = (col: string) => chain(`order:${col}`)();
       qb.range = (a: number, b: number) => chain(`range:${a}-${b}`)();
-      qb.then = (
-        resolve: (value: unknown) => unknown,
-        reject: (reason: unknown) => unknown,
-      ) => Promise.resolve(build(rec)).then(resolve, reject);
+      qb.then = (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
+        Promise.resolve(build(rec)).then(resolve, reject);
       return qb;
     },
   };
@@ -126,7 +124,10 @@ describe("list_catalog_products — exact totals and honest pagination", () => {
   it("applies the active/inactive filter and says the counts are filtered", async () => {
     const { client, log } = mockClient({ total: 30, active: 26, inactive: 4, pageRows: [], pageCount: 26 });
     const result = await runTool({ name: "list_catalog_products", args: { status: "active" } }, ctx(client));
-    assert.ok(log.some((rec) => rec.table === "products" && rec.ops.includes("eq:active=true")), "the filter reaches SQL");
+    assert.ok(
+      log.some((rec) => rec.table === "products" && rec.ops.includes("eq:active=true")),
+      "the filter reaches SQL",
+    );
     const data = (result as { data: Record<string, unknown> }).data;
     assert.ok(String(data.note).includes("status=active"), "the note explains what the totals cover");
     assert.equal((data.pagination as Record<string, unknown>).total_records, 26);
@@ -154,7 +155,7 @@ describe("list_catalog_products — exact totals and honest pagination", () => {
       ],
     });
     const result = await runTool({ name: "list_catalog_products", args: {} }, ctx(client));
-    const product = ((result as { data: { products: Array<Record<string, unknown>> } }).data.products)[0];
+    const product = (result as { data: { products: Array<Record<string, unknown>> } }).data.products[0];
     assert.equal(product.name, "Bare product");
     assert.equal(product.selling_price_ngn, 500);
     assert.equal(product.stock_quantity, 7);

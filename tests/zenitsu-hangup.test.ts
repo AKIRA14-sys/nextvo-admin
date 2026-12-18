@@ -118,7 +118,10 @@ describe("turn route: detection runs before the AI generation, end only after DB
 });
 
 describe("browser endCall: validates the PATCH, retries, never fakes success", () => {
-  const block = callPage.slice(callPage.indexOf("const endCall"), callPage.indexOf("}, []);", callPage.indexOf("const endCall")));
+  const block = callPage.slice(
+    callPage.indexOf("const endCall"),
+    callPage.indexOf("}, []);", callPage.indexOf("const endCall")),
+  );
 
   it("silences mic and playback before the network call", () => {
     const stopIdx = block.indexOf("playerRef.current?.stop()");
