@@ -173,11 +173,14 @@ export default function CallPage() {
   }, [state]);
 
   const endCall = useCallback(async (reason: "owner" | "timeout" | "error" | "network" = "owner") => {
+    // Dedupe: a double tap, a tool-confirmed end racing the button, and a retry after
+    // failure all funnel through here — one attempt at a time.
     if (endedRef.current) return;
     endedRef.current = true;
 
     // Silence and stop listening before the network call, so the owner never hears
-    // Zenitsu finish a sentence after hanging up.
+    // Zenitsu finish a sentence after hanging up, and no recognition restart can fire
+    // after the hangup was even requested.
     playerRef.current?.stop();
     controllerRef.current?.stop();
     pendingReplyRef.current = null;
@@ -188,17 +191,43 @@ export default function CallPage() {
       return;
     }
     setState("ending");
-    try {
-      await fetch("/api/zenitsu/call", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: id, reason }),
-      });
-    } catch {
-      // The session will be swept by the timeout path; losing the end call is not worth
-      // blocking the UI on.
+
+    // The server must confirm. A non-2xx response or a dead network is a FAILED end —
+    // showing "Call ended" over it would be a fake success, and the session row would
+    // still read active behind the UI. One idempotent retry (nextvo_call_end coalesces
+    // repeats), then honest recovery: local silence kept, mic off, End call available.
+    let lastFailure = "";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const response = await fetch("/api/zenitsu/call", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId: id, reason }),
+        });
+        if (response.ok) {
+          setError(null);
+          setState("ended");
+          return;
+        }
+        const body = (await response.json().catch(() => ({}))) as { error?: string };
+        lastFailure = body.error
+          ? `The server refused to end the call: ${body.error}`
+          : `The server refused to end the call (HTTP ${response.status}).`;
+      } catch {
+        lastFailure = "The network failed while ending the call.";
+      }
+      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 500));
     }
-    setState("ended");
+
+    // Both attempts failed. The interface must not display a successful server-side
+    // hangup: the session may still be open, so we return to the live controls (mic
+    // already stopped) with the failure on screen, End call ready to press again, and
+    // the server-side timeout sweep as the backstop.
+    endedRef.current = false;
+    setState("live");
+    setError(
+      `${lastFailure} The microphone is off — press End call to retry. The session is also swept by the call timeout.`,
+    );
   }, []);
 
   // The cap is enforced server-side as well; this is the polite half.
@@ -384,7 +413,11 @@ export default function CallPage() {
       hasGetUserMedia: typeof navigator.mediaDevices?.getUserMedia === "function",
       isSecureContext: window.isSecureContext,
       request: async () => {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          // Acoustic feedback suppression: without echo cancellation the speaker's
+          // voice re-enters the mic and the call howls on loudspeaker.
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
         const label = stream.getAudioTracks()[0]?.label ?? null;
         // Not recorded; the tracks are released at once and the recogniser opens its own
         // capture. Holding the device would light the recording indicator for nothing.

@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { lagosDayRange } from "@/lib/lagos-time";
 import { endsBeforeShopStart, isForwardLooking, parseRange, shopStartLabel, startsBeforeShopStart } from "./dates";
 import { runSupplierTool } from "./supplier-tools";
+import { currentLagosClock } from "./clock";
 
 /**
  * Zenitsu's tool layer.
@@ -78,6 +79,7 @@ export type ToolName =
   | "top_products"
   | "orders_needing_attention"
   | "catalog_summary"
+  | "get_current_datetime"
   | "request_approval"
   | "get_approval_requests"
   | "end_current_call"
@@ -179,6 +181,13 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     description:
       "Read approval requests and their status: pending, approved, rejected, plus the owner's decision note and timestamp. A decision belongs to the owner in the approval centre — this tool only reads it. Supplier purchases, refunds, commitments, publishing and price changes always need approval; never act on them without one.",
     args: '{"status": "pending"|"approved"|"rejected"|"expired", "limit": number} — omit both for pending',
+  },
+  {
+    name: "get_current_datetime",
+    description:
+      "Read the authoritative current date and time from the server clock in Africa/Lagos: date, time, weekday, timezone, UTC and local ISO. Use this for every 'what time / what date / what day / morning or evening / tomorrow / yesterday / days until' question — never compute time from memory.",
+    args: "{}",
+    kind: "read",
   },
   {
     name: "end_current_call",
@@ -382,6 +391,15 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
         return await topProducts(call.args ?? {}, context, now);
       case "orders_needing_attention":
         return await ordersNeedingAttention(call.args ?? {}, context, now);
+      case "get_current_datetime": {
+        const clock = currentLagosClock(now);
+        return {
+          tool: "get_current_datetime",
+          data_available: true,
+          read_at: readAt(now),
+          data: clock,
+        };
+      }
       case "catalog_summary":
         return await catalogSummary(context, now);
       case "request_approval":

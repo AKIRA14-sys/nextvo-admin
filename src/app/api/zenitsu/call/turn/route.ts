@@ -5,6 +5,7 @@ import { isUuid } from "@/lib/server/zenitsu/history";
 import { readFishConfig, speak } from "@/lib/server/voice/fish";
 import { MAX_CALL_SECONDS, MAX_TURN_CHARS, voiceForCall } from "@/lib/server/zenitsu/call";
 import { CALL_TOOLS, runZenitsuTurn } from "@/lib/server/zenitsu/conversation";
+import { detectHangupRequest, HANGUP_GOODBYE } from "@/lib/server/zenitsu/hangup";
 import { loadZenitsuSettings } from "@/lib/zenitsu-settings";
 import { getSupabaseAdminClient } from "@/lib/supabase/admin";
 
@@ -97,6 +98,54 @@ export async function POST(request: NextRequest) {
     p_at_seconds: atSeconds ?? null,
   });
   if (ownerTurn.error) return json({ error: ownerTurn.error.message }, 409);
+
+  // Deterministic hangup. An essential control function must not depend on the model
+  // parsing a request correctly, so the owner's own words are checked against the
+  // hangup phrases BEFORE another AI generation is started. The flow reuses the same
+  // secure `nextvo_call_end` RPC as the tool and the red button (admin-scoped and
+  // idempotent), records the goodbye while the session is still live, and returns
+  // `ended: true` only after the database confirms `ended_at` — never on its word.
+  if (detectHangupRequest(text)) {
+    const serviceClientEarly = getSupabaseAdminClient();
+    const earlyWriter = serviceClientEarly ?? context.supabase;
+    // Written before nextvo_call_end: the turn RPC refuses new turns on an ended
+    // session, by design. Failure to record the goodbye must not keep the call open.
+    await earlyWriter.rpc("nextvo_call_add_turn", {
+      p_session_id: sessionId,
+      p_role: "zenitsu",
+      p_content: HANGUP_GOODBYE,
+      p_origin: serviceClientEarly ? "server" : "typed",
+      p_at_seconds: atSeconds ?? null,
+    });
+
+    const endAttempt = await context.supabase.rpc("nextvo_call_end", {
+      p_id: sessionId,
+      p_reason: "owner",
+    });
+    if (endAttempt.error) {
+      // Honest failure: the session may still be open, so no `ended` claim leaves here.
+      return json({ error: `The call could not be ended (${endAttempt.error.message}).` }, 500);
+    }
+    const confirm = await context.supabase
+      .from("nextvo_call_sessions")
+      .select("ended_at,ended_reason")
+      .eq("id", sessionId)
+      .maybeSingle();
+    const confirmedRow = confirm.data as { ended_at?: string | null; ended_reason?: string | null } | null;
+    if (confirm.error || !confirmedRow?.ended_at) {
+      return json({ error: "The hangup was requested but could not be confirmed. Press End call to retry." }, 500);
+    }
+    return json({
+      reply: HANGUP_GOODBYE,
+      provider: null,
+      dataAvailable: true,
+      unavailable: [],
+      voice: { generated: false, reason: "The call ended, so no audio was generated." },
+      ended: true,
+      end_reason: confirmedRow.ended_reason ?? "owner",
+      endMessage: "The call has ended.",
+    });
+  }
 
   // The answer comes from the same engine as chat — same tools, same permissions, same
   // memory — because a call is a different channel, not a different assistant. What

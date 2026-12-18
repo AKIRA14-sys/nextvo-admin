@@ -4,6 +4,7 @@ import type { AiMessage } from "../ai/types";
 import { ZENITSU_CHAT_TASK, ZENITSU_SYSTEM_PROMPT } from "./agent";
 import { addressRule, DEFAULT_ZENITSU_SETTINGS, instructionsBlock, type ZenitsuSettings } from "@/lib/zenitsu-settings";
 import { describeTools, runTool, TOOL_DEFINITIONS, type ToolCall, type ToolName, type ToolResult } from "./tools";
+import { clockPromptBlock } from "./clock";
 
 /**
  * The Zenitsu conversation loop.
@@ -68,6 +69,7 @@ export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "top_products",
   "orders_needing_attention",
   "catalog_summary",
+  "get_current_datetime",
   "request_approval",
   "search_web_products",
   "research_product_market",
@@ -104,6 +106,7 @@ export const CALL_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "top_products",
   "orders_needing_attention",
   "catalog_summary",
+  "get_current_datetime",
   "get_supplier_product_details",
   "get_product_import_reviews",
   "get_crawler_status",
@@ -402,6 +405,10 @@ export async function converse(options: ConversationOptions): Promise<Conversati
   const settings = options.settings ?? DEFAULT_ZENITSU_SETTINGS;
   const systemParts = [ZENITSU_SYSTEM_PROMPT, toolProtocol(allowed)];
 
+  // The live clock, rebuilt from a fresh server timestamp on EVERY turn — before the
+  // address rule and instructions so no later block can talk the model out of it.
+  systemParts.push(clockPromptBlock(now()));
+
   // The address rule sits directly after the fixed layers: it is a correction to how the
   // assistant speaks, so it must be read before any owner-supplied business context.
   const address = addressRule(settings);
@@ -439,6 +446,9 @@ export async function converse(options: ConversationOptions): Promise<Conversati
       // Bounded by parseZenitsuSettings: a stored 40 arrives here as 1.
       temperature: settings.temperature,
       maxTokens: settings.maxReplyTokens,
+      // Owner's panel preference (merged in by loadZenitsuSettings). The gateway only
+      // honours it when the model is eligible; otherwise the free chain runs as before.
+      forceModel: settings.modelChoice ?? undefined,
     };
 
     // Streaming only when the caller asked for it: every other surface (briefings,
