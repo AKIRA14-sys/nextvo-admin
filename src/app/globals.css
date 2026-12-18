@@ -1099,13 +1099,13 @@ textarea:focus-visible {
     gap: 15px;
     padding: 6px 0;
     border: 0;
-    font-size: 11px;
+    font-size: 12px;
   }
   .data-table td::before {
     content: attr(data-label);
     text-transform: uppercase;
     letter-spacing: 0.6px;
-    font-size: 9px;
+    font-size: 10px;
     color: #74839b;
     flex: none;
   }
@@ -1150,7 +1150,7 @@ textarea:focus-visible {
     min-height: 48px;
     color: #8592a7;
     border-radius: 12px;
-    font-size: 9px;
+    font-size: 10px;
   }
   .bottom-link.active {
     color: #6d91ff;
@@ -1159,7 +1159,7 @@ textarea:focus-visible {
     filter: drop-shadow(0 0 5px #4276fb70);
   }
   .bottom-link span {
-    font-size: 9px;
+    font-size: 10px;
   }
   .bottom-link.active:after {
     content: "";
@@ -1205,7 +1205,8 @@ textarea:focus-visible {
     font-size: 20px;
   }
   .bottom-link {
-    font-size: 8px;
+    /* Was 8px: unreadable on a phone. Compact, but never tiny. */
+    font-size: 10px;
   }
   .page-heading h1 {
     font-size: 22px;

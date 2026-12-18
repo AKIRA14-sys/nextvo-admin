@@ -2185,7 +2185,7 @@ export default function ProductEditorPage() {
                         padding: "2px 4px",
                         background: "#080b12d9",
                         borderRadius: 5,
-                        fontSize: 8,
+                        fontSize: 10,
                       }}
                     >
                       {index === 0 ? "MAIN" : index + 1}
@@ -2208,7 +2208,7 @@ export default function ProductEditorPage() {
                                 : "#080b12d9",
                           borderRadius: 5,
                           color: "#fff",
-                          fontSize: 9,
+                          fontSize: 10,
                           textAlign: "center",
                         }}
                       >
@@ -2240,7 +2240,7 @@ export default function ProductEditorPage() {
                           background: "#080b12d9",
                           borderRadius: 5,
                           color: "#d7e5ff",
-                          fontSize: 9,
+                          fontSize: 10,
                         }}
                       >
                         SOURCE
