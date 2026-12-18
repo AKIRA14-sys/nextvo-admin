@@ -30,8 +30,8 @@ test("ZENITSU and its approval centre live in their own group", () => {
   const assistant = adminNav.filter((item) => item.group === "ASSISTANT");
   assert.deepEqual(
     assistant.map((item) => item.href),
-    ["/zenitsu", "/zenitsu/call", "/zenitsu/suppliers", "/zenitsu/settings", "/approvals"],
-    "chat, call, suppliers, settings and the approval centre together",
+    ["/zenitsu", "/zenitsu/call", "/zenitsu/suppliers", "/zenitsu/settings", "/ai-management", "/approvals"],
+    "chat, call, suppliers, settings, AI management and the approval centre together",
   );
 
   // Every item belongs to a declared group, and hrefs are unique — a duplicate href

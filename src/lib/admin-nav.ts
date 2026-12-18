@@ -3,6 +3,7 @@ import {
   Bike,
   Bot,
   Boxes,
+  BrainCircuit,
   CircleDollarSign,
   ClipboardCheck,
   ClipboardList,
@@ -72,6 +73,7 @@ export const adminNav: readonly AdminNavItem[] = [
   { label: "Call Zenitsu", href: "/zenitsu/call", icon: Phone, group: "ASSISTANT" },
   { label: "Zenitsu Suppliers", href: "/zenitsu/suppliers", icon: Globe, group: "ASSISTANT" },
   { label: "Zenitsu Settings", href: "/zenitsu/settings", icon: SlidersHorizontal, group: "ASSISTANT" },
+  { label: "AI Management", href: "/ai-management", icon: BrainCircuit, group: "ASSISTANT" },
   { label: "Approvals", href: "/approvals", icon: ClipboardCheck, group: "ASSISTANT" },
 ];
 

@@ -45,6 +45,8 @@ const bodySchema = z.object({
   task: z.string().max(30).optional(),
   /** Strict mode flag written alongside a save. */
   strict: z.boolean().optional(),
+  /** Optional playground message for a test (replaces the one-word ping). */
+  message: z.string().max(500).optional(),
 });
 
 type SettingsRowValue = {
@@ -217,8 +219,13 @@ export async function POST(request: NextRequest) {
     {
       task,
       agent: "zenitsu",
-      messages: [{ role: "user", content: "Reply with the single word: ok." }],
-      maxTokens: 16,
+      messages: [
+        {
+          role: "user",
+          content: parsed.data.message?.trim() || "Reply with the single word: ok.",
+        },
+      ],
+      maxTokens: parsed.data.message?.trim() ? 400 : 16,
       temperature: 0,
       timeoutMs: 20_000,
       forceModel: choice,
@@ -258,7 +265,17 @@ export async function POST(request: NextRequest) {
   }
 
   if (parsed.data.action === "test") {
-    return json({ ok: true, saved: false, tested: choice, latencyMs, task, supportedTasks });
+    return json({
+      ok: true,
+      saved: false,
+      tested: choice,
+      latencyMs,
+      task,
+      supportedTasks,
+      // A short excerpt of what THIS model said — proof for the playground, capped so
+      // a test reply can never flood the response.
+      replyText: "text" in result ? result.text.slice(0, 400) : "",
+    });
   }
 
   // save / revert — only reached after a green result about the chosen model.
