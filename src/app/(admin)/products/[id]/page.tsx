@@ -137,6 +137,34 @@ type ProductForm = {
   new_arrival: boolean;
 };
 
+/**
+ * Pre-order configuration, kept apart from ProductForm because it is written through its
+ * own admin-guarded function (`nextvo_admin_save_product_preorder`) after the product
+ * itself saves. `loadedMode` remembers the fulfilment type as it was read, so switching
+ * modes can be confirmed as an actual change rather than on every save.
+ */
+type PreorderDraft = {
+  isPreorder: boolean;
+  accepting: boolean;
+  minDays: string;
+  maxDays: string;
+  message: string;
+  supplierCost: string;
+  shippingCost: string;
+  loadedMode: string;
+};
+
+const initialPreorder: PreorderDraft = {
+  isPreorder: false,
+  accepting: false,
+  minDays: "14",
+  maxDays: "25",
+  message: "",
+  supplierCost: "",
+  shippingCost: "",
+  loadedMode: "in_stock",
+};
+
 const blankVariant: Variant = { label: "", sku: "", price: "", stock: "", options: "" };
 const initialForm: ProductForm = {
   name: "",
@@ -368,6 +396,44 @@ export default function ProductEditorPage() {
   const [copyingSupplierImages, setCopyingSupplierImages] = useState(false);
   const [uploadProgress, setUploadProgress] = useState({ complete: 0, total: 0, current: "" });
   const [retryAction, setRetryAction] = useState<"draft" | "published" | "current" | null>(null);
+  const [preorder, setPreorder] = useState<PreorderDraft>(initialPreorder);
+
+  // Derived on every render so the panel can never show a total or a profit that has
+  // drifted from what is in the inputs. An empty cost stays empty (null), which keeps
+  // "we do not know" distinct from "it cost nothing".
+  const preorderSupplierCost = preorder.supplierCost.trim() === "" ? null : Number(preorder.supplierCost);
+  const preorderShippingCost = preorder.shippingCost.trim() === "" ? null : Number(preorder.shippingCost);
+  const preorderTotalCost =
+    preorderSupplierCost === null && preorderShippingCost === null
+      ? null
+      : (preorderSupplierCost ?? 0) + (preorderShippingCost ?? 0);
+  const preorderSellingPrice = form.price.trim() === "" ? null : Number(form.price);
+  const preorderProfit =
+    preorderTotalCost === null || preorderSellingPrice === null || !Number.isFinite(preorderSellingPrice)
+      ? null
+      : preorderSellingPrice - preorderTotalCost;
+
+  /**
+   * Switching fulfilment mode changes what FUTURE orders capture. Existing orders are
+   * never rewritten — the snapshot lives on the order item — so the confirmation says
+   * exactly that instead of implying history will move.
+   */
+  function togglePreorder(next: boolean) {
+    const nextMode = next ? "pre_order" : "in_stock";
+    if (preorder.loadedMode !== nextMode) {
+      const confirmed = window.confirm(
+        next
+          ? "Switch this product to Pre-Order?\n\nFuture orders will capture the delivery window, message and supplier costs shown below. Orders already placed keep the fulfilment type they were placed with."
+          : "Switch this product back to In-Stock?\n\nFuture orders will be treated as in-stock. Orders already placed keep the fulfilment type and history they already have.",
+      );
+      if (!confirmed) return;
+    }
+    setPreorder((current) => ({
+      ...current,
+      isPreorder: next,
+      accepting: next ? current.accepting : false,
+    }));
+  }
   const [processingImages, setProcessingImages] = useState(false);
   const [retryImageSelection, setRetryImageSelection] = useState(false);
   const [saveOutcomeUncertain, setSaveOutcomeUncertain] = useState(false);
@@ -663,6 +729,22 @@ export default function ProductEditorPage() {
               supplier_currency: draft.product.supplier_reference_currency || "NGN",
               status: "draft",
             });
+            // The importer's pre-order panel arrives with the draft. It only pre-fills:
+            // every value is validated again here and by the database before saving.
+            const handoffPreorder = draft.product.preorder;
+            if (handoffPreorder) {
+              setPreorder((current) => ({
+                ...current,
+                isPreorder: handoffPreorder.is_preorder,
+                accepting: handoffPreorder.is_preorder,
+                minDays: handoffPreorder.min_days == null ? current.minDays : String(handoffPreorder.min_days),
+                maxDays: handoffPreorder.max_days == null ? current.maxDays : String(handoffPreorder.max_days),
+                message: handoffPreorder.message ?? current.message,
+                supplierCost: handoffPreorder.supplier_cost == null ? "" : String(handoffPreorder.supplier_cost),
+                shippingCost: handoffPreorder.shipping_cost == null ? "" : String(handoffPreorder.shipping_cost),
+                loadedMode: "in_stock",
+              }));
+            }
             setPhotos(
               draft.product.images.map((image) => ({
                 id: crypto.randomUUID(),
@@ -819,6 +901,20 @@ export default function ProductEditorPage() {
         status: details.status || (product.active ? "published" : "unpublished"),
         featured: product.featured === true,
         new_arrival: product.is_new_arrival === true,
+      });
+      const loadedMode = product.fulfilment_type === "pre_order" ? "pre_order" : "in_stock";
+      setPreorder({
+        isPreorder: loadedMode === "pre_order",
+        accepting: product.preorder_enabled === true,
+        minDays: String(product.preorder_delivery_min_days ?? 14),
+        maxDays: String(product.preorder_delivery_max_days ?? 25),
+        message: typeof product.preorder_message === "string" ? product.preorder_message : "",
+        supplierCost: details.preorder_supplier_cost_ngn == null ? "" : String(details.preorder_supplier_cost_ngn),
+        shippingCost:
+          details.preorder_supplier_shipping_cost_ngn == null
+            ? ""
+            : String(details.preorder_supplier_shipping_cost_ngn),
+        loadedMode,
       });
       setKeyFeatures(normalizeFeatures(attrs.key_features));
       const guides = readGuides(attrs);
@@ -1685,6 +1781,29 @@ export default function ProductEditorPage() {
           };
         });
 
+      // Pre-order inputs are checked before any network call, so a bad window or a
+      // negative cost fails while nothing has been written yet.
+      if (preorder.isPreorder) {
+        const minDays = Number(preorder.minDays);
+        const maxDays = Number(preorder.maxDays);
+        if (!Number.isInteger(minDays) || minDays < 0)
+          throw new Error("Pre-order minimum delivery days must be a whole number of zero or more.");
+        if (!Number.isInteger(maxDays) || maxDays < minDays)
+          throw new Error(
+            "Pre-order maximum delivery days must be a whole number greater than or equal to the minimum.",
+          );
+        if (preorder.message.trim().length > 1000)
+          throw new Error("The pre-order message must be 1000 characters or fewer.");
+        for (const [label, raw] of [
+          ["Supplier product cost", preorder.supplierCost],
+          ["Supplier shipping cost", preorder.shippingCost],
+        ] as const) {
+          if (raw.trim() === "") continue;
+          const value = Number(raw);
+          if (!Number.isFinite(value) || value < 0) throw new Error(`${label} cannot be negative.`);
+        }
+      }
+
       phase = "saving";
       const { data: savedId, error: saveError } = await db.rpc("nextvo_admin_save_product", {
         p_product: product,
@@ -1699,6 +1818,24 @@ export default function ProductEditorPage() {
         throw saveError;
       }
       if (!savedId) throw new Error("The database did not return a saved product ID.");
+
+      // The pre-order configuration is written through its own guarded function, after
+      // the product exists. Profit is deliberately not sent: the database derives it.
+      const preorderConfig = {
+        fulfilment_type: preorder.isPreorder ? "pre_order" : "in_stock",
+        preorder_enabled: preorder.isPreorder && preorder.accepting,
+        preorder_delivery_min_days: Number(preorder.minDays),
+        preorder_delivery_max_days: Number(preorder.maxDays),
+        preorder_message: preorder.message.trim(),
+        preorder_supplier_cost_ngn: preorder.supplierCost.trim() === "" ? null : Number(preorder.supplierCost),
+        preorder_supplier_shipping_cost_ngn: preorder.shippingCost.trim() === "" ? null : Number(preorder.shippingCost),
+      };
+      const { error: preorderError } = await db.rpc("nextvo_admin_save_product_preorder", {
+        p_product_id: savedId,
+        p_config: preorderConfig,
+      });
+      if (preorderError)
+        throw new Error(`The product saved, but its pre-order settings did not: ${preorderError.message}`);
       let historyWarning = "";
       const importHistoryId =
         typeof originalSourceData.import_history_id === "string" ? originalSourceData.import_history_id : null;
@@ -3352,6 +3489,170 @@ export default function ProductEditorPage() {
                         {JSON.stringify(originalSourceData, null, 2)}
                       </pre>
                     </details>
+                  </div>
+                )}
+              </div>
+            </section>
+            <section className="card">
+              <div className="section-title">
+                <h2>Pre-order</h2>
+                <span className={preorder.isPreorder ? "status-badge green" : "status-badge"}>
+                  {preorder.isPreorder ? "Pre-order product" : "In stock"}
+                </span>
+              </div>
+              <p className="helper">
+                A pre-order product ships from overseas. The delivery window, message and supplier costs below are
+                captured on each order at purchase, so editing this product later never changes an order that has
+                already been placed. Supplier cost and estimated profit are Admin-only.
+              </p>
+              <div className="stack">
+                <label className="field" style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={preorder.isPreorder}
+                    onChange={(event) => togglePreorder(event.target.checked)}
+                    style={{ width: 18, height: 18 }}
+                  />
+                  <span style={{ fontWeight: 600 }}>This is a Pre-Order Product</span>
+                </label>
+
+                {preorder.isPreorder && (
+                  <div className="stack">
+                    <label
+                      className="field"
+                      style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={preorder.accepting}
+                        onChange={(event) =>
+                          setPreorder((current) => ({ ...current, accepting: event.target.checked }))
+                        }
+                        style={{ width: 18, height: 18 }}
+                      />
+                      <span>Currently accepting pre-orders</span>
+                    </label>
+                    {!preorder.accepting && (
+                      <span className="field-note">
+                        Paused: the product stays configured as a pre-order but will not take new pre-orders.
+                      </span>
+                    )}
+
+                    <div className="form-grid">
+                      <div className="field">
+                        <label>Pre-Order Delivery Minimum Days</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={preorder.minDays}
+                          onChange={(event) => setPreorder((current) => ({ ...current, minDays: event.target.value }))}
+                          placeholder="14"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Pre-Order Delivery Maximum Days</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={preorder.maxDays}
+                          onChange={(event) => setPreorder((current) => ({ ...current, maxDays: event.target.value }))}
+                          placeholder="25"
+                        />
+                      </div>
+                    </div>
+                    {Number(preorder.maxDays) < Number(preorder.minDays) && (
+                      <span className="field-note" style={{ color: "var(--danger, #b42318)" }}>
+                        The maximum must be greater than or equal to the minimum.
+                      </span>
+                    )}
+
+                    <div className="field">
+                      <label>Pre-Order Message</label>
+                      <textarea
+                        className="input"
+                        rows={3}
+                        maxLength={1000}
+                        value={preorder.message}
+                        onChange={(event) => setPreorder((current) => ({ ...current, message: event.target.value }))}
+                        placeholder="This product ships from overseas. Please allow 14-25 days for delivery."
+                      />
+                      <span className="field-note">
+                        Shown to the customer on the product page and at checkout. {preorder.message.length}/1000
+                        characters.
+                      </span>
+                    </div>
+
+                    <div className="form-grid">
+                      <div className="field">
+                        <label>Supplier Product Cost (NGN)</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={preorder.supplierCost}
+                          onChange={(event) =>
+                            setPreorder((current) => ({ ...current, supplierCost: event.target.value }))
+                          }
+                          placeholder="8500"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Supplier Shipping Cost (NGN)</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={preorder.shippingCost}
+                          onChange={(event) =>
+                            setPreorder((current) => ({ ...current, shippingCost: event.target.value }))
+                          }
+                          placeholder="3238"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <label>Total Supplier Cost (NGN)</label>
+                      <input
+                        className="input"
+                        value={preorderTotalCost === null ? "" : preorderTotalCost.toFixed(2)}
+                        readOnly
+                        placeholder="Product cost + shipping"
+                        style={{ background: "var(--muted, #f5f5f5)" }}
+                      />
+                      <span className="field-note">
+                        Calculated as Supplier Product Cost + Supplier Shipping Cost. It updates as you type.
+                      </span>
+                    </div>
+
+                    <div className="field">
+                      <label>Estimated Gross Profit (NGN)</label>
+                      <input
+                        className="input"
+                        value={preorderProfit === null ? "" : preorderProfit.toFixed(2)}
+                        readOnly
+                        placeholder="Selling price − total supplier cost"
+                        style={{ background: "var(--muted, #f5f5f5)" }}
+                      />
+                      <span className="field-note">
+                        {preorderSellingPrice === null
+                          ? "Enter a selling price above to see the estimate."
+                          : preorderTotalCost === null
+                            ? "Enter at least one supplier cost to see the estimate."
+                            : `Selling price ${preorderSellingPrice.toFixed(2)} − total supplier cost ${preorderTotalCost.toFixed(2)} = ${preorderProfit?.toFixed(2)}. ESTIMATED gross profit: it excludes every other business expense (fees, packaging, local delivery, returns) and is never treated as confirmed net profit.`}
+                      </span>
+                    </div>
+
+                    <span className="field-note">
+                      Changing this product’s fulfilment mode does not rewrite existing orders: each order keeps the
+                      type, costs and delivery window it was placed with.
+                    </span>
                   </div>
                 )}
               </div>

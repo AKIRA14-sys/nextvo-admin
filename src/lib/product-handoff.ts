@@ -27,6 +27,22 @@ export type HandoffSource = {
   category: string | null;
   seller: string | null;
 };
+/**
+ * Pre-order configuration carried from the importer to the product editor.
+ *
+ * Optional on purpose: a draft that says nothing about pre-order is still a valid draft,
+ * and every field is re-validated by the editor before anything is written. Nothing here
+ * is a price, a cost or a profit the supplier claimed — costs are typed by the owner in
+ * the editor, and this only pre-fills the panel.
+ */
+export type HandoffPreorder = {
+  is_preorder: boolean;
+  min_days: number | null;
+  max_days: number | null;
+  message: string | null;
+  supplier_cost: number | null;
+  shipping_cost: number | null;
+};
 export type HandoffProduct = {
   title: string | null;
   brand: string | null;
@@ -39,6 +55,7 @@ export type HandoffProduct = {
   features: string[];
   specifications: Record<string, string>;
   variations: HandoffVariation[];
+  preorder: HandoffPreorder | null;
 };
 export type ProductHandoff = {
   schema: typeof PRODUCT_HANDOFF_SCHEMA;
@@ -223,6 +240,30 @@ function source(value: unknown): HandoffSource | null {
   };
 }
 
+/** Reads an optional pre-order block, tolerating anything malformed by ignoring it. */
+function preorder(value: unknown): HandoffPreorder | null {
+  if (!isRecord(value)) return null;
+  const readCount = (raw: unknown): number | null => {
+    const numeric = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : raw;
+    if (typeof numeric !== "number" || !Number.isFinite(numeric)) return null;
+    const rounded = Math.round(numeric);
+    return rounded >= 0 && rounded <= 365 ? rounded : null;
+  };
+  const readMoney = (raw: unknown): number | null => {
+    const numeric = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : raw;
+    if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0) return null;
+    return Math.round(numeric * 100) / 100;
+  };
+  return {
+    is_preorder: value.is_preorder === true,
+    min_days: readCount(value.min_days),
+    max_days: readCount(value.max_days),
+    message: optionalString(value, "message", 1000),
+    supplier_cost: readMoney(value.supplier_cost),
+    shipping_cost: readMoney(value.shipping_cost),
+  };
+}
+
 function product(value: unknown, sources: HandoffSource[]): HandoffProduct | null {
   if (!isRecord(value)) return null;
   const unionImages = Array.from(new Set(sources.flatMap((entry) => entry.images)));
@@ -238,6 +279,7 @@ function product(value: unknown, sources: HandoffSource[]): HandoffProduct | nul
     features: stringList(value.features, 40, 300),
     specifications: stringMap(value.specifications),
     variations: variations(value.variations),
+    preorder: preorder(value.preorder),
   };
 }
 
