@@ -42,6 +42,12 @@ type Turn = {
   failed?: boolean;
   /** Set when the owner pressed Stop: incomplete on purpose, not a failure. */
   stopped?: boolean;
+  /**
+   * The uuid this user message was sent with, kept on the bubble so a retry of the
+   * same send reuses it — the server deduplicates on it. Never populated from
+   * history: re-asking an old message is a deliberate new question with a new key.
+   */
+  clientMessageId?: string;
 };
 
 type ToolResult = { tool: string; data_available: boolean; note?: string; read_at?: string };
@@ -289,13 +295,18 @@ export default function ZenitsuPage() {
   }
 
   const send = useCallback(
-    async (text: string, options?: { keepUser?: boolean }) => {
+    async (text: string, options?: { keepUser?: boolean; clientMessageId?: string }) => {
       const message = text.trim();
       if (!message || sending) return;
 
+      // One uuid per logical send, generated here and reused verbatim by a retry —
+      // the server deduplicates on it, so a request that already reached the server
+      // replays its stored answer instead of storing the message a second time.
+      const clientMessageId = options?.clientMessageId ?? crypto.randomUUID();
+
       // The optimistic user bubble has no id; it is replaced on reload by the stored row.
       // A retry keeps the existing bubble — the message was already sent once.
-      if (!options?.keepUser) setTurns((current) => [...current, { role: "user", content: message }]);
+      if (!options?.keepUser) setTurns((current) => [...current, { role: "user", content: message, clientMessageId }]);
       if (!options?.keepUser) setInput("");
       setSending(true);
       setError(null);
@@ -312,7 +323,12 @@ export default function ZenitsuPage() {
         const response = await fetch("/api/zenitsu/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message, conversation_id: conversationId, stream: true }),
+          body: JSON.stringify({
+            message,
+            conversation_id: conversationId,
+            stream: true,
+            client_message_id: clientMessageId,
+          }),
           signal: controller.signal,
         });
 
@@ -550,8 +566,20 @@ export default function ZenitsuPage() {
    */
   const retryLast = useCallback(() => {
     if (sending) return;
-    const lastUser = [...turns].reverse().find((turn) => turn.role === "user");
-    if (!lastUser) return;
+    const lastUserIndex = (() => {
+      for (let i = turns.length - 1; i >= 0; i -= 1) if (turns[i].role === "user") return i;
+      return -1;
+    })();
+    if (lastUserIndex === -1) return;
+    const lastUser = turns[lastUserIndex];
+
+    // Reuse the send's key only when that send never completed: the server then
+    // replays its stored answer instead of paying for a second one. "Ask that again"
+    // on a finished exchange is a deliberate new question and gets a fresh key.
+    const completed = turns
+      .slice(lastUserIndex + 1)
+      .some((turn) => turn.role === "assistant" && !turn.failed && !turn.stopped);
+
     setTurns((current) => {
       const next = [...current];
       while (next.length > 0) {
@@ -561,7 +589,10 @@ export default function ZenitsuPage() {
       }
       return next;
     });
-    void send(lastUser.content, { keepUser: true });
+    void send(lastUser.content, {
+      keepUser: true,
+      clientMessageId: completed ? undefined : lastUser.clientMessageId,
+    });
   }, [turns, sending, send]);
 
   function startNew() {

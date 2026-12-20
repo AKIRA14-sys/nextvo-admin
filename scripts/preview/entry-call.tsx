@@ -119,6 +119,8 @@ const FAKE_AUDIO = btoa("fake-mp3-bytes");
 class HarnessResponse {
   readonly status: number;
   readonly ok: boolean;
+  /** Real Response always has headers; the call page reads content-type to find the stream. */
+  readonly headers: { get: (name: string) => string | null };
   private readonly payload: string | Uint8Array;
   private readonly type: string;
 
@@ -127,6 +129,9 @@ class HarnessResponse {
     this.ok = this.status >= 200 && this.status < 300;
     this.payload = payload;
     this.type = init.headers?.["content-type"] ?? "application/json";
+    this.headers = {
+      get: (name: string) => (name.toLowerCase() === "content-type" ? this.type : null),
+    };
   }
 
   async json() {

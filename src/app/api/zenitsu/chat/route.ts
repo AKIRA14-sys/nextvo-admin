@@ -7,6 +7,12 @@ import { loadZenitsuSettings } from "@/lib/zenitsu-settings";
 import { converse } from "@/lib/server/zenitsu/conversation";
 import { deriveTitle, isUuid, loadRecentTurns } from "@/lib/server/zenitsu/history";
 import { loadMemories, memoryPromptBlock } from "@/lib/server/zenitsu/memory";
+import {
+  chatTurnDecision,
+  isMissingKeyColumn,
+  isUniqueViolation,
+  type StoredChatReply,
+} from "@/lib/server/zenitsu/chat-idempotency";
 import { isAuthorizedAdmin } from "@/lib/supabase/config";
 import { getSupabaseServerClient } from "@/lib/supabase/server";
 
@@ -41,6 +47,12 @@ const bodySchema = z.object({
    * signed-in admin. Ignoring a client-supplied transcript also means the browser cannot
    * put words into the model's memory of its own prior answers.
    */
+  /**
+   * Client-generated uuid for THIS logical send, reused verbatim when the screen
+   * retries a failed request — the server half of "a retry must not duplicate the
+   * message". Optional so older callers keep working; the admin chat always sends one.
+   */
+  client_message_id: z.string().uuid().optional(),
 });
 
 /**
@@ -112,6 +124,54 @@ export async function POST(request: NextRequest) {
     return json({ error: "That conversation id is not valid.", request_id: requestId }, 400, headers);
   }
 
+  // Keyed retry handling — BEFORE any history, memory or model work, so a retry that
+  // already reached the server costs nothing. Three outcomes: a stored answer is
+  // replayed verbatim (no second model call); a stored question with no answer means
+  // the first attempt failed or is still running, so we wait briefly for it and then
+  // take over the answer without re-inserting the question; no stored question means
+  // a normal first send. When the key column itself is missing (migration not
+  // applied) every keyed path degrades to today's behaviour instead of failing.
+  const clientMessageId = parsed.data.client_message_id ?? null;
+  let keyAvailable = true;
+  let userAlreadyStored = false;
+
+  if (clientMessageId) {
+    const { data: claimedRow, error: claimError } = await supabase
+      .from("nextvo_zenitsu_messages")
+      .select("id, conversation_id, role")
+      .eq("client_message_id", clientMessageId)
+      .eq("role", "user")
+      .limit(1)
+      .maybeSingle();
+
+    if (claimError && isMissingKeyColumn(claimError)) {
+      keyAvailable = false;
+      console.warn(
+        `[zenitsu ${requestId}] idempotency unavailable: apply supabase/migrations/20261218000000_nextvo_zenitsu_chat_idempotency.sql (${claimError.message}).`,
+      );
+    } else if (claimError) {
+      return json({ error: "Could not check this message for a retry.", request_id: requestId }, 500, headers);
+    } else if (claimedRow) {
+      const claimed = claimedRow as { id: number; conversation_id: string };
+      // The key is searched across the admin's conversations (RLS-scoped) because the
+      // one send that most needs deduplication is the first of a new chat whose
+      // response — and therefore the new conversation id — was lost in transit.
+      conversationId = claimed.conversation_id;
+      const storedReply = await waitStoredReply(supabase, conversationId, claimed.id);
+      const decision = chatTurnDecision({ id: claimed.id, conversation_id: claimed.conversation_id }, storedReply);
+      if (decision.kind === "replay") {
+        return replayResponse({
+          requestId,
+          headers,
+          conversationId,
+          reply: decision.reply,
+          stream: parsed.data.stream === true,
+        });
+      }
+      userAlreadyStored = true;
+    }
+  }
+
   if (!conversationId) {
     const created = await supabase
       .from("nextvo_zenitsu_conversations")
@@ -168,6 +228,48 @@ export async function POST(request: NextRequest) {
   // takes effect on the next message without a redeploy.
   const zenitsuSettings = await loadZenitsuSettings(supabase as never);
 
+  // Claim the key before the model runs: from here the question is stored, so a retry
+  // arriving mid-generation finds it and waits for the answer instead of buying a
+  // second one. A unique violation means a concurrent attempt already claimed this
+  // key (take the answer path without re-inserting); any other insert failure falls
+  // back to the old behaviour — answer now, persist at the end, `stored` reports it.
+  if (clientMessageId && keyAvailable && !userAlreadyStored) {
+    const { error: claimInsertError } = await supabase.from("nextvo_zenitsu_messages").insert({
+      conversation_id: conversationId,
+      role: "user",
+      content: message,
+      client_message_id: clientMessageId,
+    });
+    if (!claimInsertError) {
+      userAlreadyStored = true;
+    } else if (isUniqueViolation(claimInsertError)) {
+      userAlreadyStored = true;
+      const { data: raced } = await supabase
+        .from("nextvo_zenitsu_messages")
+        .select("id")
+        .eq("conversation_id", conversationId)
+        .eq("client_message_id", clientMessageId)
+        .eq("role", "user")
+        .limit(1)
+        .maybeSingle();
+      const racedId = (raced as { id: number } | null)?.id;
+      if (racedId !== undefined) {
+        const racedReply = await waitStoredReply(supabase, conversationId, racedId);
+        if (racedReply) {
+          return replayResponse({
+            requestId,
+            headers,
+            conversationId,
+            reply: racedReply,
+            stream: parsed.data.stream === true,
+          });
+        }
+      }
+    } else {
+      console.warn(`[zenitsu ${requestId}] turn claim failed: ${claimInsertError.message}`);
+    }
+  }
+
   // Streaming branch: the same turn, delivered as it happens. Everything above this
   // line (auth, ownership, history, memories, settings) is shared with the JSON path
   // below, and everything below the stream (persistence, failure wording) is shared
@@ -181,6 +283,8 @@ export async function POST(request: NextRequest) {
       history,
       memoryBlock,
       settings: zenitsuSettings,
+      userStored: userAlreadyStored,
+      clientMessageId: keyAvailable ? clientMessageId : null,
     });
     return new Response(stream, {
       headers: {
@@ -203,9 +307,13 @@ export async function POST(request: NextRequest) {
     gateway: { sink: supabaseSink(supabase as never) },
   });
 
-  // Persist both sides. A failed write must not discard the answer the owner just waited
-  // for, so the reply is returned either way and the failure is reported alongside it.
-  const stored = await persistExchange(supabase, conversationId, message, result);
+  // Persist both sides (the question unless the keyed claim already stored it). A
+  // failed write must not discard the answer the owner just waited for, so the reply
+  // is returned either way and the failure is reported alongside it.
+  const stored = await persistExchange(supabase, conversationId, message, result, {
+    userStored: userAlreadyStored,
+    clientMessageId: keyAvailable ? clientMessageId : null,
+  });
 
   if (!result.ok) {
     console.warn(`[zenitsu ${requestId}] turn failed: ${result.failure}`);
@@ -265,34 +373,144 @@ type ServerSupabase = NonNullable<Awaited<ReturnType<typeof getSupabaseServerCli
  * Returns false when the write failed. The answer is never discarded over a storage
  * failure: the caller reports `stored: false` and the owner still gets the reply.
  */
+/**
+ * Waits for the first attempt's answer to land after its question was found stored.
+ *
+ * A retry that arrives while the original request is still generating must replay
+ * that answer rather than pay for a second one, so this polls briefly. It returns
+ * null when the original died (nothing stored) or stored a failed reply (no provider
+ * — never replayed as an answer); the caller then answers without re-inserting the
+ * question. `chatTurnDecision` owns that rule; this function only fetches.
+ */
+async function waitStoredReply(
+  supabase: ServerSupabase,
+  conversationId: string,
+  afterMessageId: number,
+  attempts = 6,
+  delayMs = 750,
+): Promise<StoredChatReply | null> {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const { data } = await supabase
+      .from("nextvo_zenitsu_messages")
+      .select("content, provider, model")
+      .eq("conversation_id", conversationId)
+      .eq("role", "assistant")
+      .gt("id", afterMessageId)
+      .order("id", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (data) {
+      const row = data as StoredChatReply;
+      return row.provider ? row : null;
+    }
+    if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  return null;
+}
+
+/**
+ * The replay response: the stored answer, in whichever shape the request asked for.
+ *
+ * The NDJSON form emits a single `done` event — `done` is authoritative on the
+ * client (whatever was streamed is replaced by it), so one event is a complete
+ * answer and no deltas are needed. `replayed: true` marks both shapes so nothing
+ * can mistake a stored answer for a fresh model call.
+ */
+function replayResponse(args: {
+  requestId: string;
+  headers: Record<string, string>;
+  conversationId: string;
+  reply: StoredChatReply;
+  stream: boolean;
+}): Response {
+  const payload = {
+    reply: args.reply.content,
+    conversation_id: args.conversationId,
+    provider: args.reply.provider,
+    model: args.reply.model,
+    fallbackUsed: false,
+    requested: null,
+    stored: true,
+    tool_results: [],
+    replayed: true,
+    request_id: args.requestId,
+  };
+
+  if (!args.stream) return json(payload, 200, args.headers);
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      // Inlined rather than spread from `payload` on purpose: the fields must sit
+      // after `type: "done"` in the source so the reporting contract test can slice
+      // this event exactly like the live one. Keep both shapes in step — the test
+      // asserts the fields on each.
+      const event = {
+        type: "done",
+        reply: args.reply.content,
+        conversation_id: args.conversationId,
+        provider: args.reply.provider,
+        model: args.reply.model,
+        fallbackUsed: false,
+        requested: null,
+        stored: true,
+        tool_results: [],
+        replayed: true,
+        request_id: args.requestId,
+      };
+      controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    headers: {
+      ...args.headers,
+      ...noStore,
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+
 async function persistExchange(
   supabase: ServerSupabase,
   conversationId: string,
   message: string,
   result: Awaited<ReturnType<typeof converse>>,
+  options?: { userStored?: boolean; clientMessageId?: string | null },
 ): Promise<boolean> {
-  const stored_turns: Array<{ role: "user" | "assistant"; content: string; provider?: string; model?: string }> = [
-    { role: "user", content: message },
-  ];
+  const stored_turns: Array<{ role: "user" | "assistant"; content: string; provider?: string; model?: string }> = [];
+  // The keyed path claims the question before the model runs; when it already did,
+  // only the reply lands here. Unkeyed sends keep the original behaviour exactly.
+  if (!options?.userStored) {
+    stored_turns.push({ role: "user", content: message });
+  }
   if (result.ok) {
     stored_turns.push({ role: "assistant", content: result.reply, provider: result.provider, model: result.model });
   }
-  const insert = await supabase.from("nextvo_zenitsu_messages").insert(
-    stored_turns.map((turn) => ({
-      conversation_id: conversationId,
-      role: turn.role,
-      content: turn.content,
-      provider: turn.provider ?? null,
-      model: turn.model ?? null,
-    })),
-  );
+
+  let insert: { error: { message: string } | null } | null = null;
+  if (stored_turns.length > 0) {
+    insert = await supabase.from("nextvo_zenitsu_messages").insert(
+      stored_turns.map((turn) => ({
+        conversation_id: conversationId,
+        role: turn.role,
+        content: turn.content,
+        provider: turn.provider ?? null,
+        model: turn.model ?? null,
+        ...(turn.role === "user" && options?.clientMessageId ? { client_message_id: options.clientMessageId } : {}),
+      })),
+    );
+  }
 
   await supabase
     .from("nextvo_zenitsu_conversations")
     .update({ updated_at: new Date().toISOString() })
     .eq("id", conversationId);
 
-  return !insert.error;
+  // No rows to write (the claim stored the question and the turn failed) counts as
+  // stored: the question — which is what `stored` has always promised — is on disk.
+  return insert ? !insert.error : true;
 }
 
 /**
@@ -315,6 +533,9 @@ function buildTurnStream(args: {
   history: Array<{ role: "user" | "assistant"; content: string }>;
   memoryBlock: string;
   settings: Awaited<ReturnType<typeof loadZenitsuSettings>>;
+  /** The keyed claim already stored the question; only the reply lands below. */
+  userStored: boolean;
+  clientMessageId: string | null;
 }): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let closed = false;
@@ -354,7 +575,10 @@ function buildTurnStream(args: {
             onToolRound: (tools) => emit({ type: "tool", tools }),
           });
 
-          const stored = await persistExchange(args.supabase, args.conversationId, args.message, result);
+          const stored = await persistExchange(args.supabase, args.conversationId, args.message, result, {
+            userStored: args.userStored,
+            clientMessageId: args.clientMessageId,
+          });
 
           if (!result.ok) {
             emit({

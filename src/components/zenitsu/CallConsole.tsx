@@ -10,6 +10,7 @@ import {
   type SpeechRecognitionCtor,
 } from "@/lib/call-recognition";
 import { requestMicrophone, type MicFailure, type MicPermission } from "@/lib/microphone";
+import { ARE_YOU_THERE, SILENCE_END_MESSAGE, announcementForTools, silenceAction } from "@/lib/call-announcements";
 
 /**
  * The ZENITSU call console, embedded in the assistant's chat page.
@@ -94,6 +95,12 @@ export default function CallConsole() {
   const startedAtRef = useRef<number>(0);
   const endedRef = useRef(true);
   const speakingRef = useRef(false);
+  /**
+   * Silence bookkeeping for the "are you there" nudge — refs so a re-render cannot
+   * restart the countdown. Shared rule with the call page through call-announcements.
+   */
+  const lastActivityRef = useRef<number>(Date.now());
+  const silenceNudgedRef = useRef(false);
   const pendingReplyRef = useRef<{ base64: string; contentType?: string } | null>(null);
   const showWrittenRef = useRef(true);
   const stateRef = useRef<CallConsoleState>("idle");
@@ -369,6 +376,8 @@ export default function CallConsole() {
           }
         } finally {
           speakingRef.current = false;
+          // The silence nudge counts from the moment Zenitsu stops speaking.
+          lastActivityRef.current = Date.now();
           if (!endedRef.current) {
             controllerRef.current?.resume();
             setStateBoth("listening");
@@ -401,12 +410,16 @@ export default function CallConsole() {
       setTurns((prev) => [...prev, { role: "owner", text: text.trim(), at }]);
       setThinking(true);
       setError(null);
+      // The owner just responded: the silence countdown starts here, and any previous
+      // nudge no longer applies to this stretch of quiet.
+      lastActivityRef.current = Date.now();
+      silenceNudgedRef.current = false;
 
       const attempt = async (): Promise<Response> =>
         fetch("/api/zenitsu/call/turn", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId: id, text: text.trim(), atSeconds: at }),
+          body: JSON.stringify({ sessionId: id, text: text.trim(), atSeconds: at, stream: true }),
         });
 
       try {
@@ -421,7 +434,9 @@ export default function CallConsole() {
           response = await attempt();
         }
 
-        const payload = (await response.json().catch(() => ({}))) as {
+        type TurnEvent = {
+          type?: string;
+          tools?: string[];
           reply?: string;
           error?: string;
           voice?: { generated: boolean; reason?: string; audioBase64?: string; contentType?: string };
@@ -429,8 +444,62 @@ export default function CallConsole() {
           ended?: boolean;
           endMessage?: string;
         };
+        let payload: TurnEvent;
+        let ok = response.ok;
 
-        if (!response.ok) {
+        if (response.ok && (response.headers.get("content-type") ?? "").includes("ndjson") && response.body) {
+          // Streamed turn: `tool` events announce real work while it runs, then one
+          // terminal done/error event. Non-NDJSON responses take the JSON path below.
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          let announced = false;
+          let announcement: Promise<void> = Promise.resolve();
+          let final: TurnEvent | null = null;
+
+          while (!final) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let lineBreak = buffer.indexOf("\n");
+            while (lineBreak >= 0) {
+              const line = buffer.slice(0, lineBreak).trim();
+              buffer = buffer.slice(lineBreak + 1);
+              lineBreak = buffer.indexOf("\n");
+              if (!line) continue;
+              let event: TurnEvent | null = null;
+              try {
+                event = JSON.parse(line) as TurnEvent;
+              } catch {
+                continue; // A torn line; the terminal event still decides the turn.
+              }
+              if (event.type === "tool") {
+                // Only the first round speaks; the answer must not queue behind several.
+                if (!announced) {
+                  announced = true;
+                  const phrase = announcementForTools(event.tools ?? []);
+                  if (phrase && !endedRef.current) {
+                    setTurns((prev) => [...prev, { role: "zenitsu", text: phrase, at }]);
+                    // Queued so the reply cannot overtake the line that introduces it.
+                    announcement = announcement.then(() => (endedRef.current ? Promise.resolve() : speak(phrase)));
+                  }
+                }
+              } else if (event.type === "done" || event.type === "error") {
+                final = event;
+              }
+            }
+          }
+          // The announcement finishes before the reply starts — that ordering is the
+          // whole point of saying anything while the work is still running.
+          await announcement;
+          if (!final) throw new Error("The connection ended before Zenitsu answered.");
+          payload = final;
+          ok = final.type !== "error";
+        } else {
+          payload = (await response.json().catch(() => ({}))) as TurnEvent;
+        }
+
+        if (!ok) {
           if (payload.ended) {
             setError(payload.error ?? "The call ended.");
             await endCall("timeout");
@@ -466,11 +535,53 @@ export default function CallConsole() {
         if (!endedRef.current) setStateBoth("listening");
       } finally {
         setThinking(false);
+        // Whether or not anything was audible, the turn is over: the silence clock
+        // starts here rather than letting a TTS failure read as an owner's absence.
+        lastActivityRef.current = Date.now();
       }
     },
     [endCall, setStateBoth, speak, thinking],
   );
   sayRef.current = say;
+
+  /**
+   * The owner went quiet. After ten seconds of genuine absence Zenitsu asks once —
+   * "Are you there, sir?" — and after another ten seconds of nothing the call ends
+   * itself. Zenitsu's own voice, an in-flight answer, interim speech and a muted
+   * microphone all freeze the countdown, so it measures real absence only. The rule
+   * is shared with the call page through call-announcements.
+   */
+  useEffect(() => {
+    const live = state === "connected" || state === "listening" || state === "speaking";
+    if (!live) return;
+    const detector = window.setInterval(() => {
+      const action = silenceAction({
+        live,
+        thinking,
+        speaking: speakingRef.current,
+        active: Boolean(interim),
+        muted: micMuted,
+        nudged: silenceNudgedRef.current,
+        silenceMs: Date.now() - lastActivityRef.current,
+      });
+      if (action.kind === "nudge") {
+        silenceNudgedRef.current = true;
+        lastActivityRef.current = Date.now();
+        const at = startedAtRef.current ? Number(((Date.now() - startedAtRef.current) / 1000).toFixed(2)) : 0;
+        setTurns((prev) => [...prev, { role: "zenitsu", text: ARE_YOU_THERE, at }]);
+        // Spoken through the normal path, so a TTS failure is shown like any other line.
+        void speak(ARE_YOU_THERE);
+        return;
+      }
+      if (action.kind === "end") {
+        window.clearInterval(detector);
+        setError(SILENCE_END_MESSAGE);
+        // The server must confirm the session ended before this becomes an ended call.
+        void endCall("timeout");
+      }
+    }, 500);
+    return () => window.clearInterval(detector);
+  }, [state, thinking, interim, micMuted, speak, endCall]);
 
   // -------------------------------------------------------------------------------------
   // Green button: the one and only way a call begins.
