@@ -213,6 +213,30 @@ export const ZENITSU_SUMMARY_TASK_BLOCK = [
 /** The composed summary prompt: shared voice plus the summary task. */
 export const ZENITSU_SUMMARY_PROMPT = zenitsuPrompt(ZENITSU_SUMMARY_TASK_BLOCK);
 
+/**
+ * A greeting task block, for the first words of a voice call.
+ *
+ * The greeting is the one thing said before the owner has said anything: there is no
+ * transcript to work from and no task to perform, so the block is identity, the live
+ * clock, and one natural opening line. It goes through zenitsuPrompt like every other
+ * surface — which is what makes "the same personality in chat and on a call" true
+ * rather than aspirational — and it forbids figures and action claims because a
+ * greeting is the easiest place for a model to pad itself with invented news.
+ */
+export const ZENITSU_GREETING_TASK_BLOCK = [
+  "## This task: a call greeting",
+  "The voice call with the owner has just connected. They have not spoken yet.",
+  "Greet them naturally in one or two short sentences. Use the live time provided to pick morning, afternoon or evening.",
+  "This line will be spoken aloud, so write it the way it should be heard: no lists, no headers, no line breaks, and no question that requires an answer.",
+  "Do not report business figures, do not claim any action was taken, and do not mention tools — nothing has run.",
+].join("\n");
+
+/** The composed greeting prompt: shared voice plus the greeting task. */
+export const ZENITSU_GREETING_PROMPT = zenitsuPrompt(ZENITSU_GREETING_TASK_BLOCK);
+
+/** The greeting runs on the conversation task — the same task chat and calls use. */
+export const ZENITSU_GREETING_TASK: AiTask = "conversation";
+
 /** Task used for a chat turn. Briefings use their own. */
 export const ZENITSU_CHAT_TASK: AiTask = "conversation";
 export const ZENITSU_BRIEFING_TASK: AiTask = "briefing";
