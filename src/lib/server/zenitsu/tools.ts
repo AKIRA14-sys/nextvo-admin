@@ -2,6 +2,12 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { lagosDayRange } from "@/lib/lagos-time";
 import { endsBeforeShopStart, isForwardLooking, parseRange, shopStartLabel, startsBeforeShopStart } from "./dates";
 import { runSupplierTool } from "./supplier-tools";
+import {
+  preorderFulfilmentOverview,
+  preorderProductsAtThreshold,
+  preorderProductPerformance,
+  preorderTrackingLookup,
+} from "./preorder-tools";
 import { currentLagosClock } from "./clock";
 
 /**
@@ -97,7 +103,13 @@ export type ToolName =
   | "get_supplier_product_details"
   | "prepare_product_import"
   | "get_product_import_reviews"
-  | "get_crawler_status";
+  | "get_crawler_status"
+  // Pre-order fulfilment reads. Implemented in preorder-tools.ts against the snapshot
+  // table, the counts view and the economics view — read-only, like the rest.
+  | "preorder_fulfilment_overview"
+  | "preorder_products_at_threshold"
+  | "preorder_product_performance"
+  | "preorder_tracking_lookup";
 
 /** Tools that reach outside the shop's own tables (web search and supplier crawling). */
 export const SUPPLIER_TOOL_NAMES: ReadonlySet<ToolName> = new Set<ToolName>([
@@ -289,6 +301,34 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
       "Recent crawler runs with counts and errors, supplier source configuration and readiness, and whether Tavily web search is configured.",
     args: "{} — no arguments",
   },
+  {
+    name: "preorder_fulfilment_overview",
+    kind: "read",
+    description:
+      "Pre-order fulfilment state: line counts for every status (awaiting payment, confirmed, waiting to order, in transit, arrived, with Speedaf, delivered, delayed, cancelled/refunded) plus the first 10 lines awaiting supplier order, in transit from China, delayed, and in Nigeria. Counts come from the fulfilment snapshot table.",
+    args: "{} — no arguments",
+  },
+  {
+    name: "preorder_products_at_threshold",
+    kind: "read",
+    description:
+      "Which pre-order products have reached or are approaching the configured paid-order threshold, with the threshold value. Conversion to in-stock requires an admin confirming physical arrival — never automatic.",
+    args: "{} — no arguments",
+  },
+  {
+    name: "preorder_product_performance",
+    kind: "read",
+    description:
+      "Top pre-order products by confirmed paid units, with selling price, total supplier cost and ESTIMATED gross profit (selling − total supplier cost; excludes all other expenses).",
+    args: "{} — no arguments",
+  },
+  {
+    name: "preorder_tracking_lookup",
+    kind: "read",
+    description:
+      "One order's pre-order lines by tracking code: fulfilment status, supplier and Speedaf tracking numbers and URLs, estimated and actual delivery dates, and when tracking was last verified. Nulls mean nothing is recorded.",
+    args: '{"order":"the order tracking code, e.g. NVPRE0001"}',
+  },
 ];
 
 /** The prompt block listing the available tools, built from the catalogue. */
@@ -412,6 +452,14 @@ export async function runTool(call: ToolCall, context: ToolContext): Promise<Too
       }
       case "catalog_summary":
         return await catalogSummary(context, now);
+      case "preorder_fulfilment_overview":
+        return await preorderFulfilmentOverview(call.args ?? {}, context, now);
+      case "preorder_products_at_threshold":
+        return preorderProductsAtThreshold(call.args ?? {}, context, now);
+      case "preorder_product_performance":
+        return preorderProductPerformance(call.args ?? {}, context, now);
+      case "preorder_tracking_lookup":
+        return preorderTrackingLookup(call.args ?? {}, context, now);
       case "request_approval":
         return await requestApproval(call.args ?? {}, context, now);
       case "get_approval_requests":

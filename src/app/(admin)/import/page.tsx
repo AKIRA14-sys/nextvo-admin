@@ -60,6 +60,17 @@ export default function ImportPage() {
   const [copyProgress, setCopyProgress] = useState({ complete: 0, total: 0 });
   const [imageRightsConfirmed, setImageRightsConfirmed] = useState(false);
   const [reviewConfirmed, setReviewConfirmed] = useState(false);
+  // Pre-order configuration, carried to the product editor inside the handoff draft.
+  // It is only a pre-fill: the editor validates every value again before anything is
+  // written, and no supplier-sourced number is ever used for a cost here.
+  const [preorder, setPreorder] = useState({
+    isPreorder: false,
+    minDays: "14",
+    maxDays: "25",
+    message: "This product ships from overseas. Please allow 14-25 days for delivery.",
+    supplierCost: "",
+    shippingCost: "",
+  });
   const [form, setForm] = useState<ImportForm>(blankForm);
   const [history, setHistory] = useState<ImportHistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -328,6 +339,14 @@ export default function ImportPage() {
       features: [],
       specifications: item.attributes || {},
       variations: source.variations,
+      preorder: {
+        is_preorder: preorder.isPreorder,
+        min_days: preorder.minDays.trim() === "" ? null : Number(preorder.minDays),
+        max_days: preorder.maxDays.trim() === "" ? null : Number(preorder.maxDays),
+        message: preorder.message.trim() || null,
+        supplier_cost: preorder.supplierCost.trim() === "" ? null : Number(preorder.supplierCost),
+        shipping_cost: preorder.shippingCost.trim() === "" ? null : Number(preorder.shippingCost),
+      },
     });
     if (!draft) {
       setError("Could not create a valid, expiring product draft. Check the source URL and try again.");
@@ -650,6 +669,117 @@ export default function ImportPage() {
                   />{" "}
                   I reviewed the extracted supplier details and confirmed rights for every selected image.
                 </label>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={preorder.isPreorder}
+                    onChange={(event) => setPreorder((current) => ({ ...current, isPreorder: event.target.checked }))}
+                  />{" "}
+                  This is a Pre-Order Product
+                </label>
+                {preorder.isPreorder && (
+                  <div className="stack" style={{ paddingLeft: 4 }}>
+                    <p className="field-note">
+                      Pre-Order configuration. These values are carried to the product editor, which validates them
+                      again before saving. Supplier costs are entered by you — never taken from the supplier page.
+                    </p>
+                    <div className="form-grid">
+                      <div className="field">
+                        <label>Pre-Order Delivery Minimum Days</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={preorder.minDays}
+                          onChange={(event) => setPreorder((current) => ({ ...current, minDays: event.target.value }))}
+                          placeholder="14"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Pre-Order Delivery Maximum Days</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={preorder.maxDays}
+                          onChange={(event) => setPreorder((current) => ({ ...current, maxDays: event.target.value }))}
+                          placeholder="25"
+                        />
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label>Pre-Order Message</label>
+                      <textarea
+                        className="input"
+                        rows={2}
+                        maxLength={1000}
+                        value={preorder.message}
+                        onChange={(event) => setPreorder((current) => ({ ...current, message: event.target.value }))}
+                        placeholder="This product ships from overseas. Please allow 14-25 days for delivery."
+                      />
+                    </div>
+                    <div className="form-grid">
+                      <div className="field">
+                        <label>Supplier Product Cost (NGN)</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={preorder.supplierCost}
+                          onChange={(event) =>
+                            setPreorder((current) => ({ ...current, supplierCost: event.target.value }))
+                          }
+                          placeholder="8500"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Supplier Shipping Cost (NGN)</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={preorder.shippingCost}
+                          onChange={(event) =>
+                            setPreorder((current) => ({ ...current, shippingCost: event.target.value }))
+                          }
+                          placeholder="3238"
+                        />
+                      </div>
+                    </div>
+                    <div className="form-grid">
+                      <div className="field">
+                        <label>Total Supplier Cost (NGN)</label>
+                        <input
+                          className="input"
+                          readOnly
+                          value={
+                            preorder.supplierCost.trim() === "" && preorder.shippingCost.trim() === ""
+                              ? ""
+                              : ((Number(preorder.supplierCost) || 0) + (Number(preorder.shippingCost) || 0)).toFixed(2)
+                          }
+                          placeholder="Product cost + shipping"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Estimated Gross Profit (NGN)</label>
+                        {/* Deliberately blank: this screen never collects the NEXTVO
+                            selling price (the editor does), and the supplier's asking
+                            price is not our selling price. Showing a profit here would
+                            mean inventing the one number that decides it. */}
+                        <input className="input" readOnly value="" placeholder="Calculated in the product editor" />
+                      </div>
+                    </div>
+                    <span className="field-note">
+                      Estimated gross profit = selling price − total supplier cost, and it is shown in the product
+                      editor once the NEXTVO selling price is entered there. It excludes other business expenses and is
+                      never treated as confirmed net profit.
+                    </span>
+                  </div>
+                )}
                 <p className="field-note">
                   No product record is saved here. NEXTVO selling price, local sourcing cost, category, and verified
                   stock are handled in the unified product editor.

@@ -51,6 +51,9 @@ const BRIEFING_TOOLS = [
   "orders_needing_attention",
   "low_stock_products",
   "customer_registrations",
+  // Pre-orders are a running commitment: the briefing states their fulfilment state so
+  // an owner reading only the briefing still learns about delays and arrivals.
+  "preorder_fulfilment_overview",
 ] as const;
 
 export type BriefingOptions = {

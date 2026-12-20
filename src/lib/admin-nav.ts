@@ -12,7 +12,9 @@ import {
   FolderTree,
   Globe,
   House,
+  Container,
   Package,
+  PackageSearch,
   Phone,
   Plus,
   Settings,
@@ -54,6 +56,8 @@ export const adminNav: readonly AdminNavItem[] = [
   // OPERATIONS
   { label: "Inventory", href: "/inventory", icon: Boxes, group: "OPERATIONS" },
   { label: "Orders", href: "/orders", icon: ClipboardList, group: "OPERATIONS" },
+  { label: "Pre-Orders", href: "/preorders", icon: PackageSearch, group: "OPERATIONS" },
+  { label: "Pre-Order Orders", href: "/preorders/orders", icon: Container, group: "OPERATIONS" },
   { label: "Payments", href: "/payments", icon: CreditCard, group: "OPERATIONS" },
   { label: "Customers", href: "/customers", icon: Users, group: "OPERATIONS" },
   { label: "Riders", href: "/riders", icon: Bike, group: "OPERATIONS" },

@@ -15,6 +15,14 @@
     {
       "path": "/api/cron/event-calls",
       "schedule": "0 5 * * *"
+    },
+    {
+      "path": "/api/cron/preorder-transit",
+      "schedule": "0 6 */5 * *"
+    },
+    {
+      "path": "/api/cron/preorder-admin",
+      "schedule": "0 8 * * *"
     }
   ]
 }

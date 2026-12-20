@@ -14,6 +14,7 @@ export const PROTECTED_PATHS = [
   "/categories",
   "/inventory",
   "/orders",
+  "/preorders",
   "/payments",
   "/customers",
   "/riders",

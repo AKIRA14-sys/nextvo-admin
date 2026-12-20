@@ -63,7 +63,14 @@ const DEFAULT_LOGGER: Logger = { error: (message) => console.error(message) };
  */
 export async function checkNotificationGate(
   supabase: SupabaseClient,
-  options: { kind: string; dedupKey: string; now?: Date; logger?: Logger },
+  options: {
+    kind: string;
+    dedupKey: string;
+    now?: Date;
+    logger?: Logger;
+    /** When given, a refusal is recorded against this order so its history shows the hold. */
+    orderId?: string | null;
+  },
 ): Promise<GateResult> {
   const logger = options.logger ?? DEFAULT_LOGGER;
 
@@ -71,6 +78,7 @@ export async function checkNotificationGate(
     p_kind: options.kind,
     p_dedup_key: options.dedupKey,
     p_now: (options.now ?? new Date()).toISOString(),
+    p_order_id: options.orderId ?? null,
   });
 
   if (error) {
@@ -120,6 +128,10 @@ export async function recordNotificationOutcome(
     detail?: string;
     now?: Date;
     logger?: Logger;
+    /** Links the outcome to an order so its communication history shows it. */
+    orderId?: string | null;
+    /** How it was sent; defaults to whatsapp, which is what every caller here uses. */
+    channel?: string;
   },
 ): Promise<boolean> {
   const logger = options.logger ?? DEFAULT_LOGGER;
@@ -129,6 +141,8 @@ export async function recordNotificationOutcome(
     p_status: options.status,
     p_detail: options.detail ?? null,
     p_now: (options.now ?? new Date()).toISOString(),
+    p_order_id: options.orderId ?? null,
+    p_channel: options.channel ?? "whatsapp",
   });
   if (error) {
     logger.error(`[zenitsu] Could not record notification outcome for ${options.kind}: ${error.message}`);

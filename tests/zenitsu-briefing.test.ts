@@ -156,7 +156,7 @@ test("every briefing record is read on every run, in a fixed order", async () =>
     },
   );
 
-  assert.equal(results.length, 5);
+  assert.equal(results.length, 6);
   // A failed read must never be silently dropped from the report.
   for (const result of results) assert.ok(result.tool);
 });
