@@ -33,6 +33,7 @@ application tests instead, not by these.
 | 9   | `20261211100000_nextvo_zenitsu_supplier_intelligence.sql` | 15    | additive                          |
 | 10  | `20261211140000_nextvo_zenitsu_knowledge.sql`             | 17    | additive                          |
 | 11  | `20261215100000_nextvo_zenitsu_mobile.sql`                | 16    | additive + two widens + 1 replace |
+| 12  | `20261218000000_nextvo_zenitsu_chat_idempotency.sql`      | 18    | additive                          |
 
 Everything earlier than these is already in `main` and should already be applied. These
 ten files assume the schema as it stands after `20261206140000_nextvo_zenitsu_agent.sql`,
@@ -580,6 +581,54 @@ analytics API reports `fallback_available: false` rather than inventing a zero.
 
 None shipped, by design: the tables are new and nothing existing is altered. If the
 work is withdrawn before applying, simply do not apply this file.
+
+---
+
+## Stage 18 — `20261218000000_nextvo_zenitsu_chat_idempotency.sql`
+
+The retry-duplication fix for chat (master brief §1.9). The admin screen re-sends a
+failed message with the same client-generated uuid; without a place to store that uuid,
+a retry whose first request had actually reached the server appended the owner's
+message a second time and paid for a second answer.
+
+**What it adds**
+
+- `nextvo_zenitsu_messages.client_message_id uuid` — one uuid per logical send,
+  supplied by the screen, ignored by callers that do not send one.
+- A partial unique index on `(conversation_id, client_message_id) WHERE
+client_message_id IS NOT NULL` — the database-level guarantee that the same send,
+  twice, cannot become two rows. Unkeyed and pre-existing rows are outside the index
+  entirely.
+
+**How the code behaves**
+
+- The screen generates the key per send, keeps it on the optimistic bubble, and a
+  retry reuses it only while the send never completed — "Ask that again" on a finished
+  exchange is a deliberate new question with a new key.
+- The route claims the key _before_ the model runs, so a retry arriving mid-generation
+  finds the stored question and waits for the first answer instead of buying a second
+  one; a stored answer is replayed (`replayed: true`) in both the JSON and NDJSON
+  shapes without any model call.
+- If the column does not exist yet (this file not applied), every keyed path degrades
+  to today's behaviour and the send still works — idempotency is an enhancement, not a
+  dependency.
+
+### Verification
+
+- `tests/sql/db-zenitsu-chat-idempotency.test.ts` — the index exists, the duplicate is
+  refused by Postgres itself, unkeyed duplicates still store, other admins cannot
+  write into a conversation they do not own.
+- `tests/zenitsu-chat-idempotency.test.ts` — the decision matrix (fresh / replay /
+  answer, failed replies never replayed), the missing-column and unique-violation
+  classifications, and the source contracts for claim-before-model and key-reuse.
+- `tests/integration.test.ts` — this document lists the file; the migration is
+  additive and non-destructive.
+
+### Rollback
+
+`supabase/migrations/down/20261218000000_nextvo_zenitsu_chat_idempotency.down.sql`
+drops the index and the column; stored messages are untouched (only the key goes), and
+the screen reverts to retrying exactly as before.
 
 ---
 

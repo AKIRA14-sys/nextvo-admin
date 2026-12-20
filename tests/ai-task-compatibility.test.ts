@@ -144,12 +144,17 @@ describe("actual-model reporting reaches every surface", () => {
     );
     assert.ok(jsonBlock.includes("fallbackUsed"), "json response has fallbackUsed");
     assert.ok(jsonBlock.includes("requested"), "json response has requested");
-    const emitBlock = chatRouteSrc.slice(
-      chatRouteSrc.indexOf('type: "done"'),
-      chatRouteSrc.indexOf("tool_results", chatRouteSrc.indexOf('type: "done"')),
-    );
-    assert.ok(emitBlock.includes("fallbackUsed"), "the streamed done event has fallbackUsed");
-    assert.ok(emitBlock.includes("requested"), "the streamed done event has requested");
+    // Every streamed done event must carry the reporting fields — the live turn's and
+    // the idempotent replay's. A replayed answer reports fallbackUsed:false with no
+    // model attempts of its own; what must never happen is a done event without them.
+    const doneMarks = [...chatRouteSrc.matchAll(/type: "done"/g)];
+    assert.ok(doneMarks.length >= 2, "expected the live done event and the replay done event");
+    for (const mark of doneMarks) {
+      const start = mark.index ?? -1;
+      const emitBlock = chatRouteSrc.slice(start, chatRouteSrc.indexOf("tool_results", start));
+      assert.ok(emitBlock.includes("fallbackUsed"), "a streamed done event is missing fallbackUsed");
+      assert.ok(emitBlock.includes("requested"), "a streamed done event is missing requested");
+    }
   });
 
   it("call turns expose model, fallback and requested", () => {
