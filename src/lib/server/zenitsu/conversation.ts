@@ -95,6 +95,22 @@ export function evidenceProtocol(allowed: ReadonlySet<ToolName>): string {
     ["compare_supplier_prices", "Supplier price comparison (supplier data only) → compare_supplier_prices."],
     ["get_supplier_product_details", "Supplier product details (supplier data only) → get_supplier_product_details."],
     ["prepare_product_import", "Prepare an import for approval → prepare_product_import."],
+    [
+      "preorder_fulfilment_overview",
+      "Pre-order status counts / awaiting supplier / in transit / delayed / arrived → preorder_fulfilment_overview.",
+    ],
+    [
+      "preorder_products_at_threshold",
+      "Products at or approaching the pre-order threshold → preorder_products_at_threshold.",
+    ],
+    [
+      "preorder_product_performance",
+      "Most pre-order products / pre-order estimated profit → preorder_product_performance.",
+    ],
+    [
+      "preorder_tracking_lookup",
+      "Tracking number for an order / delivery status of an order → preorder_tracking_lookup.",
+    ],
   ];
   const lines = mapping.filter(([name]) => allowed.has(name)).map(([, line]) => `- ${line}`);
   return [
@@ -130,6 +146,10 @@ export const CHAT_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   "prepare_product_import",
   "get_product_import_reviews",
   "get_crawler_status",
+  "preorder_fulfilment_overview",
+  "preorder_products_at_threshold",
+  "preorder_product_performance",
+  "preorder_tracking_lookup",
 ]);
 
 /**

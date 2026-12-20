@@ -18,6 +18,7 @@ import test from "node:test";
 const read = (path: string) => readFileSync(path, "utf8");
 
 const listRoute = read("src/app/api/preorders/orders/route.ts");
+const notifyModule = read("src/lib/server/preorder-notify.ts");
 const detailRoute = read("src/app/api/preorders/orders/[id]/route.ts");
 const listPage = read("src/app/(admin)/preorders/orders/page.tsx");
 const detailPage = read("src/app/(admin)/preorders/orders/[id]/page.tsx");
@@ -30,12 +31,42 @@ const flatDetailPage = detailPage.replace(/\s+/g, " ");
 // The list API
 // -------------------------------------------------------------------------------------
 
-test("the orders API is admin-only and answers with rows, not opinions", () => {
+test("the orders API is admin-only, and the guarded writes stay on the admin session", () => {
   assert.ok(listRoute.includes('import { isAuthorizedAdmin } from "@/lib/supabase/config"'));
   assert.equal(listRoute.match(/isAuthorizedAdmin\(user\)/g)?.length, 2, "both GET and POST check the admin claim");
-  assert.ok(!listRoute.includes("process.env"), "no configuration is read from the environment here");
-  assert.ok(!listRoute.includes("getSupabaseAdminClient"), "no service-role client — every query goes through RLS");
-  assert.ok(!listRoute.includes("service_role"));
+
+  // The status and tracking writes must run as the signed-in administrator, so RLS and
+  // the SECURITY DEFINER checks see a real session — never the service role, which would
+  // bypass every row rule the database enforces.
+  assert.ok(
+    listRoute.includes('await supabase.rpc("nextvo_admin_set_fulfilment_status"'),
+    "set_status runs on the session client",
+  );
+  assert.ok(
+    listRoute.includes('await supabase.rpc("nextvo_admin_save_tracking"'),
+    "save_tracking runs on the session client",
+  );
+  assert.ok(
+    !listRoute.includes('admin.rpc("nextvo_admin'),
+    "the service-role client never performs the guarded writes",
+  );
+
+  // The service-role client appears only to reach the notification gate and record
+  // (service-role-only RPCs), and only the operator's alert number is read from the
+  // environment — never a key, and never into a response.
+  assert.ok(listRoute.includes("sendPreorderNotification(admin"), "notifications go through the gated helper");
+  const envReads = Array.from(
+    new Set([...listRoute.matchAll(/process\.env\.([A-Z_]+)/g)].map((match) => match[1])),
+  ).sort();
+  assert.deepEqual(
+    envReads,
+    ["LOW_STOCK_ALERT_PHONE", "PREORDER_ALERT_PHONE"],
+    "only the operator alert number is read from the environment",
+  );
+  assert.ok(
+    !listRoute.includes("process.env.SUPABASE_SERVICE_ROLE_KEY"),
+    "the service key is never read here — only named in the honest message when it is missing",
+  );
 });
 
 test("payment truth comes from the verified ledger, never from the client-informed column", () => {
@@ -84,14 +115,29 @@ test("status changes and tracking saves go through the guarded functions, with a
     listRoute.includes("supplier_tracking_url: z.string().max(500).optional()"),
     "the edge bounds the string; the database insists it is really a URL",
   );
+  // Part 4 sends for real — and the response can only repeat what the provider said.
+  assert.ok(listRoute.includes("sendPreorderNotification"), "sends go through the gated helper");
   assert.ok(
-    listRoute.includes('status: "not_attempted"'),
-    "until Part 4 wires real sending, the response says the notification was NOT attempted",
+    !listRoute.includes('status: "sent"'),
+    "the route never hard-codes a delivery; only the provider's answer can say sent",
   );
   assert.ok(
-    listRoute.includes('never "sent", which would be a delivery claim no provider confirmed'),
-    "the code refuses the word sent until a provider confirms it",
+    listRoute.includes('status: "not_required"'),
+    "a change with no message of its own says so instead of inventing one",
   );
+  assert.ok(
+    listRoute.includes("SUPABASE_SERVICE_ROLE_KEY missing"),
+    "an unconfigured notification service reports skipped with its reason",
+  );
+  assert.ok(
+    notifyModule.includes('status: "skipped", reason: WHATSAPP_LOG_SKIPPED_WITHOUT_SECRETS'),
+    "unconfigured means skipped, never sent or failed",
+  );
+  assert.ok(
+    notifyModule.includes('status: "sent", reason: "Accepted by WhatsApp."'),
+    "sent means the provider accepted the request",
+  );
+  assert.ok(notifyModule.includes("checkNotificationGate"), "the gate is asked before any provider call");
 });
 
 // -------------------------------------------------------------------------------------

@@ -49,6 +49,34 @@ export function preorderThresholdFromRows(rows: readonly SettingRow[] | null | u
 }
 
 /**
+ * How long a confirmed pre-order may sit in `waiting_to_order` before the daily admin
+ * digest mentions it. Same reading rules as the threshold: one settings key, a default
+ * when the key is absent, and a clamp so a typo cannot silence the check forever.
+ */
+export const DEFAULT_NOT_ORDERED_DAYS = 3;
+export const MIN_NOT_ORDERED_DAYS = 1;
+export const MAX_NOT_ORDERED_DAYS = 90;
+
+export function normalizeNotOrderedDays(value: unknown): number {
+  const numeric = typeof value === "string" ? Number(value) : value;
+  if (typeof numeric !== "number" || !Number.isFinite(numeric)) return DEFAULT_NOT_ORDERED_DAYS;
+  const rounded = Math.round(numeric);
+  if (rounded < MIN_NOT_ORDERED_DAYS) return MIN_NOT_ORDERED_DAYS;
+  if (rounded > MAX_NOT_ORDERED_DAYS) return MAX_NOT_ORDERED_DAYS;
+  return rounded;
+}
+
+export function notOrderedDaysFromRows(rows: readonly SettingRow[] | null | undefined): number {
+  for (const row of rows || []) {
+    if (row?.key !== "preorder") continue;
+    const value = row.value;
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    return normalizeNotOrderedDays((value as Record<string, unknown>).not_ordered_days);
+  }
+  return DEFAULT_NOT_ORDERED_DAYS;
+}
+
+/**
  * Where a product sits relative to the threshold.
  *
  * "Approaching" is deliberately two orders wide (and never fewer than one), so the list

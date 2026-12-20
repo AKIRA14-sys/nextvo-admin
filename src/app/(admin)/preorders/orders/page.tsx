@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, RefreshCw, Search, Truck } from "lucide-react";
+import { AlertTriangle, RefreshCw, Search, Truck } from "lucide-react";
 
 /**
  * Pre-Order Orders — the dashboard and the list.
@@ -114,7 +114,6 @@ export default function PreorderOrdersPage() {
   const [capped, setCapped] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const [status, setStatus] = useState("all");
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -187,11 +186,6 @@ export default function PreorderOrdersPage() {
         </div>
       </div>
 
-      {notice && (
-        <div className="notice success" role="status" style={{ marginBottom: 14 }}>
-          <Check size={17} /> {notice}
-        </div>
-      )}
       {error && (
         <div className="notice error" role="alert" style={{ marginBottom: 14 }}>
           <AlertTriangle size={17} /> {error}

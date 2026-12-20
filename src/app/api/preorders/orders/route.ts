@@ -1,7 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { isAuthorizedAdmin } from "@/lib/supabase/config";
+import { getSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getSupabaseServerClient } from "@/lib/supabase/server";
+import { preorderThresholdFromRows } from "@/lib/preorder";
+import {
+  buildPreorderAdminAlert,
+  buildPreorderCustomerMessage,
+  type PreorderMessageFacts,
+} from "@/lib/server/preorder-notifications";
+import { sendPreorderNotification, type PreorderSendResult } from "@/lib/server/preorder-notify";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -322,7 +330,8 @@ export async function POST(request: NextRequest) {
     });
     if (error) return json({ ok: false, error: error.message }, 400);
     const result = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
-    return json({ ok: true, transition: result ?? null });
+    const notification = await notifyAfterStatusChange(supabase, input.order_item_id, result);
+    return json({ ok: true, transition: result ?? null, notification });
   }
 
   const { data, error } = await supabase.rpc("nextvo_admin_save_tracking", {
@@ -338,16 +347,269 @@ export async function POST(request: NextRequest) {
   });
   if (error) return json({ ok: false, error: error.message }, 400);
   const result = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+  const notification = await notifyAfterTrackingSave(supabase, input.order_item_id, result);
 
-  // The customer notification for a tracking update is sent by the pre-order
-  // notification service (Part 4). Until it runs, the honest answer is that nothing was
-  // attempted — never "sent", which would be a delivery claim no provider confirmed.
-  return json({
-    ok: true,
-    tracking: result ?? null,
-    notification: {
-      status: "not_attempted",
-      reason: "Customer notifications are sent by the pre-order notification service; none was attempted by this save.",
-    },
+  return json({ ok: true, tracking: result ?? null, notification });
+}
+
+// ------------------------------------------------------------------------------------
+// Part 4: what happens after the database has accepted a change.
+//
+// The status and tracking writes are already done and already true when these run; a
+// notification failure never rolls anything back and never turns a saved change into an
+// error. Everything reported here comes from the provider's own answer via the
+// notification gate — "sent" is only ever Meta accepting the request, and an
+// unconfigured service reports `skipped` with its reason rather than inventing a
+// delivery.
+// ------------------------------------------------------------------------------------
+
+type NotificationReport = { status: string; reason: string };
+
+function report(result: PreorderSendResult): NotificationReport {
+  return { status: result.status, reason: result.reason };
+}
+
+function unavailable(reason: string): NotificationReport {
+  return { status: "skipped", reason };
+}
+
+/** The line, its order and its product — the facts every template is built from. */
+async function loadLineFacts(
+  supabase: Awaited<ReturnType<typeof getSupabaseServerClient>>,
+  orderItemId: string,
+): Promise<
+  | (PreorderMessageFacts & {
+      orderId: string | null;
+      phone: string | null;
+      productId: string | null;
+      status: string | null;
+    })
+  | null
+> {
+  if (!supabase) return null;
+  const { data, error } = await supabase
+    .from("nextvo_order_item_fulfilment")
+    .select(
+      `order_item_id,order_id,status,estimated_delivery_date,
+       supplier_tracking_number,supplier_tracking_url,speedaf_tracking_number,speedaf_tracking_url,
+       preorder_delivery_min_days,preorder_delivery_max_days,
+       order:orders(id,tracking_code,customer_name,customer_phone),
+       item:order_items(product_name,product_id,quantity)`,
+    )
+    .eq("order_item_id", orderItemId)
+    .maybeSingle();
+  if (error || !data) return null;
+
+  type Embed = { id: string; tracking_code: string; customer_name: string; customer_phone: string | null };
+  type ItemEmbed = { product_name: string; product_id: string | null; quantity: number };
+  const row = data as unknown as {
+    order_id: string;
+    status: string | null;
+    estimated_delivery_date: string | null;
+    supplier_tracking_number: string | null;
+    supplier_tracking_url: string | null;
+    speedaf_tracking_number: string | null;
+    speedaf_tracking_url: string | null;
+    preorder_delivery_min_days: number | null;
+    preorder_delivery_max_days: number | null;
+    order: Embed[] | Embed | null;
+    item: ItemEmbed[] | ItemEmbed | null;
+  };
+  const order = Array.isArray(row.order) ? row.order[0] : row.order;
+  const item = Array.isArray(row.item) ? row.item[0] : row.item;
+  if (!order) return null;
+
+  return {
+    orderId: row.order_id,
+    phone: order.customer_phone,
+    productId: item?.product_id ?? null,
+    status: row.status,
+    trackingCode: order.tracking_code,
+    customerName: order.customer_name,
+    productName: item?.product_name ?? null,
+    quantity: item?.quantity ?? null,
+    deliveryMinDays: row.preorder_delivery_min_days,
+    deliveryMaxDays: row.preorder_delivery_max_days,
+    estimatedDeliveryDate: row.estimated_delivery_date,
+    statusLabel: null, // filled in by the caller when a status label is needed
+    supplierTrackingNumber: row.supplier_tracking_number,
+    supplierTrackingUrl: row.supplier_tracking_url,
+    speedafTrackingNumber: row.speedaf_tracking_number,
+    speedafTrackingUrl: row.speedaf_tracking_url,
+  };
+}
+
+/** Code → human label, read once per request. */
+async function loadStatusLabels(
+  admin: NonNullable<Awaited<ReturnType<typeof getSupabaseAdminClient>>>,
+): Promise<Map<string, string>> {
+  const { data } = await admin.from("nextvo_preorder_statuses").select("code,label");
+  return new Map(((data ?? []) as { code: string; label: string }[]).map((row) => [row.code, row.label]));
+}
+
+async function notifyAfterStatusChange(
+  session: Awaited<ReturnType<typeof getSupabaseServerClient>>,
+  orderItemId: string,
+  transition: Record<string, unknown> | null,
+): Promise<NotificationReport> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return unavailable("Notification service is not configured (SUPABASE_SERVICE_ROLE_KEY missing).");
+
+  const facts = await loadLineFacts(session, orderItemId);
+  if (!facts?.orderId) return unavailable("The line could not be re-read after the change; nothing was sent.");
+
+  const toStatus = String(transition?.to_status ?? facts.status ?? "");
+  const labels = await loadStatusLabels(admin);
+  const statusLabel = labels.get(toStatus) ?? toStatus;
+  const messageFacts: PreorderMessageFacts = { ...facts, statusLabel };
+
+  // Which customer message this transition earns, if any.
+  let customerTemplate: "payment_confirmed" | "arrived_nigeria" | null = null;
+  if (toStatus === "preorder_confirmed") customerTemplate = "payment_confirmed";
+  if (toStatus === "arrived_in_nigeria") customerTemplate = "arrived_nigeria";
+
+  let customerResult: PreorderSendResult | null = null;
+  if (customerTemplate) {
+    customerResult = await sendPreorderNotification(admin, {
+      kind: customerTemplate === "payment_confirmed" ? "preorder_payment_confirmed" : "preorder_arrived_update",
+      message: buildPreorderCustomerMessage(customerTemplate, messageFacts),
+      phone: facts.phone,
+      orderId: facts.orderId,
+      dedupExtra: { line: orderItemId },
+    });
+  }
+
+  // The owner's side of the same event, plus a heads-up when a customer message failed.
+  const alerts: string[] = [];
+  if (toStatus === "preorder_confirmed") {
+    const thresholdLine = await thresholdCountLine(admin, facts.productId);
+    const alert = buildPreorderAdminAlert("preorder_confirmed", {
+      trackingCode: facts.trackingCode,
+      productName: facts.productName,
+      quantity: facts.quantity,
+      ...thresholdLine,
+    });
+    if (alert) alerts.push(alert);
+  }
+  if (toStatus === "arrived_in_nigeria") {
+    const alert = buildPreorderAdminAlert("arrived_nigeria", {
+      trackingCode: facts.trackingCode,
+      productName: facts.productName,
+    });
+    if (alert) alerts.push(alert);
+  }
+  if (toStatus === "delayed") {
+    const alert = buildPreorderAdminAlert("delayed", {
+      trackingCode: facts.trackingCode,
+      productName: facts.productName,
+      statusLabel: labels.get(String(transition?.from_status ?? "")) ?? "its previous status",
+    });
+    if (alert) alerts.push(alert);
+  }
+  if (customerResult?.status === "failed") {
+    const alert = buildPreorderAdminAlert("notification_failed", {
+      trackingCode: facts.trackingCode,
+      reason: customerResult.reason,
+    });
+    if (alert) alerts.push(alert);
+  }
+
+  for (const alert of alerts) {
+    await sendPreorderNotification(admin, {
+      kind: "preorder_admin_alert",
+      message: alert,
+      phone: process.env.PREORDER_ALERT_PHONE || process.env.LOW_STOCK_ALERT_PHONE,
+      orderId: null,
+      dedupExtra: { line: orderItemId, to: toStatus },
+    });
+  }
+
+  if (customerResult) return report(customerResult);
+  return { status: "not_required", reason: "This status change has no customer message of its own." };
+}
+
+async function notifyAfterTrackingSave(
+  session: Awaited<ReturnType<typeof getSupabaseServerClient>>,
+  orderItemId: string,
+  result: Record<string, unknown> | null,
+): Promise<NotificationReport> {
+  const changed = result?.changed === true;
+  const fields = (result?.changes ?? {}) as Record<string, unknown>;
+  const numberStored =
+    (typeof fields.supplier_tracking_number === "string" && fields.supplier_tracking_number.length > 0) ||
+    (typeof fields.speedaf_tracking_number === "string" && fields.speedaf_tracking_number.length > 0);
+
+  // Nothing new was stored: no customer message, no alert. A repeated save of the same
+  // numbers must not become a repeated message.
+  if (!changed || !numberStored) {
+    return { status: "not_required", reason: "No new tracking number was stored, so no message was attempted." };
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin) return unavailable("Notification service is not configured (SUPABASE_SERVICE_ROLE_KEY missing).");
+
+  const facts = await loadLineFacts(session, orderItemId);
+  if (!facts?.orderId) return unavailable("The line could not be re-read after the save; nothing was sent.");
+
+  const customerResult = await sendPreorderNotification(admin, {
+    kind: "preorder_tracking_update",
+    message: buildPreorderCustomerMessage("tracking_available", facts),
+    phone: facts.phone,
+    orderId: facts.orderId,
+    dedupExtra: { line: orderItemId },
   });
+
+  const channel =
+    typeof fields.speedaf_tracking_number === "string" && fields.speedaf_tracking_number ? "Speedaf" : "supplier";
+  const trackingNumber =
+    (typeof fields.speedaf_tracking_number === "string" && fields.speedaf_tracking_number) ||
+    (typeof fields.supplier_tracking_number === "string" && fields.supplier_tracking_number) ||
+    null;
+
+  const alerts: string[] = [];
+  const addedAlert = buildPreorderAdminAlert("tracking_added", {
+    trackingCode: facts.trackingCode,
+    productName: facts.productName,
+    trackingNumber,
+    trackingChannel: channel === "Speedaf" ? "Speedaf" : "supplier",
+  });
+  if (addedAlert) alerts.push(addedAlert);
+  if (customerResult.status === "failed") {
+    const failedAlert = buildPreorderAdminAlert("notification_failed", {
+      trackingCode: facts.trackingCode,
+      reason: customerResult.reason,
+    });
+    if (failedAlert) alerts.push(failedAlert);
+  }
+
+  for (const alert of alerts) {
+    await sendPreorderNotification(admin, {
+      kind: "preorder_admin_alert",
+      message: alert,
+      phone: process.env.PREORDER_ALERT_PHONE || process.env.LOW_STOCK_ALERT_PHONE,
+      orderId: null,
+      dedupExtra: { line: orderItemId, tracking: trackingNumber ?? "number" },
+    });
+  }
+
+  return report(customerResult);
+}
+
+/** "Threshold reached: 5/5 paid" — read from the counts view, never from the browser. */
+async function thresholdCountLine(
+  admin: NonNullable<Awaited<ReturnType<typeof getSupabaseAdminClient>>>,
+  productId: string | null,
+): Promise<{ confirmedCount: number | null; threshold: number | null }> {
+  if (!productId) return { confirmedCount: null, threshold: null };
+  const [countsResult, settingsResult] = await Promise.all([
+    admin
+      .from("nextvo_preorder_product_counts")
+      .select("confirmed_paid_preorders")
+      .eq("product_id", productId)
+      .maybeSingle(),
+    admin.from("nextvo_store_settings").select("key,value"),
+  ]);
+  if (countsResult.error || !countsResult.data) return { confirmedCount: null, threshold: null };
+  const threshold = preorderThresholdFromRows(settingsResult.data ?? []);
+  return { confirmedCount: Number(countsResult.data.confirmed_paid_preorders ?? 0), threshold };
 }
