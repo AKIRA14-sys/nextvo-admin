@@ -636,6 +636,12 @@ export async function runZenitsuTurn(options: {
   now?: () => Date;
   /** Owner settings; the call route reads them so a call speaks the configured voice. */
   settings?: ZenitsuSettings;
+  /**
+   * Fires once per round that is a tool call, with the tool names — the same hook
+   * chat streams as its `tool` event. The call route uses it to let the screen
+   * announce real work while it is still running, instead of after it finishes.
+   */
+  onToolRound?: (toolNames: string[]) => void;
 }): Promise<{
   text: string;
   provider: string | null;
@@ -682,6 +688,7 @@ export async function runZenitsuTurn(options: {
     callSessionId: options.callSessionId,
     gateway: options.gateway,
     now: options.now,
+    onToolRound: options.onToolRound,
   });
 
   if (!result.ok) {

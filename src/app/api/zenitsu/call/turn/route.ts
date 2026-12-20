@@ -30,6 +30,13 @@ export const maxDuration = 60;
  * configured, the turn returns prose plus `voice: { generated: false, reason }`. The call
  * UI shows the text and says audio is unavailable rather than showing a dead speaker
  * icon and letting the owner think the microphone is broken.
+ *
+ * **Streamed turns announce real work while it runs.** With `stream: true` the response
+ * is NDJSON: a `tool` event per tool round (so the screen can say what is happening
+ * before the answer exists), then one authoritative `done` — or `error` — event carrying
+ * exactly the fields the JSON shape has always carried. Without `stream` the response is
+ * that same payload as one JSON object, byte-for-byte the contract the mobile app and
+ * the existing tests depend on.
  */
 
 const bodySchema = z.object({
@@ -42,7 +49,12 @@ const bodySchema = z.object({
     .min(0)
     .max(24 * 60 * 60)
     .optional(),
+  /** Opt into the NDJSON event flow (tool announcements + done/error). */
+  stream: z.boolean().optional(),
 });
+
+type DonePayload = Record<string, unknown>;
+type AnswerResult = { done: DonePayload } | { error: DonePayload; status: number };
 
 export async function POST(request: NextRequest) {
   const context = await requireAdmin();
@@ -105,6 +117,9 @@ export async function POST(request: NextRequest) {
   // secure `nextvo_call_end` RPC as the tool and the red button (admin-scoped and
   // idempotent), records the goodbye while the session is still live, and returns
   // `ended: true` only after the database confirms `ended_at` — never on its word.
+  //
+  // Guard failures answer as plain JSON in both modes: the client recognises a
+  // non-NDJSON response and handles it through the path it has always had.
   if (detectHangupRequest(text)) {
     const serviceClientEarly = getSupabaseAdminClient();
     const earlyWriter = serviceClientEarly ?? context.supabase;
@@ -147,125 +162,194 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  // The answer comes from the same engine as chat — same tools, same permissions, same
-  // memory — because a call is a different channel, not a different assistant. What
-  // differs is the permission set: the deliberate CALL_TOOLS list, enforced server-side.
-  let answer: {
-    text: string;
-    provider: string | null;
-    model?: string;
-    fallbackUsed?: boolean;
-    requested?: { provider: string; id: string; used: boolean; reason?: string };
-    dataAvailable: boolean;
-    unavailable: string[];
-    toolResults: Array<{ tool: string; data_available: boolean; refused?: boolean }>;
-  };
-  try {
-    answer = await runZenitsuTurn({
-      supabase: context.supabase,
-      message: text,
-      conversationId: row.conversation_id,
-      allowed: CALL_TOOLS,
-      // The session this turn runs inside. `end_current_call` ends exactly this one —
-      // the id comes from the authenticated request, never from the model's arguments.
-      callSessionId: sessionId,
-      // Read before the answer so the voice and manner match what the owner configured.
-      settings: await loadZenitsuSettings(context.supabase as never),
-    });
-  } catch (error) {
-    // A failed answer ends the call rather than leaving a half-open session behind.
-    await context.supabase.rpc("nextvo_call_end", { p_id: sessionId, p_reason: "error" });
-    return json({ error: error instanceof Error ? error.message.slice(0, 300) : "Zenitsu could not answer." }, 502);
-  }
+  /**
+   * The answer phase: model → hangup confirmation → transcript → audio → payload.
+   *
+   * Shared by both response shapes so a streamed turn and a JSON turn cannot drift
+   * apart — the same rule `persistExchange` follows for chat. `onToolRound` fires
+   * while tools are actually running; JSON mode simply never passes a callback.
+   */
+  const answerPhase = async (onToolRound?: (tools: string[]) => void): Promise<AnswerResult> => {
+    // The answer comes from the same engine as chat — same tools, same permissions, same
+    // memory — because a call is a different channel, not a different assistant. What
+    // differs is the permission set: the deliberate CALL_TOOLS list, enforced server-side.
+    let answer: {
+      text: string;
+      provider: string | null;
+      model?: string;
+      fallbackUsed?: boolean;
+      requested?: { provider: string; id: string; used: boolean; reason?: string };
+      dataAvailable: boolean;
+      unavailable: string[];
+      toolResults: Array<{ tool: string; data_available: boolean; refused?: boolean }>;
+    };
+    try {
+      answer = await runZenitsuTurn({
+        supabase: context.supabase,
+        message: text,
+        conversationId: row.conversation_id,
+        allowed: CALL_TOOLS,
+        // The session this turn runs inside. `end_current_call` ends exactly this one —
+        // the id comes from the authenticated request, never from the model's arguments.
+        callSessionId: sessionId,
+        // Read before the answer so the voice and manner match what the owner configured.
+        settings: await loadZenitsuSettings(context.supabase as never),
+        onToolRound,
+      });
+    } catch (error) {
+      // A failed answer ends the call rather than leaving a half-open session behind.
+      await context.supabase.rpc("nextvo_call_end", { p_id: sessionId, p_reason: "error" });
+      return {
+        error: { error: error instanceof Error ? error.message.slice(0, 300) : "Zenitsu could not answer." },
+        status: 502,
+      };
+    }
 
-  // Did ZENITSU ask to hang up? The only way is the end_current_call tool, which reuses
-  // nextvo_call_end against the session the server holds. The response claims an end only
-  // after the session row confirms ended_at — never on the tool's word alone.
-  const endedRequest = answer.toolResults.some(
-    (entry) => entry.tool === "end_current_call" && entry.data_available && !entry.refused,
-  );
-  if (endedRequest) {
-    const confirm = await context.supabase
-      .from("nextvo_call_sessions")
-      .select("ended_at,ended_reason")
-      .eq("id", sessionId)
-      .maybeSingle();
-    const confirmedRow = confirm.data as { ended_at?: string | null; ended_reason?: string | null } | null;
-    if (!confirm.error && confirmedRow?.ended_at) {
-      // No transcript write: nextvo_call_add_turn refuses turns on an ended session, by
-      // design. And no voice: generating audio for a call that is already over is work
-      // the owner will never hear.
-      return json({
+    // Did ZENITSU ask to hang up? The only way is the end_current_call tool, which reuses
+    // nextvo_call_end against the session the server holds. The response claims an end only
+    // after the session row confirms ended_at — never on the tool's word alone.
+    const endedRequest = answer.toolResults.some(
+      (entry) => entry.tool === "end_current_call" && entry.data_available && !entry.refused,
+    );
+    if (endedRequest) {
+      const confirm = await context.supabase
+        .from("nextvo_call_sessions")
+        .select("ended_at,ended_reason")
+        .eq("id", sessionId)
+        .maybeSingle();
+      const confirmedRow = confirm.data as { ended_at?: string | null; ended_reason?: string | null } | null;
+      if (!confirm.error && confirmedRow?.ended_at) {
+        // No transcript write: nextvo_call_add_turn refuses turns on an ended session, by
+        // design. And no voice: generating audio for a call that is already over is work
+        // the owner will never hear.
+        return {
+          done: {
+            reply: answer.text,
+            provider: answer.provider,
+            dataAvailable: answer.dataAvailable,
+            unavailable: answer.unavailable,
+            voice: { generated: false, reason: "The call ended, so no audio was generated." },
+            ended: true,
+            end_reason: confirmedRow.ended_reason ?? "owner",
+            endMessage: "Zenitsu ended the call.",
+          },
+        };
+      }
+      // The tool reported success but the session still reads as active: fall through and
+      // answer normally rather than claim an end the database does not show.
+    }
+
+    // Zenitsu's own answer is recorded with origin 'server', which only a service-role
+    // connection may set — an admin session deliberately cannot, so a browser can never
+    // claim a transcription it did not produce. If the service client is unavailable the
+    // turn is still recorded, but honestly: as browser-origin text the owner is shown.
+    const serviceClient = getSupabaseAdminClient();
+    const writer = serviceClient ?? context.supabase;
+    const serverOrigin = Boolean(serviceClient);
+
+    await writer.rpc("nextvo_call_add_turn", {
+      p_session_id: sessionId,
+      p_role: "zenitsu",
+      p_content: answer.text.slice(0, 8000),
+      // Computed here, never accepted from the request body.
+      p_origin: serverOrigin ? "server" : "typed",
+      p_at_seconds: atSeconds ?? null,
+    });
+
+    // Audio is generated after the text is safely stored. A TTS failure must not lose the
+    // answer, so it degrades to "no audio, here is the text".
+    // The owner can set the voice in Settings; the environment remains the fallback so an
+    // install configured the old way keeps working without touching the new page.
+    const callSettings = await loadZenitsuSettings(writer as never);
+    // The third argument is the voice id itself. The second is an environment variable NAME,
+    // and passing the id there made the provider look for a variable named after the id —
+    // it found nothing, so the call had no voice even with one configured.
+    const fish = readFishConfig(process.env, "FISH_VOICE_ID_ZENITSU", callSettings.voiceId || voiceForCall());
+    let voice: { generated: boolean; audioBase64?: string; contentType?: string; reason?: string } = {
+      generated: false,
+      // Distinguishes the two setup failures: no key at all, versus a key but no voice id.
+      // They need different fixes, and the page now shows whichever it gets.
+      reason: process.env.FISH_API_KEY?.trim()
+        ? "No Fish voice id is configured. Set one in Zenitsu settings, or FISH_VOICE_ID_ZENITSU."
+        : "FISH_API_KEY is not set, so no audio was generated.",
+    };
+
+    if (fish?.referenceId) {
+      const spoken = await speak({ text: answer.text, config: fish });
+      voice = spoken.ok
+        ? {
+            generated: true,
+            audioBase64: Buffer.from(spoken.audio).toString("base64"),
+            // The page needs this to build a Blob the element can decode. Without it the
+            // browser guesses, and a wrong guess is a silent call with no error anywhere.
+            contentType: spoken.contentType,
+          }
+        : { generated: false, reason: spoken.message };
+    }
+
+    return {
+      done: {
         reply: answer.text,
         provider: answer.provider,
+        model: answer.model ?? null,
+        fallbackUsed: answer.fallbackUsed ?? false,
+        requested: answer.requested ?? null,
         dataAvailable: answer.dataAvailable,
         unavailable: answer.unavailable,
-        voice: { generated: false, reason: "The call ended, so no audio was generated." },
-        ended: true,
-        end_reason: confirmedRow.ended_reason ?? "owner",
-        endMessage: "Zenitsu ended the call.",
-      });
-    }
-    // The tool reported success but the session still reads as active: fall through and
-    // answer normally rather than claim an end the database does not show.
-  }
-
-  // Zenitsu's own answer is recorded with origin 'server', which only a service-role
-  // connection may set — an admin session deliberately cannot, so a browser can never
-  // claim a transcription it did not produce. If the service client is unavailable the
-  // turn is still recorded, but honestly: as browser-origin text the owner is shown.
-  const serviceClient = getSupabaseAdminClient();
-  const writer = serviceClient ?? context.supabase;
-  const serverOrigin = Boolean(serviceClient);
-
-  await writer.rpc("nextvo_call_add_turn", {
-    p_session_id: sessionId,
-    p_role: "zenitsu",
-    p_content: answer.text.slice(0, 8000),
-    // Computed here, never accepted from the request body.
-    p_origin: serverOrigin ? "server" : "typed",
-    p_at_seconds: atSeconds ?? null,
-  });
-
-  // Audio is generated after the text is safely stored. A TTS failure must not lose the
-  // answer, so it degrades to "no audio, here is the text".
-  // The owner can set the voice in Settings; the environment remains the fallback so an
-  // install configured the old way keeps working without touching the new page.
-  const callSettings = await loadZenitsuSettings(writer as never);
-  // The third argument is the voice id itself. The second is an environment variable NAME,
-  // and passing the id there made the provider look for a variable named after the id —
-  // it found nothing, so the call had no voice even with one configured.
-  const fish = readFishConfig(process.env, "FISH_VOICE_ID_ZENITSU", callSettings.voiceId || voiceForCall());
-  let voice: { generated: boolean; audioBase64?: string; contentType?: string; reason?: string } = {
-    generated: false,
-    // Distinguishes the two setup failures: no key at all, versus a key but no voice id.
-    // They need different fixes, and the page now shows whichever it gets.
-    reason: process.env.FISH_API_KEY?.trim()
-      ? "No Fish voice id is configured. Set one in Zenitsu settings, or FISH_VOICE_ID_ZENITSU."
-      : "FISH_API_KEY is not set, so no audio was generated.",
+        voice,
+      },
+    };
   };
 
-  if (fish?.referenceId) {
-    const spoken = await speak({ text: answer.text, config: fish });
-    voice = spoken.ok
-      ? {
-          generated: true,
-          audioBase64: Buffer.from(spoken.audio).toString("base64"),
-          // The page needs this to build a Blob the element can decode. Without it the
-          // browser guesses, and a wrong guess is a silent call with no error anywhere.
-          contentType: spoken.contentType,
-        }
-      : { generated: false, reason: spoken.message };
+  if (parsed.data.stream) {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const write = (event: unknown) => {
+          try {
+            controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+          } catch {
+            // The client hung up mid-turn; the answer still finishes and persists.
+          }
+        };
+        const close = () => {
+          try {
+            controller.close();
+          } catch {
+            // Already closed by the consumer.
+          }
+        };
+        void (async () => {
+          try {
+            const result = await answerPhase((tools) => write({ type: "tool", tools }));
+            if ("done" in result) write({ type: "done", ...result.done });
+            else write({ type: "error", ...result.error, status: result.status });
+          } catch (error) {
+            write({
+              type: "error",
+              error: error instanceof Error ? error.message.slice(0, 300) : "Zenitsu could not answer.",
+              status: 502,
+            });
+          } finally {
+            close();
+          }
+        })();
+      },
+      cancel() {
+        // Reader gone. The turn keeps running server-side so the transcript stays whole;
+        // further writes land in the caught branch above.
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        "Cache-Control": "private, no-store, max-age=0",
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "X-Accel-Buffering": "no",
+      },
+    });
   }
 
-  return json({
-    reply: answer.text,
-    provider: answer.provider,
-    model: answer.model ?? null,
-    fallbackUsed: answer.fallbackUsed ?? false,
-    requested: answer.requested ?? null,
-    dataAvailable: answer.dataAvailable,
-    unavailable: answer.unavailable,
-    voice,
-  });
+  const result = await answerPhase();
+  if ("done" in result) return json(result.done, 200);
+  return json(result.error, result.status);
 }
