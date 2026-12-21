@@ -52,6 +52,12 @@ export type GatewayOptions = {
   maxAttempts?: number;
   /** Retries for a *retryable* failure on the same model before moving on. */
   retriesPerModel?: number;
+  /**
+   * Caller-side cancellation threaded to every adapter attempt. Aborting stops the
+   * provider request and makes further attempts non-retryable (499), so an abandoned
+   * stream cannot walk the fallback chain burning credits.
+   */
+  signal?: AbortSignal;
 };
 
 function adapterFor(provider: ProviderId, options: GatewayOptions): ProviderAdapter {
@@ -344,11 +350,13 @@ export async function generateStream(
   const retriesPerModel = options.retriesPerModel ?? 1;
 
   for (const model of candidates.slice(0, maxAttempts)) {
+    if (options.signal?.aborted) break;
     const apiKey = apiKeyFor(model.provider, env);
     if (!apiKey) continue;
 
     for (let attemptIndex = 0; attemptIndex <= retriesPerModel; attemptIndex += 1) {
       if (attempts.length >= maxAttempts) break;
+      if (options.signal?.aborted) break;
       const startedAt = Date.now();
       const adapter = adapterFor(model.provider, options);
 
@@ -363,6 +371,7 @@ export async function generateStream(
           json: false,
           timeoutMs,
           fetchImpl: options.fetchImpl,
+          signal: options.signal,
           onDelta,
         });
         // A stream that produced nothing usable is not a success; fall through to the
@@ -451,6 +460,7 @@ async function callModel(
     json: Boolean(request.json) && model.jsonMode,
     timeoutMs: run.timeoutMs,
     fetchImpl: run.options.fetchImpl,
+    signal: run.options.signal,
   });
 }
 

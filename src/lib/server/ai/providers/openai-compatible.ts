@@ -80,6 +80,8 @@ export async function callChatCompletions(
   const doFetch = fetchImpl ?? input.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), input.timeoutMs || OPENAI_COMPATIBLE_DEFAULT_TIMEOUT);
+  const onExternalAbort = () => controller.abort();
+  input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   try {
     const body: Record<string, unknown> = {
@@ -112,6 +114,11 @@ export async function callChatCompletions(
     return { ok: true, text: parsed.text, finishReason: parsed.finishReason };
   } catch (error) {
     const aborted = error instanceof Error && error.name === "AbortError";
+    if (aborted && input.signal?.aborted) {
+      // The caller left. Non-retryable: the gateway must not try another model for
+      // an abandoned request.
+      return { ok: false, status: 499, message: "The request was cancelled.", retryable: false };
+    }
     return {
       ok: false,
       status: aborted ? 504 : 502,
@@ -120,6 +127,7 @@ export async function callChatCompletions(
     };
   } finally {
     clearTimeout(timeout);
+    input.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -161,6 +169,20 @@ export function parseSseDataLine(line: string): { done: boolean; payload: Record
   }
 }
 
+/**
+ * Content-only delta. Reasoning side-channels (`reasoning_content`, `reasoning`) are
+ * deliberately excluded: they are internal chain-of-thought, and the streaming voice
+ * pipeline must never speak them. The full-text accumulator still reads them so a
+ * reasoning-only model can produce a complete answer.
+ */
+export function contentFromSsePayload(payload: Record<string, unknown>): string {
+  const choices = Array.isArray(payload.choices) ? (payload.choices as Array<Record<string, unknown>>) : [];
+  const first = choices[0];
+  if (!first) return "";
+  const delta = (first.delta ?? {}) as Record<string, unknown>;
+  return typeof delta.content === "string" ? delta.content : "";
+}
+
 /** Pulls the text delta (content or reasoning side-channel) out of one stream payload. */
 export function deltaFromSsePayload(payload: Record<string, unknown>): { delta: string; finishReason: string | null } {
   const choices = Array.isArray(payload.choices) ? (payload.choices as Array<Record<string, unknown>>) : [];
@@ -192,6 +214,8 @@ export async function streamChatCompletions(
   const doFetch = input.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), input.timeoutMs || OPENAI_COMPATIBLE_DEFAULT_TIMEOUT);
+  const onExternalAbort = () => controller.abort();
+  input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   try {
     const body: Record<string, unknown> = {
@@ -240,10 +264,11 @@ export async function streamChatCompletions(
         }
         if (!parsed.payload) continue;
         const { delta, finishReason: reason } = deltaFromSsePayload(parsed.payload);
-        if (delta) {
-          text += delta;
-          input.onDelta(delta);
-        }
+        if (delta) text += delta;
+        // Only `content` is forwarded: a reasoning side-channel is internal working
+        // text, and onDelta feeds a transcript the owner reads and a voice that speaks.
+        const content = contentFromSsePayload(parsed.payload);
+        if (content) input.onDelta(content);
         if (reason) finishReason = reason;
       }
       if (sawDone) break;
@@ -255,6 +280,9 @@ export async function streamChatCompletions(
     return { ok: true, text, finishReason };
   } catch (error) {
     const aborted = error instanceof Error && error.name === "AbortError";
+    if (aborted && input.signal?.aborted) {
+      return { ok: false, status: 499, message: "The request was cancelled.", retryable: false };
+    }
     return {
       ok: false,
       status: aborted ? 504 : 502,
@@ -263,5 +291,6 @@ export async function streamChatCompletions(
     };
   } finally {
     clearTimeout(timeout);
+    input.signal?.removeEventListener("abort", onExternalAbort);
   }
 }

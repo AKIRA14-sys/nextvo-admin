@@ -149,6 +149,12 @@ export type ProviderCall = {
   json: boolean;
   timeoutMs: number;
   fetchImpl?: typeof fetch;
+  /**
+   * Caller-side cancellation (client disconnected, call ended). An abort through this
+   * signal is reported as a non-retryable 499 — never as a timeout, because retrying
+   * the chain after the caller left would spend credits for nobody.
+   */
+  signal?: AbortSignal;
 };
 
 export type ProviderAdapter = {

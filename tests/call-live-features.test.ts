@@ -26,6 +26,7 @@ import {
 import { CALL_TOOLS } from "../src/lib/server/zenitsu/conversation";
 
 const route = readFileSync("src/app/api/zenitsu/call/turn/route.ts", "utf8");
+const pipeline = readFileSync("src/lib/server/zenitsu/call-stream.ts", "utf8");
 const page = readFileSync("src/app/(admin)/zenitsu/call/page.tsx", "utf8");
 const consoleSource = readFileSync("src/components/zenitsu/CallConsole.tsx", "utf8");
 const conversation = readFileSync("src/lib/server/zenitsu/conversation.ts", "utf8");
@@ -50,13 +51,17 @@ describe("tool announcements", () => {
     assert.equal(announcementForTools([]), null);
   });
 
-  it("fires from the engine through runZenitsuTurn into the route", () => {
-    // The hook exists on the wrapper (not just converse), and the route passes a
-    // callback — that is the difference between "the engine supports it" and
-    // "the call hears it while the tools are still running".
+  it("fires from the engine through runZenitsuTurn into the shared pipeline", () => {
+    // The hook exists on the wrapper (not just converse), the route delegates to the
+    // shared streaming pipeline, and the pipeline emits the event — that chain is the
+    // difference between "the engine supports it" and "the call hears it while the
+    // tools are still running".
     assert.match(conversation, /onToolRound\?: \(toolNames: string\[\]\) => void/);
     assert.match(conversation, /onToolRound: options\.onToolRound/);
-    assert.match(route, /answerPhase\(\(tools\) => write\(\{ type: "tool", tools \}\)\)/);
+    assert.match(route, /streamAnswerPhase/);
+    assert.match(route, /runAnswer: \(hooks\) => answerPhase\(hooks,/);
+    assert.match(pipeline, /emit\(\{ type: "tool", tools \}\)/);
+    assert.match(pipeline, /emit\(\{ type: "delta", text: delta \}\)|type: "delta"/);
   });
 });
 
@@ -108,10 +113,12 @@ describe("the streamed turn contract", () => {
     assert.match(route, /stream: z\.boolean\(\)\.optional\(\)/);
     assert.match(route, /if \(parsed\.data\.stream\)/);
     assert.match(route, /application\/x-ndjson/);
-    assert.match(route, /type: "done"/);
-    assert.match(route, /type: "error"/);
+    // The event vocabulary lives in the shared pipeline both transports use.
+    for (const marker of ['type: "done"', 'type: "error"', 'type: "audio_chunk"', 'type: "audio_error"']) {
+      assert.ok(pipeline.includes(marker), `pipeline emits ${marker}`);
+    }
     // One answer phase feeds both shapes — a second copy is where they would drift.
-    assert.equal(route.match(/answerPhase/g)!.length >= 3, true);
+    assert.ok(route.includes("answerPhase("), "the route still owns one answer phase");
   });
 
   it("the default response is still the plain JSON payload", () => {
@@ -129,7 +136,10 @@ describe("the streamed turn contract", () => {
       assert.match(source, /stream: true/, `${name} opts into the stream`);
       assert.match(source, /announcementForTools\(/, `${name} turns tool names into speech`);
       assert.match(source, /if \(!announced\)/, `${name} speaks only the first round`);
-      assert.match(source, /await announcement;/, `${name} finishes the announcement before the reply`);
+      assert.match(source, /await playChain;/, `${name} drains the serial playback queue before the turn ends`);
+      assert.match(source, /enqueueSpeech\(/, `${name} queues announcements and phrase chunks on one chain`);
+      assert.match(source, /event\.type === "audio_chunk"/, `${name} plays phrase audio as it arrives`);
+      assert.match(source, /event\.type === "delta"/, `${name} paints the transcript while the model writes`);
       assert.match(source, /event\.type === "done" \|\| event\.type === "error"/, `${name} reads the terminal event`);
     }
   });

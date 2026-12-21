@@ -139,7 +139,14 @@ test("every setting shown in the page has a real consumer", () => {
 
   assert.match(chatRoute, /loadZenitsuSettings/, "the chat route reads the settings");
   assert.match(turnRoute, /callSettings\.voiceId/, "the voice id reaches Fish");
-  assert.match(turnRoute, /settings: await loadZenitsuSettings/, "the call turn passes settings through");
+  // Read for the turn and handed to the single answer phase — the streamed shape
+  // reuses the same value for every hook call instead of re-reading the database.
+  assert.match(turnRoute, /const settings = await loadZenitsuSettings/, "the call turn loads settings");
+  assert.match(
+    turnRoute,
+    /answerPhase\(hooks, \{ skipAudio: true, settings, signal: abort\.signal \}\)/,
+    "the call turn passes settings through",
+  );
 
   // The spoken salutation is resolved in SQL, because the call is not originated by a browser.
   assert.match(migration, /addressAs/, "the dispatch reads the configured salutation");

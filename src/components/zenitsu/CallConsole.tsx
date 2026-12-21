@@ -62,7 +62,13 @@ const STATE_TONES: Record<CallConsoleState, string> = {
 /** How a call ends, for the PATCH that records the reason. Matches the route's enum. */
 type EndReason = "owner" | "timeout" | "network" | "error";
 
-type ConsoleTurn = { role: "owner" | "zenitsu"; text: string; at: number };
+type ConsoleTurn = {
+  role: "owner" | "zenitsu";
+  text: string;
+  at: number;
+  /** Provisional bubble from streamed deltas: dropped by `tool`, replaced by `done`. */
+  streaming?: boolean;
+};
 
 type SpeechSupport = "unknown" | "yes" | "no";
 
@@ -415,6 +421,14 @@ export default function CallConsole() {
       lastActivityRef.current = Date.now();
       silenceNudgedRef.current = false;
 
+      // Defaults serve the JSON path; the stream branch replaces them with the
+      // provisional-bubble lifecycle. Declared here so a broken stream can still
+      // clean up what it painted.
+      let dropProvisional: () => void = () => {};
+      let finalizeReply = (reply: string) => {
+        setTurns((prev) => [...prev, { role: "zenitsu", text: reply, at }]);
+      };
+
       const attempt = async (): Promise<Response> =>
         fetch("/api/zenitsu/call/turn", {
           method: "POST",
@@ -437,25 +451,69 @@ export default function CallConsole() {
         type TurnEvent = {
           type?: string;
           tools?: string[];
+          /** A `delta` event carries a fragment of provisional reply text. */
+          text?: string;
           reply?: string;
           error?: string;
-          voice?: { generated: boolean; reason?: string; audioBase64?: string; contentType?: string };
+          voice?: {
+            generated: boolean;
+            reason?: string;
+            audioBase64?: string;
+            contentType?: string;
+            /** Streamed turns speak phrase chunks; the full reply must not be spoken twice. */
+            streamed?: boolean;
+            chunks?: number;
+          };
+          state?: string;
+          sequence?: number;
+          audioBase64?: string;
+          contentType?: string;
+          reason?: string;
+          chunks?: number;
           unavailable?: string[];
           ended?: boolean;
           endMessage?: string;
         };
         let payload: TurnEvent;
         let ok = response.ok;
+        /** One serial playback queue: announcements and phrase chunks, never overlapping. */
+        let playChain: Promise<void> = Promise.resolve();
+        let chainCancelled = false;
+        let audioErrorReason: string | null = null;
 
         if (response.ok && (response.headers.get("content-type") ?? "").includes("ndjson") && response.body) {
-          // Streamed turn: `tool` events announce real work while it runs, then one
-          // terminal done/error event. Non-NDJSON responses take the JSON path below.
+          // Streamed turn: `delta` paints the transcript while the model still writes,
+          // `tool` drops that provisional text and announces the round, `audio_chunk`s
+          // play as phrases finish synthesising — then one terminal done/error event
+          // decides the turn. Non-NDJSON responses take the JSON path below.
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
           let buffer = "";
           let announced = false;
-          let announcement: Promise<void> = Promise.resolve();
           let final: TurnEvent | null = null;
+
+          dropProvisional = () => {
+            setTurns((prev) => prev.filter((turn) => !turn.streaming));
+          };
+          finalizeReply = (reply: string) => {
+            setTurns((prev) => {
+              let replaced = false;
+              const next = prev.map((turn) => {
+                if (!turn.streaming) return turn;
+                replaced = true;
+                return { ...turn, text: reply, streaming: false };
+              });
+              // No provisional bubble (the round was a tool call) — append instead.
+              return replaced ? next : [...next, { role: "zenitsu", text: reply, at }];
+            });
+          };
+
+          const enqueueSpeech = (work: () => Promise<void>) => {
+            playChain = playChain.then(() => {
+              if (chainCancelled || endedRef.current) return;
+              return work();
+            });
+          };
 
           while (!final) {
             const { done, value } = await reader.read();
@@ -473,28 +531,54 @@ export default function CallConsole() {
               } catch {
                 continue; // A torn line; the terminal event still decides the turn.
               }
-              if (event.type === "tool") {
-                // Only the first round speaks; the answer must not queue behind several.
+              if (event.type === "delta" && typeof event.text === "string") {
+                const piece = event.text;
+                setTurns((prev) => {
+                  const index = prev.findIndex((turn) => turn.streaming);
+                  if (index >= 0) {
+                    return prev.map((turn, i) => (i === index ? { ...turn, text: turn.text + piece } : turn));
+                  }
+                  return [...prev, { role: "zenitsu", text: piece, at, streaming: true }];
+                });
+              } else if (event.type === "tool") {
+                // The round resolved to tools: its provisional text never reaches the
+                // final transcript (and never reached the speaker — the server holds
+                // tool JSON back). Only the first round speaks an announcement.
+                dropProvisional();
                 if (!announced) {
                   announced = true;
                   const phrase = announcementForTools(event.tools ?? []);
                   if (phrase && !endedRef.current) {
                     setTurns((prev) => [...prev, { role: "zenitsu", text: phrase, at }]);
-                    // Queued so the reply cannot overtake the line that introduces it.
-                    announcement = announcement.then(() => (endedRef.current ? Promise.resolve() : speak(phrase)));
+                    enqueueSpeech(() => speak(phrase));
                   }
                 }
+              } else if (event.type === "audio_chunk" && typeof event.audioBase64 === "string") {
+                const chunk = {
+                  base64: event.audioBase64,
+                  contentType: event.contentType ?? "audio/mpeg",
+                };
+                // Queued, not awaited: the reader keeps consuming while earlier phrases
+                // play — that overlap is the entire point of phrase-level TTS.
+                enqueueSpeech(() => speak("", chunk));
+              } else if (event.type === "audio_error") {
+                audioErrorReason = event.reason ?? "Speech generation failed for this reply.";
               } else if (event.type === "done" || event.type === "error") {
                 final = event;
               }
             }
           }
-          // The announcement finishes before the reply starts — that ordering is the
-          // whole point of saying anything while the work is still running.
-          await announcement;
-          if (!final) throw new Error("The connection ended before Zenitsu answered.");
+          if (!final) {
+            chainCancelled = true;
+            dropProvisional();
+            throw new Error("The connection ended before Zenitsu answered.");
+          }
           payload = final;
           ok = final.type !== "error";
+          if (!ok) {
+            chainCancelled = true;
+            dropProvisional();
+          }
         } else {
           payload = (await response.json().catch(() => ({}))) as TurnEvent;
         }
@@ -509,7 +593,7 @@ export default function CallConsole() {
         }
 
         const reply = payload.reply ?? "";
-        setTurns((prev) => [...prev, { role: "zenitsu", text: reply, at }]);
+        finalizeReply(reply);
 
         // Zenitsu hung up (the server confirmed the session ended): stop playback, the
         // microphone, pending audio and any recognition restart at once, show why, and
@@ -520,7 +604,21 @@ export default function CallConsole() {
           return;
         }
 
-        if (payload.voice?.generated && payload.voice.audioBase64) {
+        // Drain the serial playback queue (announcements + phrase chunks) before
+        // deciding what — if anything — still needs speaking. The server sends done
+        // only after every phrase finished synthesising, so this returns when the
+        // reply has finished being said — the moment the mic may reopen.
+        await playChain;
+
+        if (payload.voice?.streamed) {
+          // Phrase chunks already played on the serial chain. Nothing more is spoken:
+          // the reply text was said while it was generated.
+          if (audioErrorReason) {
+            setVoiceState("off");
+            setVoiceReason(audioErrorReason);
+            setStateBoth("listening");
+          }
+        } else if (payload.voice?.generated && payload.voice.audioBase64) {
           await speak(reply, { base64: payload.voice.audioBase64, contentType: payload.voice.contentType });
         } else {
           setVoiceState("off");
@@ -531,6 +629,7 @@ export default function CallConsole() {
           setError(`Some data was unavailable: ${payload.unavailable.join(", ")}.`);
         }
       } catch (caught) {
+        dropProvisional();
         setError(caught instanceof Error ? caught.message : "Zenitsu could not answer.");
         if (!endedRef.current) setStateBoth("listening");
       } finally {

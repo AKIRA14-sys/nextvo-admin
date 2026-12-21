@@ -1,5 +1,5 @@
-import type { ProviderAdapter, ProviderResult } from "../types";
-import { classifyStatus } from "./openai-compatible";
+import type { ProviderAdapter, ProviderCall, ProviderResult } from "../types";
+import { classifyStatus, parseSseDataLine } from "./openai-compatible";
 
 /**
  * Google Gemini via the official Developer API.
@@ -75,6 +75,8 @@ async function geminiCall(input: Parameters<ProviderAdapter["call"]>[0]): Promis
   const doFetch = input.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), input.timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   try {
     const response = await doFetch(geminiEndpoint(input.model), {
@@ -113,6 +115,9 @@ async function geminiCall(input: Parameters<ProviderAdapter["call"]>[0]): Promis
     };
   } catch (error) {
     const aborted = error instanceof Error && error.name === "AbortError";
+    if (aborted && input.signal?.aborted) {
+      return { ok: false, status: 499, message: "The request was cancelled.", retryable: false };
+    }
     return {
       ok: false,
       status: aborted ? 504 : 502,
@@ -121,6 +126,98 @@ async function geminiCall(input: Parameters<ProviderAdapter["call"]>[0]): Promis
     };
   } finally {
     clearTimeout(timeout);
+    input.signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+/**
+ * Native Gemini streaming: `:streamGenerateContent?alt=sse`.
+ *
+ * Gemini's stream is SSE like the OpenAI-shaped providers, but the payload is Gemini's
+ * own — `candidates[0].content.parts[*].text`, no `choices`, no `delta` — so it gets its
+ * own extractor rather than being forced through the OpenAI parser. Parts flagged
+ * `thought: true` are internal reasoning and are never forwarded; they still count
+ * toward the accumulated text so a thought-only model can complete an answer.
+ *
+ * The provider does not send `[DONE]`; the stream simply ends. An empty stream is a
+ * retryable failure, which makes `generateStream` fall back to the buffered call — the
+ * same recovery every other adapter has.
+ */
+export async function geminiStream(
+  input: ProviderCall & { onDelta: (delta: string) => void },
+): Promise<ProviderResult> {
+  const doFetch = input.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), input.timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  input.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  try {
+    const endpoint = `${geminiEndpoint(input.model).replace(":generateContent", ":streamGenerateContent")}?alt=sse`;
+    const response = await doFetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": input.apiKey },
+      body: JSON.stringify(geminiBody(input)),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const { retryable, message } = classifyStatus(response.status);
+      return { ok: false, status: response.status, message, retryable };
+    }
+    if (!response.body) {
+      return { ok: false, status: 502, message: "The AI provider returned no stream.", retryable: true };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let text = "";
+    let finishReason: string | null = null;
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const parsed = parseSseDataLine(line);
+        if (parsed.done || !parsed.payload) continue;
+        const candidates = Array.isArray(parsed.payload.candidates)
+          ? (parsed.payload.candidates as Array<Record<string, unknown>>)
+          : [];
+        const first = candidates[0];
+        if (!first) continue;
+        const content = first.content as { parts?: unknown } | undefined;
+        const parts = Array.isArray(content?.parts) ? (content.parts as Array<Record<string, unknown>>) : [];
+        for (const part of parts) {
+          if (typeof part.text !== "string" || part.text.length === 0) continue;
+          text += part.text;
+          if (part.thought !== true) input.onDelta(part.text);
+        }
+        if (typeof first.finishReason === "string") finishReason = first.finishReason;
+      }
+    }
+
+    if (!text.trim()) {
+      return { ok: false, status: 502, message: "The AI provider returned an empty answer.", retryable: true };
+    }
+    return { ok: true, text, finishReason };
+  } catch (error) {
+    const aborted = error instanceof Error && error.name === "AbortError";
+    if (aborted && input.signal?.aborted) {
+      return { ok: false, status: 499, message: "The request was cancelled.", retryable: false };
+    }
+    return {
+      ok: false,
+      status: aborted ? 504 : 502,
+      message: aborted ? "The AI provider timed out." : "The AI provider could not be reached.",
+      retryable: true,
+    };
+  } finally {
+    clearTimeout(timeout);
+    input.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -128,4 +225,7 @@ export const geminiAdapter: ProviderAdapter = {
   id: "gemini",
   keyEnv: "GEMINI_API_KEY",
   call: geminiCall,
+  // Native SSE streaming. Without this the registry's `streaming: true` Gemini models
+  // would quietly take the buffered path while every other provider streamed.
+  stream: geminiStream,
 };

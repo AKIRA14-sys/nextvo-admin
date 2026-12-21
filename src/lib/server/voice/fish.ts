@@ -172,6 +172,12 @@ export type SpeakOptions = {
   format?: "mp3" | "wav" | "opus";
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /**
+   * External cancellation — the call ended, the client disconnected, or the phrase was
+   * dropped because its round resolved to a tool call. Aborting through this signal
+   * stops the request; the result is a failure the caller asked for, not an error.
+   */
+  signal?: AbortSignal;
 };
 
 /**
@@ -216,8 +222,14 @@ export async function speak(options: SpeakOptions): Promise<FishResult> {
     };
   }
 
+  if (options.signal?.aborted) {
+    return { ok: false, failure: "provider_error", message: "Speech generation was cancelled." };
+  }
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 45_000);
+  const onExternalAbort = () => controller.abort();
+  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const startedAt = Date.now();
 
   try {
@@ -289,6 +301,9 @@ export async function speak(options: SpeakOptions): Promise<FishResult> {
     };
   } catch (error) {
     const aborted = error instanceof Error && error.name === "AbortError";
+    if (aborted && options.signal?.aborted) {
+      return { ok: false, failure: "provider_error", message: "Speech generation was cancelled." };
+    }
     return {
       ok: false,
       failure: aborted ? "timeout" : "provider_error",
@@ -298,5 +313,6 @@ export async function speak(options: SpeakOptions): Promise<FishResult> {
     };
   } finally {
     clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", onExternalAbort);
   }
 }

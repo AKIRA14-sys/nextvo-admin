@@ -642,6 +642,12 @@ export async function runZenitsuTurn(options: {
    * announce real work while it is still running, instead of after it finishes.
    */
   onToolRound?: (toolNames: string[]) => void;
+  /**
+   * Real model-generated text deltas, forwarded from `converse`. Provisional: a round
+   * that resolves to tools must have its deltas discarded by the consumer (the
+   * streaming call pipeline holds them back itself; see call-stream.ts).
+   */
+  onDelta?: (delta: string) => void;
 }): Promise<{
   text: string;
   provider: string | null;
@@ -689,6 +695,7 @@ export async function runZenitsuTurn(options: {
     gateway: options.gateway,
     now: options.now,
     onToolRound: options.onToolRound,
+    onDelta: options.onDelta,
   });
 
   if (!result.ok) {
