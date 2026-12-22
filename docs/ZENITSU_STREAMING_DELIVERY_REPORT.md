@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-22 · **Branch:** `arena/4b541220-nextvo-admin` · **PR:** #38 (open, all required checks green)
 **Commits:** `4f3f9cc` → `41ae4e5` → `c736bff` → `62ec139` → `9919f24` → **`29c8a07`**
-**Android branch:** `arena/zenitsu-streaming-android` @ `d242b47` (local only — push blocked, see §12)
+**Android branch:** `arena/zenitsu-streaming-android` @ `6f3e35b` (local only — push blocked, see §12)
 
 Status vocabulary used throughout: **done** (implemented, tested, on the branch) · **not performed** (honestly skipped, reason given) · **blocked** (external dependency) · **owner action** (needs the owner) · **files only** (written, never executed) · **out of scope**.
 
@@ -30,7 +30,7 @@ Status vocabulary used throughout: **done** (implemented, tested, on the branch)
 - _New:_ `src/lib/server/zenitsu/sentence-buffer.ts`, `src/lib/server/zenitsu/call-stream.ts`, `src/app/api/zenitsu/call/greeting/route.ts`, `src/lib/server/zenitsu/{greeting,hangup,clock,chat-idempotency,call-announcements}.ts`, `src/lib/zenitsu-*` helpers, tests `zenitsu-streaming-voice` (29), `call-live-features` (15), `zenitsu-call-greeting` (10), `zenitsu-chat-idempotency` (15), plus G3–G6 tests (§17).
 - _Modified:_ `src/lib/server/voice/fish.ts` (sentence/phrase TTS API), `src/lib/server/ai/{types,gateway}.ts`, `src/lib/server/ai/providers/{openai-compatible,nvidia,gemini}.ts`, `src/lib/server/zenitsu/conversation.ts`, both turn routes `src/app/api/{zenitsu/call,mobile/calls}/turn/route.ts`, `src/app/(admin)/zenitsu/call/page.tsx`, `src/components/zenitsu/CallConsole.tsx`, `vercel.json`, G3–G6 files (§17).
 
-**`zenitsu-android` (branch `arena/zenitsu-streaming-android`, `d242b47`):**
+**`zenitsu-android` (branch `arena/zenitsu-streaming-android`, `6f3e35b`):**
 
 - _New:_ `app/src/main/java/com/nextvo/zenitsu/call/CallStreamDecoder.java`, `app/src/test/java/com/nextvo/zenitsu/CallStreamDecoderTest.java`.
 - _Modified:_ `data/MobileApi.java`, `data/Repo.java`, `ui/CallActivity.java`, `util/Tts.java`.
@@ -103,7 +103,7 @@ Owner speaks during playback or generation → `abortActiveTurn()`: epoch++ (eve
 
 ## 12. APK location
 
-**Blocked — not produced.** Two independent blockers: (a) no JDK/Android SDK in this workspace, so no local build; (b) pushes to `zenitsu-android-` return **403** for this session's GitHub token (read-only on that repo). Per the owner's decision (`proceed_no_apk`), the push/CI/APK are marked **blocked-by-credentials** and not retried. The complete, committed work sits on branch **`arena/zenitsu-streaming-android` @ `d242b47`** (6 files, +1010/−129 vs `21e90c9`); the repo's CI workflow `.github/workflows/android-build.yml` builds `zenitsu-debug-apk` automatically once the branch is pushed (owner action: push from a token with write access, or reconnect GitHub with write scope).
+**Blocked — not produced.** Two independent blockers: (a) no JDK/Android SDK in this workspace, so no local build; (b) pushes to `zenitsu-android-` return **403** for this session's GitHub token (read-only on that repo). Per the owner's decision (`proceed_no_apk`), the push/CI/APK are marked **blocked-by-credentials** and not retried. The complete, committed work sits on branch **`arena/zenitsu-streaming-android` @ `6f3e35b`** (6 files, +1010/−129 vs `21e90c9`; re-applied after a workspace re-provision wiped the earlier local commits `d5f56f2`/`d242b47` — identical content); the repo's CI workflow `.github/workflows/android-build.yml` builds `zenitsu-debug-apk` automatically once the branch is pushed (owner action: push from a token with write access, or reconnect GitHub with write scope).
 
 ## 13. Limitations (honest)
 
@@ -122,7 +122,7 @@ Owner speaks during playback or generation → `abortActiveTurn()`: epoch++ (eve
 ## 15. Commits and branches
 
 - **Admin:** branch `arena/4b541220-nextvo-admin`, PR **#38 open + green**: `9919f24` (streaming pipeline) → `29c8a07` (G3/G4/G5/G6). Earlier on the same chain: `41ae4e5` (greeting, PR #36 merged), `c736bff` (idempotency), `62ec139` (call features, PR #37 merged), `4f3f9cc` (pre-order, PR #35 merged).
-- **Android:** `arena/zenitsu-streaming-android` @ `d242b47`, local only (§12).
+- **Android:** `arena/zenitsu-streaming-android` @ `6f3e35b`, local only (§12).
 - **Storefront:** untouched.
 
 ## 16. Both-repo review
