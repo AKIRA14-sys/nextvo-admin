@@ -82,23 +82,36 @@ test("with no provider configured the route says so instead of calling out", asy
   );
 });
 
-test("the cron fires hourly and the route gates each tick on the owner's configured hour", () => {
+test("the cron runs daily at the fixed times and gates each run on the shared delivery rule", () => {
   const route = readFileSync("src/app/api/cron/briefing/route.ts", "utf8");
-  assert.ok(route.includes("isBriefingDue("), "every tick passes through the due gate");
+  assert.ok(route.includes("isBriefingDue("), "every run passes through the due gate");
   assert.ok(
     route.indexOf("isBriefingDue(") < route.indexOf("generateBriefing({"),
     "the gate runs BEFORE anything is generated or spent",
   );
-  assert.ok(route.includes('"not_due"'), "an out-of-hour tick reports itself and spends nothing");
-  assert.ok(route.includes("loadZenitsuSettings("), "the owner's hours are read from settings");
+  assert.ok(route.includes('"disabled"'), "a disabled briefing reports itself and spends nothing");
+  assert.ok(route.includes("nextvo_notification_rules"), "the owner's switch is the shared delivery rule");
+  assert.ok(
+    route.indexOf("nextvo_notification_rules") < route.indexOf("generateBriefing({"),
+    "the switch is read BEFORE anything is generated",
+  );
   assert.ok(route.includes('searchParams.get("force")'), "a manual catch-up escape hatch exists");
-  assert.ok(route.includes("briefingMorningHour"), "the morning hour is consulted");
 
   const vercel = JSON.parse(readFileSync("vercel.json", "utf8")) as { crons: { path: string; schedule: string }[] };
   const briefings = vercel.crons.filter((cron) => cron.path.includes("/api/cron/briefing"));
   assert.equal(briefings.length, 2, "both briefings are scheduled");
+  const schedules = new Map(briefings.map((cron) => [cron.path, cron.schedule]));
+  assert.equal(
+    schedules.get("/api/cron/briefing?kind=morning"),
+    "0 6 * * *",
+    "morning fires daily at 06:00 UTC = 07:00 Lagos",
+  );
+  assert.equal(
+    schedules.get("/api/cron/briefing?kind=evening"),
+    "0 19 * * *",
+    "evening fires daily at 19:00 UTC = 20:00 Lagos",
+  );
   for (const cron of briefings) {
-    assert.equal(cron.schedule, "0 * * * *", `${cron.path} fires hourly, not at a fixed UTC hour`);
-    assert.match(cron.path, /kind=(morning|evening)/, "each tick still names its kind");
+    assert.match(cron.path, /kind=(morning|evening)/, "each run still names its kind");
   }
 });

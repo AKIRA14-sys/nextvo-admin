@@ -215,7 +215,7 @@ test("a failed read is reported as unavailable rather than as a zero", async () 
 });
 
 // ---------------------------------------------------------------------------------------
-// G5 — owner-configurable briefing hours on an hourly cron
+// G5 — owner on/off switches for the fixed daily briefings (07:00 / 20:00 Lagos)
 // ---------------------------------------------------------------------------------------
 
 test("lagosHourOf reads the Lagos clock, not UTC", () => {
@@ -226,20 +226,14 @@ test("lagosHourOf reads the Lagos clock, not UTC", () => {
   assert.equal(lagosHourOf(new Date("2026-12-06T22:59:00Z")), 23);
 });
 
-test("a briefing is due only on its configured hour, and force bypasses the clock", () => {
-  const settings = { briefingMorningHour: 7, briefingEveningHour: 20 };
-  const at7 = new Date("2026-12-06T06:05:00Z"); // 07:05 Lagos
-  const at8 = new Date("2026-12-06T07:05:00Z"); // 08:05 Lagos
-  const at20 = new Date("2026-12-06T19:30:00Z"); // 20:30 Lagos
+test("a briefing is due when the owner has it enabled, and force bypasses a disabled one", () => {
+  const at7 = new Date("2026-12-06T06:05:00Z"); // 07:05 Lagos — the morning cron's slot
 
-  assert.equal(isBriefingDue("morning", settings, at7).due, true, "the morning hour fires");
-  assert.equal(isBriefingDue("morning", settings, at8).due, false, "an hour later it does not");
-  assert.equal(isBriefingDue("evening", settings, at7).due, false, "the evening briefing stays quiet");
-  assert.equal(isBriefingDue("evening", settings, at8).due, false);
-  assert.equal(isBriefingDue("evening", settings, at20).due, true, "the evening hour fires");
+  assert.equal(isBriefingDue(true, at7).due, true, "an enabled briefing fires on its daily run");
+  assert.equal(isBriefingDue(false, at7).due, false, "a disabled briefing never fires");
 
-  const forced = isBriefingDue("morning", settings, at8, true);
-  assert.equal(forced.due, true, "?force=1 runs regardless of the hour");
-  assert.equal(forced.configuredHour, 7, "and still reports what was configured");
-  assert.equal(forced.lagosHour, 8);
+  const forced = isBriefingDue(false, at7, true);
+  assert.equal(forced.due, true, "?force=1 runs even a switched-off briefing for catch-up");
+  assert.equal(forced.enabled, false, "and still reports the owner's choice");
+  assert.equal(forced.lagosHour, 7, "the cron log keeps the Lagos hour it ran at");
 });

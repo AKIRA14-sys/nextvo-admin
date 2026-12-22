@@ -73,7 +73,7 @@ test("no cron runs more often than Vercel's Hobby plan allows", () => {
   // is upgraded — see docs/ZENITSU_MIGRATIONS.md, "Operational note".
   for (const cron of config.crons ?? []) {
     const perDay = runsPerDay(cron.schedule);
-    assert.ok(perDay <= 24, `${cron.path} ("${cron.schedule}") runs ${perDay}x/day; Hobby allows once per day`);
+    assert.ok(perDay <= 1, `${cron.path} ("${cron.schedule}") runs ${perDay}x/day; Hobby allows once per day`);
   }
 });
 
@@ -88,6 +88,6 @@ test("no cron expression would fire more than once a day", () => {
   // decision that fails a test, rather than a silent change in delivery promises.
   for (const cron of config.crons ?? []) {
     const perDay = runsPerDay(cron.schedule);
-    assert.ok(perDay <= 24, `${cron.path} would run ${perDay} times a day — this repo is on a once-daily plan`);
+    assert.ok(perDay <= 1, `${cron.path} would run ${perDay} times a day — this repo is on a once-daily plan`);
   }
 });

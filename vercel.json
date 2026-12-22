@@ -6,11 +6,11 @@
     },
     {
       "path": "/api/cron/briefing?kind=morning",
-      "schedule": "0 * * * *"
+      "schedule": "0 6 * * *"
     },
     {
       "path": "/api/cron/briefing?kind=evening",
-      "schedule": "0 * * * *"
+      "schedule": "0 19 * * *"
     },
     {
       "path": "/api/cron/event-calls",

@@ -3,7 +3,6 @@ import type { AiFailure } from "@/lib/server/ai/types";
 import type { UsageSink } from "@/lib/server/ai/usage";
 import type { GatewayOptions } from "@/lib/server/ai/gateway";
 import { formatLagos, lagosDayRange, lagosDayStart, lagosHourOf } from "@/lib/lagos-time";
-import type { ZenitsuSettings } from "@/lib/zenitsu-settings";
 import { BRIEFING_INSTRUCTIONS, ZENITSU_BRIEFING_TASK } from "./agent";
 import { runTool, type ToolContext, type ToolResult } from "./tools";
 
@@ -27,30 +26,27 @@ export type BriefingKind = "morning" | "evening";
 
 export type BriefingTiming = {
   due: boolean;
-  /** The Lagos hour the decision was made at. */
+  /** Whether the owner has this briefing enabled at all. */
+  enabled: boolean;
+  /** The Lagos hour the decision was made at — observability for the cron log. */
   lagosHour: number;
-  /** The hour the owner configured for this briefing. */
-  configuredHour: number;
 };
 
 /**
- * Whether a briefing kind is due at this instant — the hourly cron's gate.
+ * Whether a briefing is due at this instant — the daily cron's gate.
  *
- * The cron fires every hour; this decides which of those ticks actually generate and
- * send. `force` (the `?force=1` escape hatch, still behind CRON_SECRET) runs a briefing
- * regardless of the hour for manual catch-up. Idempotence is NOT this function's job:
- * the notification gate's once-per-(kind, Lagos day) rule is what stops a second send
- * on the same day, whatever the clock does.
+ * The cron fires once a day at the briefing's fixed time (07:00 / 20:00 Lagos — the
+ * hosting plan allows each schedule only one run per day, so the hour is not
+ * owner-configurable). `enabled` is the owner's on/off switch, read from
+ * `nextvo_notification_rules` — the same rows the mobile settings screen and the SQL
+ * delivery gate use, so there is exactly one switch per briefing. `force` (the
+ * `?force=1` escape hatch, still behind CRON_SECRET) runs a briefing even when it is
+ * switched off, for manual catch-up. Idempotence is NOT this function's job: the
+ * notification gate's once-per-(kind, Lagos day) rule is what stops a second send on
+ * the same day, whatever the clock does.
  */
-export function isBriefingDue(
-  kind: BriefingKind,
-  settings: Pick<ZenitsuSettings, "briefingMorningHour" | "briefingEveningHour">,
-  now: Date = new Date(),
-  force = false,
-): BriefingTiming {
-  const configuredHour = kind === "morning" ? settings.briefingMorningHour : settings.briefingEveningHour;
-  const lagosHour = lagosHourOf(now);
-  return { due: force || lagosHour === configuredHour, lagosHour, configuredHour };
+export function isBriefingDue(enabled: boolean, now: Date = new Date(), force = false): BriefingTiming {
+  return { due: force || enabled, enabled, lagosHour: lagosHourOf(now) };
 }
 
 /**

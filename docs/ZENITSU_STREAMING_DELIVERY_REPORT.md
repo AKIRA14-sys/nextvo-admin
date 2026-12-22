@@ -10,18 +10,18 @@ Status vocabulary used throughout: **done** (implemented, tested, on the branch)
 
 ## 1. Problems found (admin repo, from the master audit + this pass)
 
-| #   | Problem                                                                                     | Status                                                     |
-| --- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| 1   | Zenitsu's call voice was turn-based: the whole reply had to generate before any speech      | **done** — streamed end-to-end (§3–§7)                     |
-| 2   | TTS and AI generation never overlapped; a long answer meant seconds of dead air             | **done** — phrase-level overlap (§7)                       |
-| 3   | No barge-in: the owner could not interrupt a speaking turn                                  | **done** — epoch-based interruption (§9)                   |
-| 4   | Manual mic tap every turn ("Hold to Speak"); no auto-listen                                 | **done** — auto-listen on the Android surface              |
-| 5   | "Stuck speaking" possible: parallel callbacks + a flag could leave the UI lying about state | **done** — one `CallState` enum + turn epochs, no timers   |
-| 6   | Knowledge base revisions invisible, no retrieval test (G3/G4)                               | **done** (§17)                                             |
-| 7   | Briefing times hard-coded, not owner-configurable (G5)                                      | **done** (§17)                                             |
-| 8   | Storefront `014` adapter unreconciled with the Admin schema (G6)                            | **done** — reconciled, verdict recorded, not applied (§17) |
-| 9   | Owner-started calls had no greeting; no live tool announcements; no silence handling        | **done** — `62ec139` (PR #37, merged)                      |
-| 10  | Chat retries could duplicate messages                                                       | **done** — idempotency `c736bff` (PR #37, merged)          |
+| #   | Problem                                                                                     | Status                                                                                   |
+| --- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 1   | Zenitsu's call voice was turn-based: the whole reply had to generate before any speech      | **done** — streamed end-to-end (§3–§7)                                                   |
+| 2   | TTS and AI generation never overlapped; a long answer meant seconds of dead air             | **done** — phrase-level overlap (§7)                                                     |
+| 3   | No barge-in: the owner could not interrupt a speaking turn                                  | **done** — epoch-based interruption (§9)                                                 |
+| 4   | Manual mic tap every turn ("Hold to Speak"); no auto-listen                                 | **done** — auto-listen on the Android surface                                            |
+| 5   | "Stuck speaking" possible: parallel callbacks + a flag could leave the UI lying about state | **done** — one `CallState` enum + turn epochs, no timers                                 |
+| 6   | Knowledge base revisions invisible, no retrieval test (G3/G4)                               | **done** (§17)                                                                           |
+| 7   | Briefing times hard-coded, not owner-configurable (G5)                                      | **done** as on/off on the fixed schedule — hourly times blocked by the Vercel plan (§17) |
+| 8   | Storefront `014` adapter unreconciled with the Admin schema (G6)                            | **done** — reconciled, verdict recorded, not applied (§17)                               |
+| 9   | Owner-started calls had no greeting; no live tool announcements; no silence handling        | **done** — `62ec139` (PR #37, merged)                                                    |
+| 10  | Chat retries could duplicate messages                                                       | **done** — idempotency `c736bff` (PR #37, merged)                                        |
 
 ## 2. Files changed, per repo
 
@@ -113,6 +113,7 @@ Owner speaks during playback or generation → `abortActiveTurn()`: epoch++ (eve
 - `Gemini` thought-exclusion is adapter-level; a provider that smuggles reasoning into `content` would need a content-policy filter (none configured today).
 - The admin browser page's NDJSON consumption is covered by route tests + source review; no automated browser run was available.
 - Mid-conversation model/provider changes are still owner-gated exactly as before — streaming never bypasses that.
+- Briefing times are fixed at 07:00/20:00 Lagos: the Vercel Hobby plan rejects sub-daily cron expressions at deploy time (verified by failing preview builds), so the owner's briefing control is on/off until the plan allows hourly schedules.
 
 ## 14. Migrations status
 
@@ -133,7 +134,7 @@ Owner speaks during playback or generation → `abortActiveTurn()`: epoch++ (eve
 
 - **G3 done** — per-entry revision history (`revisions` action: select-only query + exact change summary + `me`/`meEmail`; page panel with who/when/status/title/content, previous version expandable).
 - **G4 done** — `preview` action renders the exact approved-knowledge block a query would load through the _same_ loaders/renderer the conversation uses (no model call, empty match renders empty, read failures surface); "Test knowledge retrieval" card on the knowledge page.
-- **G5 done** — `briefingMorningHour`/`briefingEveningHour` (0–23 Lagos, defaults 7/20 = the old fixed schedule) in the settings row + two selects on the settings page; both briefing crons now tick hourly and pass `isBriefingDue` **before** any generation; the notification gate's once-per-(kind, Lagos-day) rule prevents double-sends; `?force=1` is the catch-up hatch. **No migration** — stored in the existing settings row (documented deviation from the audit's table suggestion).
+- **G5 done (owner on/off; hourly times plan-blocked)** — the settings page gained Morning/Evening switches that read **and write** `nextvo_notification_rules` (`morning_briefing`/`evening_briefing`) — the same rows the mobile settings API and the SQL delivery gate already use, so there is exactly one switch per briefing across every surface (no second flag to drift); the cron reads that switch **before** generation and skips with `reason:"disabled"` (a broken rules read returns `rules_unavailable` and spends nothing); crons keep their original fixed daily times `0 6 * * *` / `0 19 * * *` = 07:00/20:00 Lagos; `?force=1` still runs even a disabled briefing for catch-up, and the once-per-(kind, Lagos-day) gate prevents double-sends. Hour-level configurability **was implemented and then rolled back**: hourly crons are rejected by Vercel at deploy time on the Hobby plan (each schedule may run only once per day) — preview deploys failed with that exact error — and `tests/vercel-config.test.ts` now enforces ≤1 run/day so it cannot regress. **No migration** — the rules table and its seed rows already exist.
 - **G6 done — reconciled, not applied:** read-only clone of the storefront compared column-by-column; verdict + 8-step rebase checklist in `docs/STOREFRONT_CONTRACT.md` §8.10. `014` is **irreconcilable as written** (UPPERCASE vs lowercase `fulfilment_type`, `pre_order_*` vs `preorder_*` names, incompatible 13-value status vocabulary vs `nextvo_preorder_statuses`, duplicate snapshot store on `order_items`, storefront-written tracking/derived dates vs admin ownership). No storefront file changed; no SQL executed.
 
 ## Owner actions
