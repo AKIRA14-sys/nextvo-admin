@@ -17,9 +17,12 @@ import {
   KNOWLEDGE_CATEGORIES,
   KNOWLEDGE_STATUSES,
   knowledgePromptBlock,
+  listKnowledgeRevisions,
   loadApprovedKnowledge,
+  previewKnowledgeBlock,
   renderKnowledgeBlock,
   searchTokens,
+  summarizeRevision,
   validateKnowledgeInput,
   type KnowledgeRow,
   type TeachExampleRow,
@@ -34,6 +37,7 @@ const settingsPageSrc = readFileSync("src/app/(admin)/zenitsu/settings/page.tsx"
 const knowledgePageSrc = readFileSync("src/app/(admin)/zenitsu/knowledge/page.tsx", "utf8");
 const migrationSrc = readFileSync("supabase/migrations/20261211140000_nextvo_zenitsu_knowledge.sql", "utf8");
 const conversationAll = readFileSync("src/lib/server/zenitsu/conversation.ts", "utf8");
+const knowledgeLibSrc = readFileSync("src/lib/server/zenitsu/knowledge.ts", "utf8");
 
 function approvedEntry(partial: Partial<KnowledgeRow> = {}): KnowledgeRow {
   return {
@@ -310,5 +314,131 @@ describe("migration file", () => {
     assert.ok(migrationSrc.includes("revoke all"), "anon is revoked");
     assert.ok(!migrationSrc.includes("create extension vector"), "no vector extension is introduced");
     assert.ok(migrationSrc.includes("FILE ONLY"), "the file states it is not applied");
+  });
+});
+
+describe("G3/G4 — revision history and retrieval preview", () => {
+  it("revisions are read-only: select/eq/order/limit only, never a write", async () => {
+    const rows = [
+      {
+        id: "00000000-0000-4000-8000-000000000010",
+        title: "Refunds",
+        content: "30 days with receipt.",
+        status: "approved",
+        edited_by: "00000000-0000-4000-8000-0000000000aa",
+        edited_at: "2026-12-10T10:00:00Z",
+      },
+    ];
+    const { client, log } = recordingClient({ data: rows, error: null });
+    const revisions = await listKnowledgeRevisions(client, "00000000-0000-4000-8000-000000000001");
+    assert.equal(revisions.length, 1);
+    const ops = log.flatMap((entry) => entry.ops);
+    assert.ok(
+      ops.some((op) => op.startsWith("select:")),
+      "reads the revisions table",
+    );
+    assert.ok(
+      ops.some((op) => op.startsWith("eq:knowledge_id=")),
+      "filters to one entry",
+    );
+    assert.ok(
+      ops.some((op) => op.startsWith("order:edited_at")),
+      "ordered by when",
+    );
+    assert.ok(
+      ops.some((op) => op.startsWith("limit:")),
+      "bounded",
+    );
+    for (const op of ops) {
+      assert.ok(/^(select:|eq:|order:|limit:)/.test(op), `the history path must never write — found ${op}`);
+    }
+    // The function body itself contains no write verb.
+    const body = knowledgeLibSrc.slice(
+      knowledgeLibSrc.indexOf("export async function listKnowledgeRevisions"),
+      knowledgeLibSrc.indexOf("export type RevisionSummary"),
+    );
+    assert.ok(!body.includes(".insert(") && !body.includes(".update(") && !body.includes(".delete("));
+  });
+
+  it("the route exposes revisions and preview as admin read-only actions", () => {
+    assert.ok(knowledgeRouteSrc.includes('"revisions"'), "revisions action exists");
+    assert.ok(knowledgeRouteSrc.includes('"preview"'), "preview action exists");
+    assert.ok(knowledgeRouteSrc.includes("listKnowledgeRevisions("), "route calls the reader");
+    assert.ok(knowledgeRouteSrc.includes("previewKnowledgeBlock("), "route calls the preview");
+    assert.ok(knowledgeRouteSrc.includes("me:"), "the viewer can label the current admin");
+    assert.ok(knowledgeRouteSrc.includes("meEmail"), "…with their email when known");
+    assert.ok(!knowledgeRouteSrc.includes("gateway"), "no model call anywhere in this route");
+    assert.ok(knowledgeRouteSrc.includes("requireAdmin()"), "still admin-gated");
+  });
+
+  it("summarizeRevision reports exact changes, and honest nulls for the first revision", () => {
+    const first = { title: "Refunds", content: "30 days.", status: "approved" as const };
+    const summary = summarizeRevision(first, null);
+    assert.equal(summary.titleChanged, false);
+    assert.equal(summary.contentChanged, false);
+    assert.equal(summary.statusChanged, false);
+    assert.equal(summary.fromStatus, null);
+    assert.equal(summary.fromContentChars, null);
+
+    const changed = summarizeRevision(
+      { title: "Refund policy", content: "30 days with receipt.", status: "approved" },
+      first,
+    );
+    assert.equal(changed.titleChanged, true);
+    assert.equal(changed.contentChanged, true);
+    assert.equal(changed.statusChanged, false);
+    assert.equal(changed.fromContentChars, 8);
+    assert.equal(changed.toContentChars, 21);
+
+    const identical = summarizeRevision(first, first);
+    assert.equal(identical.contentChanged, false, "identical content is not reported as a change");
+    assert.equal(identical.titleChanged, false);
+  });
+
+  it("preview renders the real approved block through the same loaders — no model, no invention", async () => {
+    const rows = [
+      {
+        ...approvedEntry(),
+        question: "Do you deliver on Sundays?",
+        preferred_answer: "No.",
+        explanation: "Never promise Sunday.",
+      },
+    ];
+    const { client } = recordingClient({ data: rows, error: null });
+    const preview = await previewKnowledgeBlock(client, "opening hours monday");
+    assert.deepEqual(preview.tokens, ["opening", "hours", "monday"], "the real search tokens are returned");
+    assert.equal(preview.entries.length, 1);
+    assert.equal(preview.examples.length, 1);
+    // The block is the renderer's own output — byte-identical to a turn-time injection.
+    const [entries, examples] = [rows.map((row) => row as KnowledgeRow), rows.map((row) => row as TeachExampleRow)];
+    assert.equal(preview.block, renderKnowledgeBlock(entries, examples));
+    assert.ok(preview.block.includes("Owner-approved knowledge"), "the real header, not a paraphrase");
+    assert.ok(preview.block.includes("NOT a database figure"), "the honesty guard travels with it");
+  });
+
+  it("preview with nothing approved to match returns an empty block, never filler", async () => {
+    const { client } = recordingClient({ data: [], error: null });
+    const preview = await previewKnowledgeBlock(client, "completely unrelated words");
+    assert.equal(preview.block, "", "no match means nothing injected — not a invented stub");
+    assert.equal(preview.entries.length, 0);
+    assert.equal(preview.examples.length, 0);
+  });
+
+  it("preview surfaces read failures instead of pretending nothing matched", async () => {
+    const { client } = recordingClient({ data: null, error: { message: "permission denied" } });
+    await assert.rejects(() => previewKnowledgeBlock(client, "anything"), /permission denied/);
+  });
+
+  it("the knowledge page wires the history viewer and the retrieval preview", () => {
+    assert.ok(knowledgePageSrc.includes('action: "revisions"'), "page fetches history");
+    assert.ok(knowledgePageSrc.includes('action: "preview"'), "page fetches previews");
+    assert.ok(knowledgePageSrc.includes("Revision history"), "history viewer section exists");
+    assert.ok(knowledgePageSrc.includes("Test knowledge retrieval"), "preview tool exists");
+    assert.ok(knowledgePageSrc.includes("summarizeRevision"), "diff summary comes from the shared pure helper");
+    assert.ok(
+      knowledgePageSrc.replace(/\s+/g, " ").includes("No model call, no invented answer"),
+      "the tool states its honesty contract",
+    );
+    assert.ok(!knowledgePageSrc.includes("process.env"), "no environment access in the browser");
   });
 });

@@ -5,7 +5,9 @@ import {
   briefingWindow,
   buildBriefingMessages,
   gatherBriefingData,
+  isBriefingDue,
 } from "../src/lib/server/zenitsu/briefing";
+import { lagosHourOf } from "../src/lib/lagos-time";
 import { runTool, type ToolResult } from "../src/lib/server/zenitsu/tools";
 
 /**
@@ -210,4 +212,28 @@ test("a failed read is reported as unavailable rather than as a zero", async () 
   assert.match(result.note ?? "", /permission denied/);
   // The critical assertion: there is no numeric payload that could be read as zero.
   assert.equal(result.data, undefined);
+});
+
+// ---------------------------------------------------------------------------------------
+// G5 — owner on/off switches for the fixed daily briefings (07:00 / 20:00 Lagos)
+// ---------------------------------------------------------------------------------------
+
+test("lagosHourOf reads the Lagos clock, not UTC", () => {
+  // Lagos is UTC+1 year round: 06:30 UTC is 07:30 in Lagos.
+  assert.equal(lagosHourOf(new Date("2026-12-06T06:30:00Z")), 7);
+  assert.equal(lagosHourOf(new Date("2026-12-06T19:00:00Z")), 20);
+  assert.equal(lagosHourOf(new Date("2026-12-06T23:30:00Z")), 0, "past Lagos midnight is the next day's 00:xx");
+  assert.equal(lagosHourOf(new Date("2026-12-06T22:59:00Z")), 23);
+});
+
+test("a briefing is due when the owner has it enabled, and force bypasses a disabled one", () => {
+  const at7 = new Date("2026-12-06T06:05:00Z"); // 07:05 Lagos — the morning cron's slot
+
+  assert.equal(isBriefingDue(true, at7).due, true, "an enabled briefing fires on its daily run");
+  assert.equal(isBriefingDue(false, at7).due, false, "a disabled briefing never fires");
+
+  const forced = isBriefingDue(false, at7, true);
+  assert.equal(forced.due, true, "?force=1 runs even a switched-off briefing for catch-up");
+  assert.equal(forced.enabled, false, "and still reports the owner's choice");
+  assert.equal(forced.lagosHour, 7, "the cron log keeps the Lagos hour it ran at");
 });

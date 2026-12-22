@@ -30,6 +30,8 @@ async function nvidiaCall(input: Parameters<ProviderAdapter["call"]>[0]): Promis
   const doFetch = input.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), input.timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   try {
     const response = await doFetch(`${NVIDIA_BASE_URL}/chat/completions`, {
@@ -67,6 +69,9 @@ async function nvidiaCall(input: Parameters<ProviderAdapter["call"]>[0]): Promis
     };
   } catch (error) {
     const aborted = error instanceof Error && error.name === "AbortError";
+    if (aborted && input.signal?.aborted) {
+      return { ok: false, status: 499, message: "The request was cancelled.", retryable: false };
+    }
     return {
       ok: false,
       status: aborted ? 504 : 502,
@@ -75,6 +80,7 @@ async function nvidiaCall(input: Parameters<ProviderAdapter["call"]>[0]): Promis
     };
   } finally {
     clearTimeout(timeout);
+    input.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 

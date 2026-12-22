@@ -28,6 +28,7 @@ import {
  *   addressAs         -> a required line in the prompt ("sir")
  *   voiceId           -> the Fish voice used for spoken replies
  *   askClosingQuestion-> whether a reply may end with a question
+ *   briefingRules -> morning/evening on-off, written to nextvo_notification_rules (the shared delivery rules)
  *   showWrittenResponsesDuringCalls -> whether the written answer is visible on screen
  *                                     while a call is speaking it (default: on)
  *
@@ -47,6 +48,10 @@ export default function ZenitsuSettingsPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  // Briefing on/off lives in nextvo_notification_rules — the same rows the mobile
+  // settings screen and the SQL delivery gate read, so there is one switch per
+  // briefing across every surface, not a second flag to drift out of sync.
+  const [briefingRules, setBriefingRules] = useState({ morning: true, evening: true });
 
   const load = useCallback(async () => {
     if (!SUPABASE_CONFIGURED) {
@@ -66,6 +71,19 @@ export default function ZenitsuSettingsPage() {
         const parsed = parseZenitsuSettings((data as { value?: unknown } | null)?.value);
         setForm(parsed);
         savedInstructionsRef.current = parsed.instructions;
+      }
+
+      const { data: ruleRows, error: rulesError } = await getSupabaseBrowserClient()
+        .from("nextvo_notification_rules")
+        .select("kind, enabled")
+        .in("kind", ["morning_briefing", "evening_briefing"]);
+      if (rulesError) setError(`Briefing switches could not be read: ${safeError(rulesError)}`);
+      else {
+        const rows = (ruleRows ?? []) as { kind: string; enabled: boolean }[];
+        setBriefingRules({
+          morning: rows.find((row) => row.kind === "morning_briefing")?.enabled ?? true,
+          evening: rows.find((row) => row.kind === "evening_briefing")?.enabled ?? true,
+        });
       }
     } catch (caught) {
       setError(`Settings could not be read: ${safeError(caught)}`);
@@ -196,6 +214,24 @@ export default function ZenitsuSettingsPage() {
       if (saveError) {
         setError(`Settings were not saved: ${safeError(saveError)}`);
       } else {
+        // Briefing switches are written to the shared delivery rules — the same rows
+        // the mobile settings screen writes and the delivery gate reads. Reported
+        // honestly if they fail: the settings above did save, the switches did not.
+        const stampedAt = new Date().toISOString();
+        const morningRule = await getSupabaseBrowserClient()
+          .from("nextvo_notification_rules")
+          .update({ enabled: briefingRules.morning === true, updated_at: stampedAt })
+          .eq("kind", "morning_briefing");
+        const eveningRule = await getSupabaseBrowserClient()
+          .from("nextvo_notification_rules")
+          .update({ enabled: briefingRules.evening === true, updated_at: stampedAt })
+          .eq("kind", "evening_briefing");
+        const ruleError = morningRule.error ?? eveningRule.error;
+        if (ruleError) {
+          setError(`Settings were saved, but the briefing switches were not: ${safeError(ruleError)}`);
+          return;
+        }
+
         // Version history for the live instructions: only when the text actually
         // changed. Best-effort beside an already-successful save — a history failure
         // is reported, never hidden, and never rolls back the settings themselves.
@@ -297,6 +333,48 @@ export default function ZenitsuSettingsPage() {
           <p style={{ margin: "8px 0 0", opacity: 0.72, fontSize: 13 }}>
             Used once at the start of each reply, the way Jarvis says “sir”. Set it to anything — “boss”, your name, or
             leave it blank to drop the habit entirely.
+          </p>
+        </div>
+
+        <div className="card">
+          <div className="eyebrow">BRIEFINGS</div>
+          <p style={{ margin: "8px 0 12px", opacity: 0.72, fontSize: 13 }}>
+            Briefings go out at fixed times in Lagos time (UTC+1, no daylight saving): the morning briefing at 07:00 and
+            the evening briefing at 20:00, every day. The hosting plan lets each schedule run only once a day — a more
+            frequent schedule is rejected at deploy time — so the times cannot be moved from here. What you control is
+            whether each briefing is sent at all — these are the same delivery rules the mobile app uses and the
+            delivery gate enforces, so one switch applies everywhere. Each briefing is still sent at most once per Lagos
+            day — the schedule can never double-send, whatever you pick.
+          </p>
+          <div style={{ display: "flex", gap: 18, flexWrap: "wrap" }}>
+            <label
+              htmlFor="briefingMorningEnabled"
+              style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5 }}
+            >
+              <input
+                id="briefingMorningEnabled"
+                type="checkbox"
+                checked={briefingRules.morning}
+                onChange={(event) => setBriefingRules({ ...briefingRules, morning: event.target.checked })}
+              />
+              Morning briefing — daily at 07:00
+            </label>
+            <label
+              htmlFor="briefingEveningEnabled"
+              style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5 }}
+            >
+              <input
+                id="briefingEveningEnabled"
+                type="checkbox"
+                checked={briefingRules.evening}
+                onChange={(event) => setBriefingRules({ ...briefingRules, evening: event.target.checked })}
+              />
+              Evening briefing — daily at 20:00
+            </label>
+          </div>
+          <p style={{ margin: "10px 0 0", opacity: 0.72, fontSize: 13 }}>
+            Turning one off skips that day&apos;s briefing entirely; turning it back on resumes it at the next scheduled
+            time. Nothing else about the briefing changes.
           </p>
         </div>
 

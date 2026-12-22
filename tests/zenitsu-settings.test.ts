@@ -139,7 +139,14 @@ test("every setting shown in the page has a real consumer", () => {
 
   assert.match(chatRoute, /loadZenitsuSettings/, "the chat route reads the settings");
   assert.match(turnRoute, /callSettings\.voiceId/, "the voice id reaches Fish");
-  assert.match(turnRoute, /settings: await loadZenitsuSettings/, "the call turn passes settings through");
+  // Read for the turn and handed to the single answer phase — the streamed shape
+  // reuses the same value for every hook call instead of re-reading the database.
+  assert.match(turnRoute, /const settings = await loadZenitsuSettings/, "the call turn loads settings");
+  assert.match(
+    turnRoute,
+    /answerPhase\(hooks, \{ skipAudio: true, settings, signal: abort\.signal \}\)/,
+    "the call turn passes settings through",
+  );
 
   // The spoken salutation is resolved in SQL, because the call is not originated by a browser.
   assert.match(migration, /addressAs/, "the dispatch reads the configured salutation");
@@ -174,4 +181,19 @@ test("the settings page shows who is speaking to you", () => {
   const page = read("src/app/(admin)/zenitsu/settings/page.tsx");
   assert.match(page, /zenitsu-avatar-256\.png/);
   assert.match(page, /alt="Zenitsu"/, "an accessible name, not an empty alt on a meaningful image");
+});
+
+test("the settings page offers briefing switches that write the shared delivery rules", () => {
+  const page = read("src/app/(admin)/zenitsu/settings/page.tsx");
+  assert.ok(page.includes('id="briefingMorningEnabled"'), "morning switch exists");
+  assert.ok(page.includes('id="briefingEveningEnabled"'), "evening switch exists");
+  assert.ok(page.includes("nextvo_notification_rules"), "the switches write the shared delivery-rules table");
+  assert.ok(page.includes('.eq("kind", "morning_briefing")'), "the morning row is targeted");
+  assert.ok(page.includes('.eq("kind", "evening_briefing")'), "the evening row is targeted");
+  assert.ok(!page.includes('id="briefingMorningHour"'), "no hour select — the plan fixes the times");
+  assert.ok(!page.includes('id="briefingEveningHour"'), "no hour select for the evening either");
+  const flat = page.replace(/\s+/g, " ");
+  assert.ok(flat.includes("in Lagos time"), "the card states its timezone");
+  assert.ok(flat.includes("never double-send"), "the once-a-day guarantee is stated");
+  assert.ok(flat.includes("07:00") && flat.includes("20:00"), "the fixed times are stated");
 });

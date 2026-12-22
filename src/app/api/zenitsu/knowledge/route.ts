@@ -7,7 +7,9 @@ import {
   KNOWLEDGE_CATEGORIES,
   KNOWLEDGE_STATUSES,
   listKnowledge,
+  listKnowledgeRevisions,
   listTeachExamples,
+  previewKnowledgeBlock,
   transitionKnowledge,
   updateKnowledge,
   validateKnowledgeInput,
@@ -29,8 +31,20 @@ export const dynamic = "force-dynamic";
  */
 
 const bodySchema = z.object({
-  action: z.enum(["create", "update", "transition", "example_create", "example_update", "example_transition"]),
+  action: z.enum([
+    "create",
+    "update",
+    "transition",
+    "example_create",
+    "example_update",
+    "example_transition",
+    // Read-only actions: no row is written, no status moves.
+    "revisions",
+    "preview",
+  ]),
   id: z.string().uuid().optional(),
+  /** The sample query for `preview` — what the owner would ask. */
+  message: z.string().max(1000).optional(),
   category: z.string().max(40).optional(),
   title: z.string().max(200).optional(),
   content: z.string().max(4000).optional(),
@@ -152,6 +166,22 @@ export async function POST(request: Request) {
         row.id,
       );
       return json({ item: row });
+    }
+
+    // Read-only: the revision history of one entry (who/when/what changed).
+    if (data.action === "revisions") {
+      if (!data.id) return json({ error: "id is required." }, 400);
+      const revisions = await listKnowledgeRevisions(context.supabase as never, data.id);
+      return json({ revisions, me: userId, meEmail: context.user.email ?? null });
+    }
+
+    // Read-only: the exact approved-knowledge block this query would load — the same
+    // loaders and renderer the conversation uses, with no model call and no guessing.
+    if (data.action === "preview") {
+      const message = data.message?.trim() ?? "";
+      if (!message) return json({ error: "message is required." }, 400);
+      const preview = await previewKnowledgeBlock(context.supabase as never, message);
+      return json(preview);
     }
 
     // Teach examples — same status machine, same audit trail.

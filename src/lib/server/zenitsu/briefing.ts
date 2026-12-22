@@ -2,7 +2,7 @@ import { generate } from "@/lib/server/ai/gateway";
 import type { AiFailure } from "@/lib/server/ai/types";
 import type { UsageSink } from "@/lib/server/ai/usage";
 import type { GatewayOptions } from "@/lib/server/ai/gateway";
-import { formatLagos, lagosDayRange, lagosDayStart } from "@/lib/lagos-time";
+import { formatLagos, lagosDayRange, lagosDayStart, lagosHourOf } from "@/lib/lagos-time";
 import { BRIEFING_INSTRUCTIONS, ZENITSU_BRIEFING_TASK } from "./agent";
 import { runTool, type ToolContext, type ToolResult } from "./tools";
 
@@ -23,6 +23,31 @@ import { runTool, type ToolContext, type ToolResult } from "./tools";
  */
 
 export type BriefingKind = "morning" | "evening";
+
+export type BriefingTiming = {
+  due: boolean;
+  /** Whether the owner has this briefing enabled at all. */
+  enabled: boolean;
+  /** The Lagos hour the decision was made at — observability for the cron log. */
+  lagosHour: number;
+};
+
+/**
+ * Whether a briefing is due at this instant — the daily cron's gate.
+ *
+ * The cron fires once a day at the briefing's fixed time (07:00 / 20:00 Lagos — the
+ * hosting plan allows each schedule only one run per day, so the hour is not
+ * owner-configurable). `enabled` is the owner's on/off switch, read from
+ * `nextvo_notification_rules` — the same rows the mobile settings screen and the SQL
+ * delivery gate use, so there is exactly one switch per briefing. `force` (the
+ * `?force=1` escape hatch, still behind CRON_SECRET) runs a briefing even when it is
+ * switched off, for manual catch-up. Idempotence is NOT this function's job: the
+ * notification gate's once-per-(kind, Lagos day) rule is what stops a second send on
+ * the same day, whatever the clock does.
+ */
+export function isBriefingDue(enabled: boolean, now: Date = new Date(), force = false): BriefingTiming {
+  return { due: force || enabled, enabled, lagosHour: lagosHourOf(now) };
+}
 
 /**
  * The window a briefing reports on.

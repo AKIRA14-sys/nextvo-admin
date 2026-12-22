@@ -23,6 +23,12 @@ export function lagosDayRange(now: Date = new Date()): { start: Date; end: Date 
   return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
 }
 
+/** The hour of the Lagos day (0-23) for an instant — the briefing schedule's clock. */
+export function lagosHourOf(now: Date = new Date()): number {
+  const lagosNow = new Date(now.getTime() + LAGOS_OFFSET_MS);
+  return lagosNow.getUTCHours();
+}
+
 /** Renders an instant as Lagos local time for display in a report header. */
 export function formatLagos(instant: Date): string {
   return new Intl.DateTimeFormat("en-NG", {

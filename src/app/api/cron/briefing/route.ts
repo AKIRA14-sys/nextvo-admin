@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { generateBriefing, briefingAsText, type BriefingKind } from "@/lib/server/zenitsu/briefing";
+import { generateBriefing, briefingAsText, isBriefingDue, type BriefingKind } from "@/lib/server/zenitsu/briefing";
 import { supabaseSink } from "@/lib/server/ai/usage";
 import { readWhatsAppConfig, sendWhatsAppMessage } from "@/lib/server/whatsapp";
 import { dispatchBriefingCall, pushRingingCalls } from "@/lib/server/mobile/calls";
@@ -36,9 +36,14 @@ export const maxDuration = 60;
  * guessed, so a typo in vercel.json surfaces as a 400 in the cron log instead of
  * silently sending the wrong briefing twice a day.
  *
- * Note on the schedule: Vercel crons run in UTC, and Lagos is UTC+1 with no DST. So
- * "0 6 * * *" is 07:00 in Lagos and "0 19 * * *" is 20:00. Changing the Lagos times means
- * changing the UTC hours here, not the other way round.
+ * Schedule (G5): the Vercel cron fires once a day at this briefing's fixed time
+ * (07:00 / 20:00 Lagos — the Hobby plan rejects any expression that would run more
+ * than once per day, which fails the whole deploy). Before anything is generated the
+ * route reads the owner's on/off switch from `nextvo_notification_rules` (the same
+ * rows the mobile settings screen and the delivery gate use): a disabled briefing
+ * returns {skipped: true, reason: "disabled"} without spending anything. The gate's
+ * once-per-(kind, Lagos day) rule keeps even a forced re-run from double-sending, and
+ * `?force=1` (still behind CRON_SECRET) runs a briefing regardless of the switch.
  */
 
 const noStore = { "Cache-Control": "private, no-store, max-age=0" };
@@ -78,6 +83,37 @@ export async function GET(request: NextRequest) {
   if (!admin) return json({ ok: false, kind, error: "SUPABASE_SERVICE_ROLE_KEY is not configured." }, 503);
 
   const now = new Date();
+
+  // G5 — the cron runs daily at this briefing's fixed time; the owner's on/off switch
+  // (the shared delivery rule, read here so a disabled briefing costs nothing) decides
+  // whether this run generates anything. The notification gate's once-per-Lagos-day
+  // rule (checked below) is what makes a second run on the same day a no-op, so no
+  // schedule — including `?force=1` — can ever double-send.
+  const force = request.nextUrl.searchParams.get("force") === "1";
+  const kindSlug = kind === "morning" ? "morning_briefing" : "evening_briefing";
+  const { data: ruleRow, error: ruleError } = await admin
+    .from("nextvo_notification_rules")
+    .select("enabled")
+    .eq("kind", kindSlug)
+    .maybeSingle();
+  if (ruleError) {
+    // Without the switch we cannot know whether the owner wants this briefing — fail
+    // visibly instead of generating something that may be unwanted (and never spend
+    // provider credits on a guess).
+    return json({ ok: false, kind, failure: "rules_unavailable", error: ruleError.message }, 500);
+  }
+  const enabled = ((ruleRow as { enabled?: boolean } | null)?.enabled ?? true) === true;
+  const timing = isBriefingDue(enabled, now, force);
+  if (!timing.due) {
+    return json({
+      ok: true,
+      kind,
+      skipped: true,
+      reason: "disabled",
+      lagosHour: timing.lagosHour,
+    });
+  }
+
   const result = await generateBriefing({
     context: { supabase: admin, now: () => now },
     kind,
@@ -107,7 +143,6 @@ export async function GET(request: NextRequest) {
   // The rules gate the delivery, not the generation: the briefing was already written and
   // costs nothing more to hold. A Vercel retry produces the same text and therefore the
   // same dedup key, so the second attempt is a no-op instead of a second 07:00 message.
-  const kindSlug = kind === "morning" ? "morning_briefing" : "evening_briefing";
   const dedupKey = buildDedupKey(kindSlug, message);
   const gate = await checkNotificationGate(admin, { kind: kindSlug, dedupKey, now });
 

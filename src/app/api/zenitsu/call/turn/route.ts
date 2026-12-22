@@ -8,6 +8,7 @@ import { CALL_TOOLS, runZenitsuTurn } from "@/lib/server/zenitsu/conversation";
 import { detectHangupRequest, HANGUP_GOODBYE } from "@/lib/server/zenitsu/hangup";
 import { loadZenitsuSettings } from "@/lib/zenitsu-settings";
 import { getSupabaseAdminClient } from "@/lib/supabase/admin";
+import { streamAnswerPhase, type StreamAnswerHooks } from "@/lib/server/zenitsu/call-stream";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,12 +32,13 @@ export const maxDuration = 60;
  * UI shows the text and says audio is unavailable rather than showing a dead speaker
  * icon and letting the owner think the microphone is broken.
  *
- * **Streamed turns announce real work while it runs.** With `stream: true` the response
- * is NDJSON: a `tool` event per tool round (so the screen can say what is happening
- * before the answer exists), then one authoritative `done` — or `error` — event carrying
- * exactly the fields the JSON shape has always carried. Without `stream` the response is
- * that same payload as one JSON object, byte-for-byte the contract the mobile app and
- * the existing tests depend on.
+ * **Streamed turns speak while the model still generates.** With `stream: true` the
+ * response is an NDJSON event flow: `status`, provisional `delta` text, `tool` per tool
+ * round, ordered `audio_chunk`s as phrases complete TTS (the model keeps generating
+ * while earlier phrases synthesise), `audio_error` once if speech fails, then one
+ * authoritative `done` — or `error` — event carrying exactly the fields the JSON shape
+ * has always carried. Without `stream` the response is that same payload as one JSON
+ * object, byte-for-byte the contract the mobile app and the existing tests depend on.
  */
 
 const bodySchema = z.object({
@@ -167,9 +169,17 @@ export async function POST(request: NextRequest) {
    *
    * Shared by both response shapes so a streamed turn and a JSON turn cannot drift
    * apart — the same rule `persistExchange` follows for chat. `onToolRound` fires
-   * while tools are actually running; JSON mode simply never passes a callback.
+   * while tools are actually running; JSON mode simply never passes callbacks.
+   *
+   * Stream mode adds two options: `skipAudio` (the streaming pipeline synthesises
+   * phrase by phrase, so this phase must not speak the whole reply again) and
+   * `settings`/`signal` (read once by the stream branch, and the disconnect guard that
+   * stops a departed client's turn from being persisted as an answer nobody heard).
    */
-  const answerPhase = async (onToolRound?: (tools: string[]) => void): Promise<AnswerResult> => {
+  const answerPhase = async (
+    hooks?: StreamAnswerHooks,
+    opts?: { skipAudio?: boolean; settings?: Awaited<ReturnType<typeof loadZenitsuSettings>>; signal?: AbortSignal },
+  ): Promise<AnswerResult> => {
     // The answer comes from the same engine as chat — same tools, same permissions, same
     // memory — because a call is a different channel, not a different assistant. What
     // differs is the permission set: the deliberate CALL_TOOLS list, enforced server-side.
@@ -193,8 +203,9 @@ export async function POST(request: NextRequest) {
         // the id comes from the authenticated request, never from the model's arguments.
         callSessionId: sessionId,
         // Read before the answer so the voice and manner match what the owner configured.
-        settings: await loadZenitsuSettings(context.supabase as never),
-        onToolRound,
+        settings: opts?.settings ?? (await loadZenitsuSettings(context.supabase as never)),
+        onToolRound: hooks?.onToolRound,
+        onDelta: hooks?.onDelta,
       });
     } catch (error) {
       // A failed answer ends the call rather than leaving a half-open session behind.
@@ -203,6 +214,13 @@ export async function POST(request: NextRequest) {
         error: { error: error instanceof Error ? error.message.slice(0, 300) : "Zenitsu could not answer." },
         status: 502,
       };
+    }
+
+    // The client disconnected mid-generation (or the call was aborted). Nothing after
+    // this point may run: no transcript write for an answer nobody will hear, no audio,
+    // no done event — the stream is already gone.
+    if (opts?.signal?.aborted) {
+      return { error: { error: "The client disconnected." }, status: 499 };
     }
 
     // Did ZENITSU ask to hang up? The only way is the end_current_call tool, which reuses
@@ -256,6 +274,22 @@ export async function POST(request: NextRequest) {
       p_at_seconds: atSeconds ?? null,
     });
 
+    // Stream mode: audio arrives as ordered phrase chunks from the pipeline; speaking
+    // the whole reply here would duplicate every phrase and double every provider call.
+    if (opts?.skipAudio) {
+      return {
+        done: {
+          reply: answer.text,
+          provider: answer.provider,
+          model: answer.model ?? null,
+          fallbackUsed: answer.fallbackUsed ?? false,
+          requested: answer.requested ?? null,
+          dataAvailable: answer.dataAvailable,
+          unavailable: answer.unavailable,
+        },
+      };
+    }
+
     // Audio is generated after the text is safely stored. A TTS failure must not lose the
     // answer, so it degrades to "no audio, here is the text".
     // The owner can set the voice in Settings; the environment remains the fallback so an
@@ -302,6 +336,13 @@ export async function POST(request: NextRequest) {
   };
 
   if (parsed.data.stream) {
+    // One AbortController owns the whole turn: the client's disconnect (stream cancel
+    // or the request signal) aborts the model request, the phrase TTS queue, and the
+    // persistence guard above — an abandoned turn must not keep spending credits.
+    const abort = new AbortController();
+    const onClientGone = () => abort.abort();
+    request.signal?.addEventListener("abort", onClientGone, { once: true });
+
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -309,7 +350,8 @@ export async function POST(request: NextRequest) {
           try {
             controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
           } catch {
-            // The client hung up mid-turn; the answer still finishes and persists.
+            // The client hung up mid-turn; the abort below stops the work itself.
+            abort.abort();
           }
         };
         const close = () => {
@@ -321,9 +363,31 @@ export async function POST(request: NextRequest) {
         };
         void (async () => {
           try {
-            const result = await answerPhase((tools) => write({ type: "tool", tools }));
-            if ("done" in result) write({ type: "done", ...result.done });
-            else write({ type: "error", ...result.error, status: result.status });
+            // Read once: the stream branch needs the voice id for phrase TTS before the
+            // first delta arrives, and the answer phase must use the same settings.
+            const settings = await loadZenitsuSettings(context.supabase as never);
+            // The third argument is the voice id itself (see the JSON path above).
+            const fish = readFishConfig(process.env, "FISH_VOICE_ID_ZENITSU", settings.voiceId || voiceForCall());
+            const speakPhrase = fish?.referenceId
+              ? async (phrase: string, signal?: AbortSignal) => {
+                  const spoken = await speak({ text: phrase, config: fish, signal });
+                  return spoken.ok
+                    ? { ok: true as const, audio: spoken.audio, contentType: spoken.contentType }
+                    : { ok: false as const, message: spoken.message };
+                }
+              : null;
+            await streamAnswerPhase({
+              emit: write,
+              runAnswer: (hooks) => answerPhase(hooks, { skipAudio: true, settings, signal: abort.signal }),
+              speakPhrase,
+              voiceWhenNoAudio: {
+                generated: false,
+                reason: process.env.FISH_API_KEY?.trim()
+                  ? "No Fish voice id is configured. Set one in Zenitsu settings, or FISH_VOICE_ID_ZENITSU."
+                  : "FISH_API_KEY is not set, so no audio was generated.",
+              },
+              signal: abort.signal,
+            });
           } catch (error) {
             write({
               type: "error",
@@ -331,18 +395,19 @@ export async function POST(request: NextRequest) {
               status: 502,
             });
           } finally {
+            request.signal?.removeEventListener("abort", onClientGone);
             close();
           }
         })();
       },
       cancel() {
-        // Reader gone. The turn keeps running server-side so the transcript stays whole;
-        // further writes land in the caught branch above.
+        // Reader gone: stop the model request, the TTS queue and every pending emit.
+        abort.abort();
       },
     });
     return new Response(stream, {
       headers: {
-        "Cache-Control": "private, no-store, max-age=0",
+        "Cache-Control": "private, no-store, no-transform, max-age=0",
         "Content-Type": "application/x-ndjson; charset=utf-8",
         "X-Accel-Buffering": "no",
       },
