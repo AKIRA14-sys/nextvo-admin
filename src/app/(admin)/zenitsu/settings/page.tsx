@@ -28,6 +28,7 @@ import {
  *   addressAs         -> a required line in the prompt ("sir")
  *   voiceId           -> the Fish voice used for spoken replies
  *   askClosingQuestion-> whether a reply may end with a question
+ *   briefingMorningHour/briefingEveningHour -> which Lagos hour each briefing may fire
  *   showWrittenResponsesDuringCalls -> whether the written answer is visible on screen
  *                                     while a call is speaking it (default: on)
  *
@@ -189,6 +190,8 @@ export default function ZenitsuSettingsPage() {
             voiceId: form.voiceId.trim(),
             addressAs: form.addressAs.trim(),
             askClosingQuestion: form.askClosingQuestion,
+            briefingMorningHour: Math.min(23, Math.max(0, Math.round(form.briefingMorningHour))),
+            briefingEveningHour: Math.min(23, Math.max(0, Math.round(form.briefingEveningHour))),
             showWrittenResponsesDuringCalls: form.showWrittenResponsesDuringCalls,
           },
           updated_at: new Date().toISOString(),
@@ -297,6 +300,54 @@ export default function ZenitsuSettingsPage() {
           <p style={{ margin: "8px 0 0", opacity: 0.72, fontSize: 13 }}>
             Used once at the start of each reply, the way Jarvis says “sir”. Set it to anything — “boss”, your name, or
             leave it blank to drop the habit entirely.
+          </p>
+        </div>
+
+        <div className="card">
+          <div className="eyebrow">BRIEFINGS</div>
+          <p style={{ margin: "8px 0 12px", opacity: 0.72, fontSize: 13 }}>
+            The briefing cron checks in every hour; these times decide which hour is due, in Lagos time (UTC+1, no
+            daylight saving). Each briefing is still sent at most once per Lagos day — the schedule can never
+            double-send, whatever you pick.
+          </p>
+          <div style={{ display: "flex", gap: 18, flexWrap: "wrap" }}>
+            <div>
+              <label htmlFor="briefingMorningHour" style={{ display: "block", marginBottom: 6, fontSize: 13.5 }}>
+                Morning briefing at
+              </label>
+              <select
+                id="briefingMorningHour"
+                value={form.briefingMorningHour}
+                onChange={(event) => setForm({ ...form, briefingMorningHour: Number(event.target.value) })}
+                style={{ maxWidth: 110 }}
+              >
+                {Array.from({ length: 24 }, (_, hour) => (
+                  <option key={hour} value={hour}>
+                    {String(hour).padStart(2, "0")}:00
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="briefingEveningHour" style={{ display: "block", marginBottom: 6, fontSize: 13.5 }}>
+                Evening briefing at
+              </label>
+              <select
+                id="briefingEveningHour"
+                value={form.briefingEveningHour}
+                onChange={(event) => setForm({ ...form, briefingEveningHour: Number(event.target.value) })}
+                style={{ maxWidth: 110 }}
+              >
+                {Array.from({ length: 24 }, (_, hour) => (
+                  <option key={hour} value={hour}>
+                    {String(hour).padStart(2, "0")}:00
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <p style={{ margin: "10px 0 0", opacity: 0.72, fontSize: 13 }}>
+            Defaults are 07:00 and 20:00 — the times the fixed schedule kept before this became yours to move.
           </p>
         </div>
 

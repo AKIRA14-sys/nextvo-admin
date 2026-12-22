@@ -182,3 +182,28 @@ test("the settings page shows who is speaking to you", () => {
   assert.match(page, /zenitsu-avatar-256\.png/);
   assert.match(page, /alt="Zenitsu"/, "an accessible name, not an empty alt on a meaningful image");
 });
+
+test("briefing hours parse as whole Lagos hours and clamp to 0-23", () => {
+  assert.equal(parseZenitsuSettings({}).briefingMorningHour, 7, "the fixed schedule's morning hour");
+  assert.equal(parseZenitsuSettings({}).briefingEveningHour, 20, "the fixed schedule's evening hour");
+  assert.equal(parseZenitsuSettings({ briefingMorningHour: 13 }).briefingMorningHour, 13);
+  assert.equal(parseZenitsuSettings({ briefingMorningHour: 99 }).briefingMorningHour, 23, "clamped high");
+  assert.equal(parseZenitsuSettings({ briefingEveningHour: -3 }).briefingEveningHour, 0, "clamped low");
+  assert.equal(parseZenitsuSettings({ briefingMorningHour: 7.6 }).briefingMorningHour, 8, "rounded to a whole hour");
+  assert.equal(parseZenitsuSettings({ briefingMorningHour: "7" }).briefingMorningHour, 7, "not a number → default");
+  assert.equal(parseZenitsuSettings({ briefingMorningHour: Number.NaN }).briefingMorningHour, 7);
+  // One bad field must not discard the rest.
+  const parsed = parseZenitsuSettings({ briefingMorningHour: 999, addressAs: "boss" });
+  assert.equal(parsed.addressAs, "boss");
+  assert.equal(parsed.briefingMorningHour, 23);
+});
+
+test("the settings page offers both briefing hours and saves them clamped", () => {
+  const page = read("src/app/(admin)/zenitsu/settings/page.tsx");
+  assert.ok(page.includes('id="briefingMorningHour"'), "morning hour control exists");
+  assert.ok(page.includes('id="briefingEveningHour"'), "evening hour control exists");
+  assert.ok(page.includes("briefingMorningHour: Math.min(23"), "the morning hour is saved clamped");
+  assert.ok(page.includes("briefingEveningHour: Math.min(23"), "the evening hour is saved clamped");
+  assert.ok(page.replace(/\s+/g, " ").includes("in Lagos time"), "the control states its timezone");
+  assert.ok(page.replace(/\s+/g, " ").includes("never double-send"), "the once-a-day guarantee is stated");
+});

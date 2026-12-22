@@ -5,7 +5,9 @@ import {
   briefingWindow,
   buildBriefingMessages,
   gatherBriefingData,
+  isBriefingDue,
 } from "../src/lib/server/zenitsu/briefing";
+import { lagosHourOf } from "../src/lib/lagos-time";
 import { runTool, type ToolResult } from "../src/lib/server/zenitsu/tools";
 
 /**
@@ -210,4 +212,34 @@ test("a failed read is reported as unavailable rather than as a zero", async () 
   assert.match(result.note ?? "", /permission denied/);
   // The critical assertion: there is no numeric payload that could be read as zero.
   assert.equal(result.data, undefined);
+});
+
+// ---------------------------------------------------------------------------------------
+// G5 — owner-configurable briefing hours on an hourly cron
+// ---------------------------------------------------------------------------------------
+
+test("lagosHourOf reads the Lagos clock, not UTC", () => {
+  // Lagos is UTC+1 year round: 06:30 UTC is 07:30 in Lagos.
+  assert.equal(lagosHourOf(new Date("2026-12-06T06:30:00Z")), 7);
+  assert.equal(lagosHourOf(new Date("2026-12-06T19:00:00Z")), 20);
+  assert.equal(lagosHourOf(new Date("2026-12-06T23:30:00Z")), 0, "past Lagos midnight is the next day's 00:xx");
+  assert.equal(lagosHourOf(new Date("2026-12-06T22:59:00Z")), 23);
+});
+
+test("a briefing is due only on its configured hour, and force bypasses the clock", () => {
+  const settings = { briefingMorningHour: 7, briefingEveningHour: 20 };
+  const at7 = new Date("2026-12-06T06:05:00Z"); // 07:05 Lagos
+  const at8 = new Date("2026-12-06T07:05:00Z"); // 08:05 Lagos
+  const at20 = new Date("2026-12-06T19:30:00Z"); // 20:30 Lagos
+
+  assert.equal(isBriefingDue("morning", settings, at7).due, true, "the morning hour fires");
+  assert.equal(isBriefingDue("morning", settings, at8).due, false, "an hour later it does not");
+  assert.equal(isBriefingDue("evening", settings, at7).due, false, "the evening briefing stays quiet");
+  assert.equal(isBriefingDue("evening", settings, at8).due, false);
+  assert.equal(isBriefingDue("evening", settings, at20).due, true, "the evening hour fires");
+
+  const forced = isBriefingDue("morning", settings, at8, true);
+  assert.equal(forced.due, true, "?force=1 runs regardless of the hour");
+  assert.equal(forced.configuredHour, 7, "and still reports what was configured");
+  assert.equal(forced.lagosHour, 8);
 });

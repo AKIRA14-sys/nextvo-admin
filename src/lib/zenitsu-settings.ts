@@ -45,6 +45,15 @@ export type ZenitsuSettings = {
   /** Whether Zenitsu may finish a reply with a question. */
   askClosingQuestion: boolean;
   /**
+   * Hour of the Lagos day (0-23) the MORNING briefing may fire. The cron runs hourly;
+   * this decides which tick is due, and the notification gate's once-per-Lagos-day rule
+   * keeps a tick from ever sending twice. Defaults to 7 — the schedule the fixed cron
+   * had before the time became owner-configurable.
+   */
+  briefingMorningHour: number;
+  /** Hour of the Lagos day (0-23) the EVENING briefing may fire. Default 20. */
+  briefingEveningHour: number;
+  /**
    * Whether Zenitsu's written answer is shown on screen while a call is in progress.
    *
    * Defaults to on, because reading along makes a spoken answer much easier to follow.
@@ -76,6 +85,8 @@ export const ZENITSU_SETTINGS_LIMITS = {
   minTokens: 100,
   maxTokens: 2000,
   maxAddressChars: 40,
+  minBriefingHour: 0,
+  maxBriefingHour: 23,
 } as const;
 
 export const DEFAULT_ZENITSU_SETTINGS: ZenitsuSettings = {
@@ -85,6 +96,8 @@ export const DEFAULT_ZENITSU_SETTINGS: ZenitsuSettings = {
   voiceId: "",
   addressAs: "sir",
   askClosingQuestion: true,
+  briefingMorningHour: 7,
+  briefingEveningHour: 20,
   showWrittenResponsesDuringCalls: true,
   modelChoice: null,
   modelStrict: false,
@@ -129,6 +142,14 @@ export function parseZenitsuSettings(value: unknown): ZenitsuSettings {
       typeof record.askClosingQuestion === "boolean"
         ? record.askClosingQuestion
         : DEFAULT_ZENITSU_SETTINGS.askClosingQuestion,
+    briefingMorningHour:
+      typeof record.briefingMorningHour === "number" && Number.isFinite(record.briefingMorningHour)
+        ? Math.round(clamp(record.briefingMorningHour, limits.minBriefingHour, limits.maxBriefingHour))
+        : DEFAULT_ZENITSU_SETTINGS.briefingMorningHour,
+    briefingEveningHour:
+      typeof record.briefingEveningHour === "number" && Number.isFinite(record.briefingEveningHour)
+        ? Math.round(clamp(record.briefingEveningHour, limits.minBriefingHour, limits.maxBriefingHour))
+        : DEFAULT_ZENITSU_SETTINGS.briefingEveningHour,
     showWrittenResponsesDuringCalls:
       typeof record.showWrittenResponsesDuringCalls === "boolean"
         ? record.showWrittenResponsesDuringCalls

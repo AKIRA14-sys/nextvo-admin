@@ -16,6 +16,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
+import { summarizeRevision } from "@/lib/server/zenitsu/knowledge";
 import {
   Archive,
   BookOpen,
@@ -142,6 +143,23 @@ export default function ZenitsuKnowledgePage() {
   }>({ category: "customer_service", question: "", preferred_answer: "", explanation: "" });
   const [instructionText, setInstructionText] = useState("");
 
+  // G3 — revision history viewer (read-only).
+  const [revisionsOpen, setRevisionsOpen] = useState<string | null>(null);
+  const [revisions, setRevisions] = useState<
+    { id: string; title: string; content: string; status: Status; edited_by: string | null; edited_at: string }[] | null
+  >(null);
+  const [revisionsMe, setRevisionsMe] = useState<{ id: string; email: string | null } | null>(null);
+
+  // G4 — retrieval preview (read-only, no model call).
+  const [previewQuery, setPreviewQuery] = useState("");
+  const [previewResult, setPreviewResult] = useState<{
+    tokens: string[];
+    entries: { id: string; category: Category; title: string }[];
+    examples: { id: string; question: string }[];
+    block: string;
+  } | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+
   const load = useCallback(async () => {
     try {
       const params = new URLSearchParams({ kind: "knowledge" });
@@ -232,6 +250,61 @@ export default function ZenitsuKnowledgePage() {
     },
     [load],
   );
+
+  const openRevisions = useCallback(
+    async (id: string) => {
+      if (revisionsOpen === id) {
+        setRevisionsOpen(null);
+        setRevisions(null);
+        return;
+      }
+      setRevisionsOpen(id);
+      setRevisions(null);
+      setError(null);
+      try {
+        const response = await fetch("/api/zenitsu/knowledge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "revisions", id }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          revisions?: typeof revisions;
+          me?: string;
+          meEmail?: string | null;
+          error?: string;
+        };
+        if (!response.ok || payload.error) throw new Error(payload.error || "Could not read the revision history.");
+        setRevisions(payload.revisions ?? []);
+        setRevisionsMe({ id: payload.me ?? "", email: payload.meEmail ?? null });
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "Could not read the revision history.");
+        setRevisionsOpen(null);
+      }
+    },
+    [revisionsOpen],
+  );
+
+  const runPreview = useCallback(async () => {
+    const message = previewQuery.trim();
+    if (!message) return;
+    setPreviewBusy(true);
+    setError(null);
+    setPreviewResult(null);
+    try {
+      const response = await fetch("/api/zenitsu/knowledge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "preview", message }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as typeof previewResult & { error?: string };
+      if (!response.ok || payload.error) throw new Error(payload.error || "Could not preview that query.");
+      setPreviewResult(payload);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not preview that query.");
+    } finally {
+      setPreviewBusy(false);
+    }
+  }, [previewQuery]);
 
   const transitionButtons = (kind: "knowledge" | "example", item: KnowledgeItem | ExampleItem) => {
     const from = item.status;
@@ -412,6 +485,69 @@ export default function ZenitsuKnowledgePage() {
             />
           </div>
 
+          <div style={cardStyle}>
+            <strong style={{ fontSize: 13.5 }}>Test knowledge retrieval</strong>
+            <p style={{ fontSize: 11.5, opacity: 0.65, margin: "4px 0 8px" }}>
+              The exact approved-knowledge block this question would load — the same retrieval a real reply uses. No
+              model call, no invented answer: only what is actually approved and matching.
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <input
+                className="input"
+                style={{ flex: "2 1 220px" }}
+                placeholder="e.g. What is your return policy?"
+                maxLength={1000}
+                value={previewQuery}
+                onChange={(event) => setPreviewQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void runPreview();
+                }}
+              />
+              <button
+                className="button"
+                disabled={previewBusy || !previewQuery.trim()}
+                onClick={() => void runPreview()}
+              >
+                <Send size={13} /> {previewBusy ? "Checking…" : "Preview"}
+              </button>
+            </div>
+            {previewResult && (
+              <div style={{ marginTop: 10, display: "grid", gap: 6, fontSize: 12 }}>
+                <div style={{ opacity: 0.75 }}>
+                  Search tokens:{" "}
+                  {previewResult.tokens.length > 0
+                    ? previewResult.tokens.join(", ")
+                    : "none — needs words of 3+ letters"}
+                </div>
+                <div style={{ opacity: 0.75 }}>
+                  Matching approved entries:{" "}
+                  {previewResult.entries.length > 0
+                    ? previewResult.entries.map((entry) => entry.title).join(" · ")
+                    : "none"}
+                </div>
+                <div style={{ opacity: 0.75 }}>
+                  Matching approved examples:{" "}
+                  {previewResult.examples.length > 0 ? `${previewResult.examples.length} matched` : "none"}
+                </div>
+                <pre
+                  style={{
+                    ...cardStyle,
+                    padding: "10px 12px",
+                    fontSize: 11.5,
+                    lineHeight: 1.55,
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                    margin: 0,
+                    maxHeight: 260,
+                    overflow: "auto",
+                  }}
+                >
+                  {previewResult.block || "Nothing would be injected into the prompt for this query."}
+                </pre>
+              </div>
+            )}
+          </div>
+
           {items.map((item) => (
             <div key={item.id} style={cardStyle}>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -436,8 +572,104 @@ export default function ZenitsuKnowledgePage() {
                 >
                   <Pencil size={12} /> Edit
                 </button>
+                <button
+                  className="button"
+                  style={{ fontSize: 12, padding: "4px 9px" }}
+                  onClick={() => void openRevisions(item.id)}
+                >
+                  <History size={12} /> {revisionsOpen === item.id ? "Hide history" : "History"}
+                </button>
                 {transitionButtons("knowledge", item)}
               </div>
+              {revisionsOpen === item.id && (
+                <div style={{ marginTop: 10, borderTop: "1px solid rgba(255,255,255,0.09)", paddingTop: 10 }}>
+                  <strong style={{ fontSize: 12.5 }}>Revision history</strong>
+                  <p style={{ fontSize: 11.5, opacity: 0.6, margin: "4px 0 8px" }}>
+                    Every saved version of this entry, newest first — who changed it, when, and what changed. Editing
+                    history is read-only here; changes go through Edit.
+                  </p>
+                  {revisions === null && <div style={{ fontSize: 12.5, opacity: 0.65 }}>Loading history…</div>}
+                  {revisions !== null && revisions.length === 0 && (
+                    <div style={{ fontSize: 12.5, opacity: 0.65 }}>No revisions recorded for this entry yet.</div>
+                  )}
+                  {revisions !== null && revisions.length > 0 && (
+                    <div style={{ display: "grid", gap: 8 }}>
+                      {revisions.map((revision, index) => {
+                        const previous = revisions[index + 1] ?? null;
+                        const summary = summarizeRevision(revision, previous);
+                        const who =
+                          revision.edited_by && revisionsMe && revision.edited_by === revisionsMe.id
+                            ? revisionsMe.email
+                              ? `You (${revisionsMe.email})`
+                              : "You"
+                            : revision.edited_by
+                              ? `Admin ${revision.edited_by.slice(0, 8)}…`
+                              : "Unknown editor";
+                        const changes: string[] = [];
+                        if (!previous) changes.push("first saved version");
+                        else {
+                          if (summary.titleChanged) changes.push("title changed");
+                          if (summary.contentChanged) {
+                            changes.push(
+                              `content edited (${summary.fromContentChars} → ${summary.toContentChars} chars)`,
+                            );
+                          }
+                          if (summary.statusChanged) {
+                            changes.push(`status ${summary.fromStatus} → ${revision.status}`);
+                          }
+                          if (changes.length === 0) changes.push("no content change recorded");
+                        }
+                        return (
+                          <div key={revision.id} style={{ ...cardStyle, padding: "10px 12px" }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                gap: 8,
+                                flexWrap: "wrap",
+                                alignItems: "center",
+                                fontSize: 11.5,
+                              }}
+                            >
+                              <span style={statusPill(revision.status)}>{STATUS_LABEL[revision.status]}</span>
+                              <span style={{ opacity: 0.75 }}>
+                                {new Date(revision.edited_at).toLocaleString("en-GB", { timeZone: "Africa/Lagos" })}
+                              </span>
+                              <span style={{ opacity: 0.75 }}>{who}</span>
+                              <span style={{ opacity: 0.55, marginLeft: "auto" }}>{changes.join(" · ")}</span>
+                            </div>
+                            {summary.titleChanged && (
+                              <div style={{ fontSize: 12, marginTop: 6 }}>
+                                Title: {previous?.title} → {revision.title}
+                              </div>
+                            )}
+                            <details style={{ fontSize: 12, marginTop: 6 }}>
+                              <summary style={{ cursor: "pointer", opacity: 0.8 }}>Content of this version</summary>
+                              <p style={{ lineHeight: 1.6, margin: "6px 0", whiteSpace: "pre-wrap" }}>
+                                {revision.content}
+                              </p>
+                              {summary.contentChanged && previous && (
+                                <details style={{ marginTop: 4 }}>
+                                  <summary style={{ cursor: "pointer", opacity: 0.65 }}>Previous version</summary>
+                                  <p
+                                    style={{
+                                      lineHeight: 1.6,
+                                      margin: "6px 0",
+                                      whiteSpace: "pre-wrap",
+                                      opacity: 0.7,
+                                    }}
+                                  >
+                                    {previous.content}
+                                  </p>
+                                </details>
+                              )}
+                            </details>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ))}
           {items.length === 0 && <div style={{ fontSize: 13, opacity: 0.65 }}>No entries match this filter.</div>}

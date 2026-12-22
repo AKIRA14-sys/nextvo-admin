@@ -2,7 +2,8 @@ import { generate } from "@/lib/server/ai/gateway";
 import type { AiFailure } from "@/lib/server/ai/types";
 import type { UsageSink } from "@/lib/server/ai/usage";
 import type { GatewayOptions } from "@/lib/server/ai/gateway";
-import { formatLagos, lagosDayRange, lagosDayStart } from "@/lib/lagos-time";
+import { formatLagos, lagosDayRange, lagosDayStart, lagosHourOf } from "@/lib/lagos-time";
+import type { ZenitsuSettings } from "@/lib/zenitsu-settings";
 import { BRIEFING_INSTRUCTIONS, ZENITSU_BRIEFING_TASK } from "./agent";
 import { runTool, type ToolContext, type ToolResult } from "./tools";
 
@@ -23,6 +24,34 @@ import { runTool, type ToolContext, type ToolResult } from "./tools";
  */
 
 export type BriefingKind = "morning" | "evening";
+
+export type BriefingTiming = {
+  due: boolean;
+  /** The Lagos hour the decision was made at. */
+  lagosHour: number;
+  /** The hour the owner configured for this briefing. */
+  configuredHour: number;
+};
+
+/**
+ * Whether a briefing kind is due at this instant — the hourly cron's gate.
+ *
+ * The cron fires every hour; this decides which of those ticks actually generate and
+ * send. `force` (the `?force=1` escape hatch, still behind CRON_SECRET) runs a briefing
+ * regardless of the hour for manual catch-up. Idempotence is NOT this function's job:
+ * the notification gate's once-per-(kind, Lagos day) rule is what stops a second send
+ * on the same day, whatever the clock does.
+ */
+export function isBriefingDue(
+  kind: BriefingKind,
+  settings: Pick<ZenitsuSettings, "briefingMorningHour" | "briefingEveningHour">,
+  now: Date = new Date(),
+  force = false,
+): BriefingTiming {
+  const configuredHour = kind === "morning" ? settings.briefingMorningHour : settings.briefingEveningHour;
+  const lagosHour = lagosHourOf(now);
+  return { due: force || lagosHour === configuredHour, lagosHour, configuredHour };
+}
 
 /**
  * The window a briefing reports on.

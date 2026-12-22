@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { generateBriefing, briefingAsText, type BriefingKind } from "@/lib/server/zenitsu/briefing";
+import { generateBriefing, briefingAsText, isBriefingDue, type BriefingKind } from "@/lib/server/zenitsu/briefing";
+import { loadZenitsuSettings } from "@/lib/zenitsu-settings";
 import { supabaseSink } from "@/lib/server/ai/usage";
 import { readWhatsAppConfig, sendWhatsAppMessage } from "@/lib/server/whatsapp";
 import { dispatchBriefingCall, pushRingingCalls } from "@/lib/server/mobile/calls";
@@ -36,9 +37,13 @@ export const maxDuration = 60;
  * guessed, so a typo in vercel.json surfaces as a 400 in the cron log instead of
  * silently sending the wrong briefing twice a day.
  *
- * Note on the schedule: Vercel crons run in UTC, and Lagos is UTC+1 with no DST. So
- * "0 6 * * *" is 07:00 in Lagos and "0 19 * * *" is 20:00. Changing the Lagos times means
- * changing the UTC hours here, not the other way round.
+ * Schedule (G5): the Vercel cron fires HOURLY and this route decides, from the owner's
+ * settings (briefingMorningHour / briefingEveningHour, Lagos time), whether the current
+ * tick is due — so the owner can move a briefing without a deploy. An out-of-hour tick
+ * returns {skipped: true, reason: "not_due"} without spending anything. The gate's
+ * once-per-(kind, Lagos day) rule keeps an hourly schedule from ever double-sending,
+ * and `?force=1` (still behind CRON_SECRET) runs a briefing outside its hour for a
+ * manual catch-up.
  */
 
 const noStore = { "Cache-Control": "private, no-store, max-age=0" };
@@ -78,6 +83,25 @@ export async function GET(request: NextRequest) {
   if (!admin) return json({ ok: false, kind, error: "SUPABASE_SERVICE_ROLE_KEY is not configured." }, 503);
 
   const now = new Date();
+
+  // G5 — the cron runs hourly; the owner's configured Lagos hour decides which ticks
+  // are due. The notification gate's once-per-Lagos-day rule (checked below) is what
+  // makes a second due tick on the same day a no-op, so an hourly schedule can never
+  // double-send. `?force=1` bypasses the hour for a manual catch-up run.
+  const force = request.nextUrl.searchParams.get("force") === "1";
+  const settings = await loadZenitsuSettings(admin as never);
+  const timing = isBriefingDue(kind, settings, now, force);
+  if (!timing.due) {
+    return json({
+      ok: true,
+      kind,
+      skipped: true,
+      reason: "not_due",
+      lagosHour: timing.lagosHour,
+      configuredHour: timing.configuredHour,
+    });
+  }
+
   const result = await generateBriefing({
     context: { supabase: admin, now: () => now },
     kind,

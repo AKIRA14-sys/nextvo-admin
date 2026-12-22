@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { NextRequest } from "next/server";
 
@@ -79,4 +80,25 @@ test("with no provider configured the route says so instead of calling out", asy
       assert.match(body.error, /No AI provider/);
     },
   );
+});
+
+test("the cron fires hourly and the route gates each tick on the owner's configured hour", () => {
+  const route = readFileSync("src/app/api/cron/briefing/route.ts", "utf8");
+  assert.ok(route.includes("isBriefingDue("), "every tick passes through the due gate");
+  assert.ok(
+    route.indexOf("isBriefingDue(") < route.indexOf("generateBriefing({"),
+    "the gate runs BEFORE anything is generated or spent",
+  );
+  assert.ok(route.includes('"not_due"'), "an out-of-hour tick reports itself and spends nothing");
+  assert.ok(route.includes("loadZenitsuSettings("), "the owner's hours are read from settings");
+  assert.ok(route.includes('searchParams.get("force")'), "a manual catch-up escape hatch exists");
+  assert.ok(route.includes("briefingMorningHour"), "the morning hour is consulted");
+
+  const vercel = JSON.parse(readFileSync("vercel.json", "utf8")) as { crons: { path: string; schedule: string }[] };
+  const briefings = vercel.crons.filter((cron) => cron.path.includes("/api/cron/briefing"));
+  assert.equal(briefings.length, 2, "both briefings are scheduled");
+  for (const cron of briefings) {
+    assert.equal(cron.schedule, "0 * * * *", `${cron.path} fires hourly, not at a fixed UTC hour`);
+    assert.match(cron.path, /kind=(morning|evening)/, "each tick still names its kind");
+  }
 });

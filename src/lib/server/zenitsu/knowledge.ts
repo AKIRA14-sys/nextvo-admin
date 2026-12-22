@@ -254,6 +254,110 @@ export async function transitionKnowledge(
 }
 
 // ---------------------------------------------------------------------------
+// Revisions (read-only visibility) and retrieval preview (read-only, no model)
+// ---------------------------------------------------------------------------
+
+export type KnowledgeRevision = {
+  id: string;
+  title: string;
+  content: string;
+  status: KnowledgeStatus;
+  edited_by: string | null;
+  edited_at: string;
+};
+
+/**
+ * The revision history of one entry, newest first. Read-only: this never writes,
+ * never transitions, and never returns anything the caller could mistake for a
+ * live edit — the viewer shows what happened, the update path is the only writer.
+ */
+export async function listKnowledgeRevisions(
+  supabase: SupabaseClient,
+  knowledgeId: string,
+  limit = 30,
+): Promise<KnowledgeRevision[]> {
+  const { data, error } = await supabase
+    .from("nextvo_zenitsu_knowledge_revisions")
+    .select("id,title,content,status,edited_by,edited_at")
+    .eq("knowledge_id", knowledgeId)
+    .order("edited_at", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(error.message);
+  return (data ?? []) as KnowledgeRevision[];
+}
+
+export type RevisionSummary = {
+  /** The title differs from the previous revision (false for the first revision). */
+  titleChanged: boolean;
+  /** The content differs from the previous revision. */
+  contentChanged: boolean;
+  /** The status differs from the previous revision. */
+  statusChanged: boolean;
+  fromStatus: KnowledgeStatus | null;
+  fromContentChars: number | null;
+  toContentChars: number;
+};
+
+/**
+ * Pure one-line diff between a revision and the one before it, for the viewer's
+ * "what changed" summary. Exact string comparison — no approximation, no invention:
+ * when there is no previous revision the flags are false and from* are null.
+ */
+export function summarizeRevision(
+  revision: Pick<KnowledgeRevision, "title" | "content" | "status">,
+  previous: Pick<KnowledgeRevision, "title" | "content" | "status"> | null,
+): RevisionSummary {
+  if (!previous) {
+    return {
+      titleChanged: false,
+      contentChanged: false,
+      statusChanged: false,
+      fromStatus: null,
+      fromContentChars: null,
+      toContentChars: revision.content.length,
+    };
+  }
+  return {
+    titleChanged: previous.title !== revision.title,
+    contentChanged: previous.content !== revision.content,
+    statusChanged: previous.status !== revision.status,
+    fromStatus: previous.status,
+    fromContentChars: previous.content.length,
+    toContentChars: revision.content.length,
+  };
+}
+
+export type KnowledgePreview = {
+  /** The search tokens the query decomposes into — the actual retrieval key. */
+  tokens: string[];
+  entries: { id: string; category: KnowledgeCategory; title: string }[];
+  examples: { id: string; question: string }[];
+  /** The exact block the model would receive for this query — rendered, never simulated. */
+  block: string;
+};
+
+/**
+ * What a given query would load, using the SAME approved-only loaders and the SAME
+ * renderer the conversation uses at turn time. No model call, no fabrication: the
+ * owner sees precisely the bytes that would enter the prompt (or "" when nothing
+ * matches), so retrieval can be verified without pretending to retrain anything.
+ * Errors propagate here — a preview that silently returned nothing would lie.
+ */
+export async function previewKnowledgeBlock(supabase: SupabaseClient, message: string): Promise<KnowledgePreview> {
+  const tokens = searchTokens(message);
+  const [entries, examples] = await Promise.all([
+    loadApprovedKnowledge(supabase, message),
+    loadApprovedExamples(supabase, message),
+  ]);
+  return {
+    tokens,
+    entries: entries.map((entry) => ({ id: entry.id, category: entry.category, title: entry.title })),
+    examples: examples.map((example) => ({ id: example.id, question: example.question })),
+    block: renderKnowledgeBlock(entries, examples),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Retrieval — the ONLY paths the conversation imports. Read-only, approved-only.
 // ---------------------------------------------------------------------------
 
