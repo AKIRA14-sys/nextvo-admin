@@ -90,7 +90,7 @@ import { ProductBackgroundEditor } from "@/components/ProductBackgroundEditor";
 
 const NEW = "new";
 const PRIVATE_METADATA_MIGRATION = "supabase/migrations/20261114125700_nextvo_private_product_source_metadata.sql";
-const PRODUCT_SAVE_MIGRATION = "supabase/migrations/20261219000000_nextvo_product_save_transaction.sql";
+const PRODUCT_SAVE_MIGRATION = "supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql";
 type Category = {
   id: string;
   slug: string;
