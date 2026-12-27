@@ -44,8 +44,18 @@ test("variant rows are only written through the definer function", () => {
   // deliberately withholds, and would reintroduce this bug class.
   const editor = readFileSync(new URL("../src/app/(admin)/products/[id]/page.tsx", import.meta.url), "utf8");
   const directWrites = editor.match(/from\("product_variants"\)\s*\.(insert|update|upsert|delete)/g) ?? [];
-  assert.deepEqual(directWrites, [], "the editor must write variants through nextvo_admin_save_product");
-  assert.match(editor, /rpc\("nextvo_admin_save_product"/);
+  assert.deepEqual(directWrites, [], "the editor must write variants through the definer save RPC");
+  assert.match(editor, /rpc\("nextvo_admin_save_product_with_preorder"/);
+  assert.doesNotMatch(
+    editor,
+    /rpc\("nextvo_admin_save_product_preorder"/,
+    "the editor must not use a second save request",
+  );
+  const transactionMigration = readFileSync(
+    new URL("../supabase/migrations/20261219000000_nextvo_product_save_transaction.sql", import.meta.url),
+    "utf8",
+  );
+  assert.match(transactionMigration, /public\.nextvo_admin_save_product\(p_product, p_private, p_images, p_variants\)/);
 });
 
 test("the repair migration re-creates the function as a definer function", () => {
