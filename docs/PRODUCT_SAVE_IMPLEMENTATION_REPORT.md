@@ -10,9 +10,9 @@
 
 Inspected the Admin editor, `src/lib/product-save.ts`, shared database types, `supabase/admin-setup.sql`, the product/preorder migrations, the SQL harness and the read-only storefront clone. The storefront clone was inspected at `40b310f`; no storefront file was changed.
 
-No live Supabase project, production database, dashboard, logs, credentials or secret values were inspected. No existing catalogue product was edited, deleted, renamed or unpublished. The three gaming-headset records used by the preservation test are isolated local fixtures, not live records.
+Repository inspection was performed locally. The owner subsequently supplied verified live Supabase evidence for project `Nextvo` (reference `eagalzikryikfibqcpsr`): migration version `20261227215457`, name `nextvo_product_save_transaction_repair`, the combined RPC and audit relation, and a PostgreSQL execution log timestamped `2026-12-27T21:54:57.552Z`. This session did not independently connect to Supabase; those live facts are recorded as owner-provided evidence. No existing catalogue product was edited, deleted, renamed or unpublished. The three gaming-headset records used by the preservation test are isolated local fixtures, not live records.
 
-## 2. Schema confirmation and migration decision — files only
+## 2. Schema confirmation and migration alignment — done
 
 Repository evidence confirmed the Admin-side objects needed by the repair:
 
@@ -21,9 +21,11 @@ Repository evidence confirmed the Admin-side objects needed by the repair:
 - `20261217110000_nextvo_preorder_capture.sql` defines the existing guarded preorder writer and its audit breadcrumb.
 - Read-only storefront migration `002_create_products.sql` declares the single-column unique `products.slug` constraint. The local storefront stub now mirrors that constraint.
 
-Because those objects are confirmed in repository evidence, `supabase/migrations/20261219000000_nextvo_product_save_transaction.sql` was created. It checks for missing required objects and stops instead of inventing a fallback schema. It creates only the verified audit table when absent and refuses to adopt a differently shaped existing audit table. No down migration is supplied because removing audit history could be destructive.
+The repository migration is now `supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql`, matching the owner-verified live migration version and name. PR #39 was merged into `main` at merge commit `5f2a9fd72f158db559047c56b652fd1710b6d453`. The owner-provided PostgreSQL execution-log evidence verifies the applied SQL body; its SHA-256 is `D600F437099DC0D9625393EA1C10694C20170C0445E0ABB603C6F47CC43AEF01`. Removing only the repository file's terminal LF produces that exact hash, with every SQL statement preserved.
 
-## 3. Atomic create/update path — done locally; files only in Supabase
+The migration checks for missing required objects and stops instead of inventing a fallback schema. It creates only the verified audit table when absent and refuses to adopt a differently shaped existing audit table. No down migration is supplied because removing audit history could be destructive. The SQL header's historical “file-only / not applied” comment predates the live execution and is intentionally preserved unchanged to retain the verified body hash; it does not describe the current migration status. **No migration needs to be run again.**
+
+## 3. Atomic create/update path — done locally; live RPC existence owner-verified
 
 The editor now makes one call to `nextvo_admin_save_product_with_preorder`, rather than issuing a product request followed by a separate preorder request.
 
@@ -66,7 +68,7 @@ A currently published product keeps its existing slug: the input is read-only an
 
 The Admin save tests cover draft creation, publication, image visibility and the absence of a second publication event. However, the read-only storefront preorder contract is **blocked**: storefront `014_preorder_storefront_adapter.sql` uses uppercase `PRE_ORDER`/`IN_STOCK`, `pre_order_enabled`, `pre_order_estimate_*`, and `pre_order_message`, while the confirmed Admin schema uses lowercase `pre_order`/`in_stock`, `preorder_enabled`, `preorder_delivery_*`, and `preorder_message`. No duplicate Admin columns, storefront edits, or application of `014` as written were made. See `docs/STOREFRONT_CONTRACT.md` §8.10 for the reconciliation requirements.
 
-## 8. Audit and definer privileges — done locally; files only in Supabase
+## 8. Audit and definer privileges — done locally; live audit relation owner-verified
 
 The migration restores only the verified audit relation when it is missing, enables RLS, grants admin read access, and does not grant browser write access. The base save records real before/after price and compare-at-price values; preorder configuration changes record the existing `preorder_config` breadcrumb without inventing price changes.
 
@@ -95,28 +97,28 @@ Added or expanded coverage in:
 - `tests/product-variant-permissions.test.ts`: combined RPC use, no second preorder browser save, and definer-only variant writes.
 - `tests/sql/storefront-stub.sql`: the verified unique `products.slug` constraint.
 
-The isolated headset fixture retains prices `10000/12000/15000`, stock `1/2/3`, and gallery counts `1/2/3` when the migration is reapplied.
+The isolated headset fixture retains prices `10000/12000/15000`, stock `1/2/3`, and gallery counts `1/2/3` when the migration is reapplied only inside that local test fixture.
 
-## 11. Verification results — done locally
+## 11. Verification results — done locally, with SQL execution excluded
 
-Final aggregate command: `npm run verify` — **exit 0**.
+For this migration-alignment correction:
 
-- Service-worker syntax check: **passed**.
-- Repository Prettier check: **passed**.
-- ESLint: **0 errors**, one pre-existing warning in `tests/ai-gateway.test.ts` for unused `ProviderResult`.
-- TypeScript `tsc --noEmit`: **passed**.
-- Unit/integration/SQL tests: **1328 passed, 0 failed** across 38 suites.
-- Production `next build`: **passed** with Node `v22.22.3` and Next.js `15.5.29`.
+- TypeScript `npm run typecheck`: **passed**.
+- ESLint `npm run lint`: **0 errors**, one pre-existing warning in `tests/ai-gateway.test.ts` for unused `ProviderResult`.
+- Non-SQL unit tests (`node --import tsx --test tests/*.test.ts`): **1035 passed, 0 failed** across 38 suites.
+- Production `npm run build`: **passed** with Next.js `15.5.29`.
+- Migration hash check: **passed**. The renamed file's SHA-256 is `D600F437099DC0D9625393EA1C10694C20170C0445E0ABB603C6F47CC43AEF01`, matching the owner-provided applied-body hash after removal of only the terminal LF.
+- `npm test`: **not performed** for this correction because the script includes `tests/sql/*.test.ts`, whose harness executes migration SQL. This task explicitly prohibited executing the SQL again. No SQL was executed against Supabase, and no catalogue products were modified.
 
-These are local repository and PGlite/Postgres results, not a claim of live Supabase deployment or browser/storefront verification.
+These are local repository results, not a claim of real-browser or live-Supabase save verification. Real browser-based product create/edit/retry testing remains outstanding.
 
 ## 12. Handoff and external actions — owner action / blocked / out of scope
 
-**Repository delivery — done:** the product-save implementation was committed as `8f34a81`, pushed to `arena/4b541220-nextvo-admin`, and included in open PR #39: https://github.com/AKIRA14-sys/nextvo-admin/pull/39. The PR has **not been merged**; this repair is not claimed to be in `main`. This handoff update is included in the PR as a follow-up documentation commit.
+**Repository delivery — done:** PR #39 was merged into `main` at merge commit `5f2a9fd72f158db559047c56b652fd1710b6d453`. The migration alignment is a repository-only follow-up on `arena/4b541220-nextvo-admin`; it does not alter the live Supabase migration history.
 
-**Files only:** apply `supabase/migrations/20261219000000_nextvo_product_save_transaction.sql` only after the confirmed foundation/capture migrations and base storefront schema are present, using the owner’s normal Supabase migration process. The owner should then verify the RPC signatures, audit relation, definer privileges, and a real create/edit/retry in the live project.
+**Repository alignment — done:** the corrected migration is `supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql`. Its complete SQL body is preserved except for the terminal LF required to match the owner-provided applied-body hash. The live migration was already applied as version `20261227215457`; **no further migration application is needed or permitted for this alignment**.
 
-**Owner action:** perform live-Supabase and real-browser verification, including simultaneous same-ID attempts and storefront retrieval of a published product. No migration was executed against Supabase from this session.
+**Owner action:** real browser-based product create/edit/retry testing remains outstanding, including simultaneous same-ID attempts and storefront retrieval of a published product. No live catalogue records were modified for this correction.
 
 **Blocked:** reconcile the storefront preorder column/value contract before claiming end-to-end preorder publishing/retrieval compatibility. The Admin-side atomic save is implemented and locally tested, but that external contract conflict remains.
 

@@ -52,7 +52,7 @@ test("variant rows are only written through the definer function", () => {
     "the editor must not use a second save request",
   );
   const transactionMigration = readFileSync(
-    new URL("../supabase/migrations/20261219000000_nextvo_product_save_transaction.sql", import.meta.url),
+    new URL("../supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql", import.meta.url),
     "utf8",
   );
   assert.match(transactionMigration, /public\.nextvo_admin_save_product\(p_product, p_private, p_images, p_variants\)/);

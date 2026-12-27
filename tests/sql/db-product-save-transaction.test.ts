@@ -704,7 +704,7 @@ test("reapplying the migration preserves three distinct gaming-headset catalogue
     );
 
     const migration = readFileSync(
-      new URL("../../supabase/migrations/20261219000000_nextvo_product_save_transaction.sql", import.meta.url),
+      new URL("../../supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql", import.meta.url),
       "utf8",
     );
     await isolated.db.exec(migration);
@@ -720,7 +720,7 @@ test("the timestamped migration restores the verified audit table and rejects an
   try {
     await isolated.raw(`drop table public.nextvo_product_audit`);
     const migration = readFileSync(
-      new URL("../../supabase/migrations/20261219000000_nextvo_product_save_transaction.sql", import.meta.url),
+      new URL("../../supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql", import.meta.url),
       "utf8",
     );
     await isolated.db.exec(migration);
