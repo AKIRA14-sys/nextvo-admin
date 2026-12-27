@@ -112,6 +112,8 @@ These are local repository and PGlite/Postgres results, not a claim of live Supa
 
 ## 12. Handoff and external actions — owner action / blocked / out of scope
 
+**Repository delivery — done:** the product-save implementation was committed as `8f34a81`, pushed to `arena/4b541220-nextvo-admin`, and included in open PR #39: https://github.com/AKIRA14-sys/nextvo-admin/pull/39. The PR has **not been merged**; this repair is not claimed to be in `main`. This handoff update is included in the PR as a follow-up documentation commit.
+
 **Files only:** apply `supabase/migrations/20261219000000_nextvo_product_save_transaction.sql` only after the confirmed foundation/capture migrations and base storefront schema are present, using the owner’s normal Supabase migration process. The owner should then verify the RPC signatures, audit relation, definer privileges, and a real create/edit/retry in the live project.
 
 **Owner action:** perform live-Supabase and real-browser verification, including simultaneous same-ID attempts and storefront retrieval of a published product. No migration was executed against Supabase from this session.
