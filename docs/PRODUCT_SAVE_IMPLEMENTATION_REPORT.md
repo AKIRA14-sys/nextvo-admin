@@ -35,7 +35,7 @@ A new editor save retains one browser-generated UUID in `savedProductIdRef`. Onl
 
 The migration also takes a transaction-scoped advisory lock for a supplied client UUID before checking the existing row, while the existing primary key remains the final uniqueness guard. A lost RPC response is marked uncertain instead of being reported as either success or rollback; the retained ID, form and uploaded image state are kept for a safe retry.
 
-A genuine simultaneous same-ID test was **not performed** with PGlite: its queries are serialized, and an isolated two-instance experiment did not provide a reliable shared live database. The sequential retry/rollback tests are real Postgres tests; production cross-connection concurrency remains **owner action** for live verification.
+A genuine simultaneous same-ID test was **not performed** with PGlite: its queries are serialized, and an isolated two-instance experiment did not provide a reliable shared live database. The sequential retry/rollback tests run locally through the PGlite SQL harness; production cross-connection concurrency remains **owner action** for live verification.
 
 ## 5. Preorder, in-stock and cost semantics — done locally
 
