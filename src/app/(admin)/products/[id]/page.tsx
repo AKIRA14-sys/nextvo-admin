@@ -42,7 +42,9 @@ import {
   prepareProductImages,
   PRODUCT_CARD_IMAGE_SUFFIX,
 } from "@/lib/product-image-processing";
-import { formatMoney, safeError, slugify } from "@/lib/format";
+import { uploadedImageMatches } from "@/lib/image-upload";
+import { estimatedGrossProfit, totalSupplierCost } from "@/lib/preorder";
+import { formatMoney, safeError } from "@/lib/format";
 import { buildProductQr, downloadQrDataUrl, printQrDataUrl, type ProductQr } from "@/lib/qr";
 import { normalizeFeatures, templateForSubcategory } from "@/lib/product-specifications";
 import {
@@ -75,10 +77,20 @@ import {
   type ProductHandoff,
 } from "@/lib/product-handoff";
 import { draftResultMessage, type DraftFieldSummary, type DraftMode } from "@/lib/ai-product-draft";
+import {
+  buildPreorderConfig,
+  getProductSlugError,
+  getProductSaveError,
+  isProductSaveRollbackError,
+  logProductSaveError,
+  normalizeProductImageForSave,
+  slugifyProduct,
+} from "@/lib/product-save";
 import { ProductBackgroundEditor } from "@/components/ProductBackgroundEditor";
 
 const NEW = "new";
 const PRIVATE_METADATA_MIGRATION = "supabase/migrations/20261114125700_nextvo_private_product_source_metadata.sql";
+const PRODUCT_SAVE_MIGRATION = "supabase/migrations/20261219000000_nextvo_product_save_transaction.sql";
 type Category = {
   id: string;
   slug: string;
@@ -138,10 +150,10 @@ type ProductForm = {
 };
 
 /**
- * Pre-order configuration, kept apart from ProductForm because it is written through its
- * own admin-guarded function (`nextvo_admin_save_product_preorder`) after the product
- * itself saves. `loadedMode` remembers the fulfilment type as it was read, so switching
- * modes can be confirmed as an actual change rather than on every save.
+ * Pre-order configuration, kept apart from ProductForm because it has its own validated
+ * database contract. It is sent with the product in one transactional RPC; there is no
+ * second browser save. `loadedMode` remembers the fulfilment type as it was read, so
+ * switching modes can be confirmed as an actual change rather than on every save.
  */
 type PreorderDraft = {
   isPreorder: boolean;
@@ -350,7 +362,10 @@ export default function ProductEditorPage() {
   const [variantList, setVariantList] = useState<Variant[]>([]);
   const [urlInput, setUrlInput] = useState("");
   const [form, setForm] = useState<ProductForm>(initialForm);
-  const qrSlug = useMemo(() => (isNew ? "" : slugify(form.slug || form.name)), [isNew, form.slug, form.name]);
+  const qrSlug = useMemo(
+    () => (isNew ? "" : form.slug.trim() || slugifyProduct(form.name)),
+    [isNew, form.slug, form.name],
+  );
   useEffect(() => {
     let cancelled = false;
     if (isNew) {
@@ -391,6 +406,11 @@ export default function ProductEditorPage() {
   }, [isNew, qrSlug]);
   const [originalSourceData, setOriginalSourceData] = useState<Record<string, unknown>>({});
   const [originalSearchTerms, setOriginalSearchTerms] = useState<string[]>([]);
+  const [originalProductIdentity, setOriginalProductIdentity] = useState<{
+    id: string;
+    slug: string;
+    active: boolean;
+  } | null>(null);
   const [originalAttributes, setOriginalAttributes] = useState<Record<string, unknown>>({});
   const [externalImagesConfirmed, setExternalImagesConfirmed] = useState(false);
   const [copyingSupplierImages, setCopyingSupplierImages] = useState(false);
@@ -398,20 +418,12 @@ export default function ProductEditorPage() {
   const [retryAction, setRetryAction] = useState<"draft" | "published" | "current" | null>(null);
   const [preorder, setPreorder] = useState<PreorderDraft>(initialPreorder);
 
-  // Derived on every render so the panel can never show a total or a profit that has
-  // drifted from what is in the inputs. An empty cost stays empty (null), which keeps
-  // "we do not know" distinct from "it cost nothing".
-  const preorderSupplierCost = preorder.supplierCost.trim() === "" ? null : Number(preorder.supplierCost);
-  const preorderShippingCost = preorder.shippingCost.trim() === "" ? null : Number(preorder.shippingCost);
-  const preorderTotalCost =
-    preorderSupplierCost === null && preorderShippingCost === null
-      ? null
-      : (preorderSupplierCost ?? 0) + (preorderShippingCost ?? 0);
+  // Use the shared domain rules so an invalid cost cannot become a NaN or a
+  // misleading profit estimate. Explicit zero remains a known cost; blank and
+  // invalid inputs retain the repository's unknown-cost semantics.
+  const preorderTotalCost = totalSupplierCost(preorder.supplierCost, preorder.shippingCost);
   const preorderSellingPrice = form.price.trim() === "" ? null : Number(form.price);
-  const preorderProfit =
-    preorderTotalCost === null || preorderSellingPrice === null || !Number.isFinite(preorderSellingPrice)
-      ? null
-      : preorderSellingPrice - preorderTotalCost;
+  const preorderProfit = estimatedGrossProfit(preorderSellingPrice, preorderTotalCost);
 
   /**
    * Switching fulfilment mode changes what FUTURE orders capture. Existing orders are
@@ -438,6 +450,9 @@ export default function ProductEditorPage() {
   const [retryImageSelection, setRetryImageSelection] = useState(false);
   const [saveOutcomeUncertain, setSaveOutcomeUncertain] = useState(false);
   const savingRef = useRef(false);
+  // A new product keeps one browser-generated UUID for every retry. The SQL wrapper
+  // uses it as the existing products.id idempotency identity; edits always use route id.
+  const savedProductIdRef = useRef<string | null>(null);
   const uploadedPathsRef = useRef(new Set<string>());
   const photosRef = useRef<Photo[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -660,7 +675,10 @@ export default function ProductEditorPage() {
         setLoading(false);
         return;
       }
-      if (!isNew) setLoading(true);
+      if (!isNew) {
+        setLoading(true);
+        setOriginalProductIdentity(null);
+      }
       const db = getSupabaseBrowserClient();
       const { data: categoryData, error: categoryError } = await db
         .from("categories")
@@ -679,7 +697,7 @@ export default function ProductEditorPage() {
       if (privateSchemaCheckError) {
         setPrivateFieldsReady(false);
         setPrivateSchemaError(
-          `Apply ${PRIVATE_METADATA_MIGRATION} to this Supabase project before saving supplier reference details, local sourcing cost or original source records. ${safeError(privateSchemaCheckError)}`,
+          `Apply ${PRIVATE_METADATA_MIGRATION} and ${PRODUCT_SAVE_MIGRATION} to this Supabase project before saving supplier reference details, local sourcing cost or original source records. ${safeError(privateSchemaCheckError)}`,
         );
       } else {
         setPrivateFieldsReady(true);
@@ -687,6 +705,7 @@ export default function ProductEditorPage() {
       }
 
       if (isNew) {
+        setOriginalProductIdentity(null);
         const handoffRequested = new URLSearchParams(window.location.search).get("handoff") === "1";
         if (handoffRequested) {
           let rawDraft: string | null = null;
@@ -719,7 +738,7 @@ export default function ProductEditorPage() {
             setForm({
               ...initialForm,
               name: title,
-              slug: slugify(title),
+              slug: slugifyProduct(title),
               description: draft.product.description || "",
               brand: draft.product.brand || "",
               stock: "",
@@ -787,6 +806,7 @@ export default function ProductEditorPage() {
         setLoading(false);
         return;
       }
+      setOriginalProductIdentity({ id, slug: product.slug || "", active: product.active === true });
       const [detailsResult, imagesResult, variantsResult] = await Promise.all([
         db.from("nextvo_admin_product_details").select("*").eq("product_id", id).maybeSingle(),
         db.from("product_images").select("id,image_url,alt_text,sort_order").eq("product_id", id).order("sort_order"),
@@ -1308,6 +1328,11 @@ export default function ProductEditorPage() {
           // Reuse a stable path when a previous request stored the object but its response was lost.
           const { data: existing, error: verifyError } = await db.storage.from("product-images").download(path);
           if (verifyError || !existing) throw uploadError;
+          if (!(await uploadedImageMatches(file, existing))) {
+            throw new Error(
+              "An image already exists at this stable upload path, but it does not match the selected file. Remove the duplicate selection or choose a different image before retrying; no mismatched image was saved.",
+            );
+          }
         } else {
           throw uploadError;
         }
@@ -1543,9 +1568,15 @@ export default function ProductEditorPage() {
       setError("Wait for supplier images to finish copying into NEXTVO Storage before saving.");
       return;
     }
+    if (!isNew && originalProductIdentity?.id !== id) {
+      setError(
+        "Wait for this product to finish loading before saving. Your current form has not been sent to another product.",
+      );
+      return;
+    }
     if (!privateFieldsReady) {
       setError(
-        `Apply ${PRIVATE_METADATA_MIGRATION} to this Supabase project before saving; this editor requires its private source metadata fields and updated save function.`,
+        `Apply ${PRIVATE_METADATA_MIGRATION} and ${PRODUCT_SAVE_MIGRATION} to this Supabase project before saving; this editor requires the private metadata and transactional save functions.`,
       );
       return;
     }
@@ -1613,9 +1644,25 @@ export default function ProductEditorPage() {
       }
     }
     const chosenStatus = resolveProductStatus(action, form.status, isNew);
-    const slug = slugify(form.slug || form.name);
-    if (!slug) {
-      setError("Enter a product name or URL slug that produces a valid slug.");
+    const publishedSlugLocked = !isNew && originalProductIdentity?.id === id && originalProductIdentity.active === true;
+    const requestedSlug = publishedSlugLocked ? form.slug.trim() : slugifyProduct(form.slug || form.name);
+    if (publishedSlugLocked && requestedSlug !== originalProductIdentity.slug) {
+      setError(
+        "A published product keeps its existing URL slug. Restore the original slug before saving; no public URL was changed.",
+      );
+      return;
+    }
+    const slug = publishedSlugLocked ? originalProductIdentity.slug : requestedSlug;
+    const slugError = publishedSlugLocked ? null : getProductSlugError(requestedSlug);
+    if (slugError) {
+      setError(slugError);
+      return;
+    }
+    let preorderConfig: ReturnType<typeof buildPreorderConfig>;
+    try {
+      preorderConfig = buildPreorderConfig(preorder);
+    } catch (caught) {
+      setError(safeError(caught));
       return;
     }
     if (externalImageCount > 0 && !externalImagesConfirmed) {
@@ -1677,27 +1724,44 @@ export default function ProductEditorPage() {
     savingRef.current = true;
     setSaving(true);
     let phase: "before-upload" | "uploading" | "ready-to-save" | "saving" | "save-response" = "before-upload";
+    let saveCommitted = false;
+    let databaseErrorKnown = false;
     const db = getSupabaseBrowserClient();
     try {
+      let productId = id;
+      if (isNew) {
+        if (!savedProductIdRef.current) {
+          if (typeof globalThis.crypto?.randomUUID !== "function") {
+            throw new Error("This browser cannot create a stable product ID. Use a current browser and retry.");
+          }
+          savedProductIdRef.current = globalThis.crypto.randomUUID();
+        }
+        productId = savedProductIdRef.current;
+      }
       const { data: duplicate, error: slugCheckError } = await db
         .from("products")
         .select("id,name")
         .eq("slug", slug)
-        .neq("id", isNew ? "00000000-0000-0000-0000-000000000000" : id)
+        .neq("id", productId)
         .maybeSingle();
       if (slugCheckError)
         throw new Error(`Could not confirm slug uniqueness; no changes were saved. ${safeError(slugCheckError)}`);
       if (duplicate) {
-        setError(`That product URL slug is already used by “${duplicate.name}”. Choose another slug.`);
+        setError(
+          saveOutcomeUncertain && isNew
+            ? `A product with this slug already exists (“${duplicate.name}”). It may be the result of the previous attempt. Open that product from the Products page to continue; no new product was created.`
+            : `That product URL slug is already used by “${duplicate.name}”. Choose another slug.`,
+        );
         return;
       }
 
       phase = "uploading";
       const uploaded = await uploadFiles();
+      const uploadedPhotos = uploaded.photos.map((photo) => normalizeProductImageForSave(photo));
       phase = "ready-to-save";
       setUploadProgress({ complete: 0, total: 0, current: "" });
       const product = {
-        ...(isNew ? {} : { id }),
+        id: productId,
         slug,
         name: form.name.trim(),
         description: form.description.trim(),
@@ -1708,7 +1772,11 @@ export default function ProductEditorPage() {
         category_id: form.category_id,
         subcategory_id: form.subcategory_id || null,
         image_url:
-          uploaded.photos[0]?.cardUploadedUrl || uploaded.photos[0]?.cardUrl || uploaded.photos[0]?.url || null,
+          uploadedPhotos[0]?.cardUploadedUrl ||
+          uploadedPhotos[0]?.cardUrl ||
+          uploadedPhotos[0]?.uploadedUrl ||
+          uploadedPhotos[0]?.url ||
+          null,
         stock_quantity: stock,
         featured: form.featured,
         is_new_arrival: form.new_arrival,
@@ -1726,7 +1794,7 @@ export default function ProductEditorPage() {
         supplier_currency: supplierCost.supplierCurrency || "NGN",
         local_sourcing_cost_ngn: localCost,
         source_data: originalSourceData,
-        source_image_urls: uploaded.photos.flatMap((photo) => {
+        source_image_urls: uploadedPhotos.flatMap((photo) => {
           const sourceUrl = photo.sourceUrl && photo.sourceUrl !== photo.url ? photo.sourceUrl : undefined;
           const cardImageUrl = photo.cardUrl && photo.cardUrl !== photo.url ? photo.cardUrl : undefined;
           const backgroundOptions = (photo.backgroundOptions || []).map((background) => {
@@ -1740,7 +1808,7 @@ export default function ProductEditorPage() {
           return sourceUrl || cardImageUrl || backgroundOptions.length
             ? [
                 {
-                  image_url: photo.url,
+                  image_url: photo.uploadedUrl || photo.url,
                   ...(sourceUrl ? { source_url: sourceUrl } : {}),
                   ...(cardImageUrl ? { card_image_url: cardImageUrl } : {}),
                   ...(backgroundOptions.length ? { background_options: backgroundOptions } : {}),
@@ -1752,9 +1820,14 @@ export default function ProductEditorPage() {
             : [];
         }),
         status: chosenStatus,
+        ...(isNew ? { create_if_missing: true } : {}),
       };
-      const imageRows = uploaded.photos.flatMap((photo, index) => {
-        const originalRow = { image_url: photo.url, alt_text: photo.alt || form.name, sort_order: index * 2 };
+      const imageRows = uploadedPhotos.flatMap((photo, index) => {
+        const originalRow = {
+          image_url: photo.uploadedUrl || photo.url,
+          alt_text: photo.alt || form.name,
+          sort_order: index * 2,
+        };
         const cardUrl = photo.cardUploadedUrl || photo.cardUrl;
         return cardUrl && cardUrl !== photo.url
           ? [originalRow, { image_url: cardUrl, alt_text: photo.alt || form.name, sort_order: index * 2 + 1 }]
@@ -1781,61 +1854,24 @@ export default function ProductEditorPage() {
           };
         });
 
-      // Pre-order inputs are checked before any network call, so a bad window or a
-      // negative cost fails while nothing has been written yet.
-      if (preorder.isPreorder) {
-        const minDays = Number(preorder.minDays);
-        const maxDays = Number(preorder.maxDays);
-        if (!Number.isInteger(minDays) || minDays < 0)
-          throw new Error("Pre-order minimum delivery days must be a whole number of zero or more.");
-        if (!Number.isInteger(maxDays) || maxDays < minDays)
-          throw new Error(
-            "Pre-order maximum delivery days must be a whole number greater than or equal to the minimum.",
-          );
-        if (preorder.message.trim().length > 1000)
-          throw new Error("The pre-order message must be 1000 characters or fewer.");
-        for (const [label, raw] of [
-          ["Supplier product cost", preorder.supplierCost],
-          ["Supplier shipping cost", preorder.shippingCost],
-        ] as const) {
-          if (raw.trim() === "") continue;
-          const value = Number(raw);
-          if (!Number.isFinite(value) || value < 0) throw new Error(`${label} cannot be negative.`);
-        }
-      }
-
       phase = "saving";
-      const { data: savedId, error: saveError } = await db.rpc("nextvo_admin_save_product", {
+      const { data: savedId, error: saveError } = await db.rpc("nextvo_admin_save_product_with_preorder", {
         p_product: product,
         p_private: privateData,
         p_images: imageRows,
         p_variants: variants,
+        p_preorder: preorderConfig,
       });
       phase = "save-response";
       if (saveError) {
-        if (saveError.code === "23505")
-          throw new Error("That product URL slug is already in use. Choose a unique slug.");
+        // A rejected database statement rolls back the whole combined RPC. Transport
+        // and HTTP failures are different: their commit outcome remains uncertain.
+        databaseErrorKnown = isProductSaveRollbackError(saveError);
         throw saveError;
       }
       if (!savedId) throw new Error("The database did not return a saved product ID.");
-
-      // The pre-order configuration is written through its own guarded function, after
-      // the product exists. Profit is deliberately not sent: the database derives it.
-      const preorderConfig = {
-        fulfilment_type: preorder.isPreorder ? "pre_order" : "in_stock",
-        preorder_enabled: preorder.isPreorder && preorder.accepting,
-        preorder_delivery_min_days: Number(preorder.minDays),
-        preorder_delivery_max_days: Number(preorder.maxDays),
-        preorder_message: preorder.message.trim(),
-        preorder_supplier_cost_ngn: preorder.supplierCost.trim() === "" ? null : Number(preorder.supplierCost),
-        preorder_supplier_shipping_cost_ngn: preorder.shippingCost.trim() === "" ? null : Number(preorder.shippingCost),
-      };
-      const { error: preorderError } = await db.rpc("nextvo_admin_save_product_preorder", {
-        p_product_id: savedId,
-        p_config: preorderConfig,
-      });
-      if (preorderError)
-        throw new Error(`The product saved, but its pre-order settings did not: ${preorderError.message}`);
+      saveCommitted = true;
+      savedProductIdRef.current = savedId;
       let historyWarning = "";
       const importHistoryId =
         typeof originalSourceData.import_history_id === "string" ? originalSourceData.import_history_id : null;
@@ -1857,7 +1893,7 @@ export default function ProductEditorPage() {
           if (background.url.startsWith("blob:")) URL.revokeObjectURL(background.url);
         }
       }
-      const savedPhotos = uploaded.photos.map((photo) => ({
+      const savedPhotos = uploadedPhotos.map((photo) => ({
         ...photo,
         url: photo.uploadedUrl || photo.url,
         cardUrl: photo.cardUploadedUrl || photo.cardUrl,
@@ -1894,6 +1930,7 @@ export default function ProductEditorPage() {
             : `Product changes saved. Current status: ${chosenStatus}.`) + historyWarning,
       );
       setForm((current) => ({ ...current, status: chosenStatus }));
+      setOriginalProductIdentity({ id: savedId, slug, active: chosenStatus === "published" });
       setOriginalSearchTerms(product.search_terms);
       if (isNew) {
         router.replace(`/products/${savedId}`);
@@ -1902,64 +1939,33 @@ export default function ProductEditorPage() {
       }
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (caught) {
-      if (phase === "ready-to-save" && !saveOutcomeUncertain) {
-        const uploadedPaths = [...uploadedPathsRef.current];
-        if (uploadedPaths.length) {
-          const { error: cleanupError } = await db.storage.from("product-images").remove(uploadedPaths);
-          if (cleanupError) {
-            setError(
-              `Save failed; temporary image cleanup needs attention. ${describeImageUploadError(cleanupError)} ${safeError(caught)}`,
-            );
-          } else {
-            uploadedPathsRef.current.clear();
-            setPhotos((current) =>
-              current.map((photo) => {
-                const originalRemoved = uploadedPaths.includes(photo.uploadPath || "");
-                const cardRemoved = uploadedPaths.includes(photo.cardUploadPath || "");
-                const backgroundOptions = (photo.backgroundOptions || []).map((background) => {
-                  const backgroundOriginalRemoved = uploadedPaths.includes(background.uploadPath || "");
-                  const backgroundCardRemoved = uploadedPaths.includes(background.cardUploadPath || "");
-                  return {
-                    ...background,
-                    ...(backgroundOriginalRemoved ? { uploadPath: undefined, uploadedUrl: undefined } : {}),
-                    ...(backgroundCardRemoved ? { cardUploadPath: undefined, cardUploadedUrl: undefined } : {}),
-                  };
-                });
-                const backgroundRemoved = backgroundOptions.some(
-                  (background, index) =>
-                    uploadedPaths.includes(photo.backgroundOptions?.[index]?.uploadPath || "") ||
-                    uploadedPaths.includes(photo.backgroundOptions?.[index]?.cardUploadPath || ""),
-                );
-                return originalRemoved || cardRemoved || backgroundRemoved
-                  ? {
-                      ...photo,
-                      ...(originalRemoved ? { uploadPath: undefined, uploadedUrl: undefined } : {}),
-                      ...(cardRemoved
-                        ? { cardUploadPath: undefined, cardUploadedUrl: undefined, cardBackgroundId: undefined }
-                        : {}),
-                      backgroundOptions,
-                      uploadStatus: undefined,
-                      uploadError: undefined,
-                    }
-                  : photo;
-              }),
-            );
-            setError(
-              `Save failed; no catalogue change was confirmed. Temporary uploads were removed, and the selected images and product details are still in the form. ${safeError(caught)}`,
-            );
-          }
-        } else {
-          setError(
-            `Save failed; no catalogue change was confirmed. Your product details and selected images are still in the form. ${safeError(caught)}`,
-          );
-        }
-      } else if (phase === "saving" || phase === "save-response" || saveOutcomeUncertain) {
+      logProductSaveError(caught);
+      const errorMessage = getProductSaveError(caught);
+      if (saveCommitted) {
+        // The product/pre-order transaction has committed. A later best-effort import
+        // history update must not be reported as a failed product save.
+        setSaveOutcomeUncertain(false);
+        setError(
+          `The product was saved, but a follow-up step needs attention: ${errorMessage} Your product ID and form are retained.`,
+        );
+      } else if (databaseErrorKnown) {
+        // The combined RPC has no exception handler, so a rejected statement rolls
+        // back both inner calls. Keep the ID, form and uploaded paths for a safe retry.
+        setSaveOutcomeUncertain(false);
+        setError(
+          `Save failed; the database rolled back the product and pre-order changes. Your form and uploaded images are retained. ${errorMessage}`,
+        );
+      } else if (saveOutcomeUncertain || phase === "saving" || phase === "save-response") {
+        // A lost response does not prove rollback. Do not remove images or claim a
+        // duplicate was created; the retained ID makes the next attempt safe.
         setSaveOutcomeUncertain(true);
         setError(
-          `The database outcome is unconfirmed. Your form and uploaded images were kept; check the product record before retrying, and do not remove pending images until you have confirmed the result. ${safeError(caught)}`,
+          `The database outcome is unconfirmed. Your form and uploaded images were kept; check the product record before retrying. ${errorMessage}`,
         );
       } else {
-        setError(`Save failed. Your product details and selected images are still in the form. ${safeError(caught)}`);
+        // Upload and validation failures also retain the selected files and paths.
+        // Removing them here could destroy a successfully uploaded original.
+        setError(`Save failed. Your product details and selected images are still in the form. ${errorMessage}`);
       }
     } finally {
       savingRef.current = false;
@@ -2018,7 +2024,7 @@ export default function ProductEditorPage() {
       {!privateFieldsReady && (
         <div className="notice warn" role="status" style={{ marginBottom: 15 }}>
           {privateSchemaError ||
-            `Apply ${PRIVATE_METADATA_MIGRATION} to this Supabase project before product saves are enabled.`}
+            `Apply ${PRIVATE_METADATA_MIGRATION} and ${PRODUCT_SAVE_MIGRATION} to this Supabase project before product saves are enabled.`}
         </div>
       )}
       {processingImages && (
@@ -2045,7 +2051,8 @@ export default function ProductEditorPage() {
                     value={form.name}
                     onChange={(event) => {
                       change("name", event.target.value);
-                      if (!form.slug || form.slug === slugify(form.name)) change("slug", slugify(event.target.value));
+                      if (isNew && (!form.slug || form.slug === slugifyProduct(form.name)))
+                        change("slug", slugifyProduct(event.target.value));
                     }}
                     placeholder="Name customers will see"
                   />
@@ -2056,12 +2063,17 @@ export default function ProductEditorPage() {
                     id="product-slug"
                     className="input"
                     value={form.slug}
-                    onChange={(event) => change("slug", slugify(event.target.value))}
+                    onChange={(event) => change("slug", slugifyProduct(event.target.value))}
+                    readOnly={!isNew && originalProductIdentity?.active === true}
                     placeholder="generated-from-product-name"
                   />
                   <span className="field-note">
-                    Share link path: /products/{slugify(form.slug || form.name) || "product-name"}. Slugs must be
-                    unique. Previously shared slugs are not redirected by this Admin app.
+                    Share link path: /products/{form.slug.trim() || slugifyProduct(form.name) || "product-name"}. Slugs
+                    must be unique and at most 120 characters. Previously shared slugs are not redirected by this Admin
+                    app.
+                    {!isNew && originalProductIdentity?.active === true
+                      ? " This published product's URL slug is locked to prevent a silent public URL change."
+                      : ""}
                   </span>
                 </div>
                 <div className="field full">
@@ -2775,7 +2787,7 @@ export default function ProductEditorPage() {
                   {uploadProgress.current ? `: ${uploadProgress.current}` : ""}…
                 </div>
               )}
-              {!saving && retryAction && saveOutcomeUncertain && (
+              {!saving && retryAction && (
                 <button
                   className="button ghost"
                   type="button"
@@ -3643,9 +3655,11 @@ export default function ProductEditorPage() {
                       <span className="field-note">
                         {preorderSellingPrice === null
                           ? "Enter a selling price above to see the estimate."
-                          : preorderTotalCost === null
-                            ? "Enter at least one supplier cost to see the estimate."
-                            : `Selling price ${preorderSellingPrice.toFixed(2)} − total supplier cost ${preorderTotalCost.toFixed(2)} = ${preorderProfit?.toFixed(2)}. ESTIMATED gross profit: it excludes every other business expense (fees, packaging, local delivery, returns) and is never treated as confirmed net profit.`}
+                          : !Number.isFinite(preorderSellingPrice) || preorderSellingPrice < 0
+                            ? "Enter a valid non-negative selling price to see the estimate."
+                            : preorderTotalCost === null
+                              ? "Enter at least one valid supplier cost to see the estimate."
+                              : `Selling price ${preorderSellingPrice.toFixed(2)} − total supplier cost ${preorderTotalCost.toFixed(2)} = ${preorderProfit?.toFixed(2)}. ESTIMATED gross profit: it excludes every other business expense (fees, packaging, local delivery, returns) and is never treated as confirmed net profit.`}
                       </span>
                     </div>
 
@@ -3679,7 +3693,7 @@ export default function ProductEditorPage() {
                   <Link2 size={15} />
                   <span>
                     {STOREFRONT_URL
-                      ? `${STOREFRONT_URL}/products/${slugify(form.slug || form.name) || "product-name"}`
+                      ? `${STOREFRONT_URL}/products/${form.slug.trim() || slugifyProduct(form.name) || "product-name"}`
                       : "Set NEXT_PUBLIC_STOREFRONT_URL to generate public links."}
                   </span>
                 </div>

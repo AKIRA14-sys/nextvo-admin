@@ -39,6 +39,8 @@ export type SubcategoryRow = {
   display_order: number;
 };
 
+export type FulfilmentType = "in_stock" | "pre_order";
+
 export type ProductRow = {
   id: string;
   category_id: string;
@@ -55,6 +57,12 @@ export type ProductRow = {
   featured: boolean;
   is_new_arrival: boolean;
   active: boolean;
+  fulfilment_type: FulfilmentType;
+  is_preorder: boolean;
+  preorder_enabled: boolean;
+  preorder_delivery_min_days: number;
+  preorder_delivery_max_days: number;
+  preorder_message: string;
   attributes: Record<string, unknown>;
   search_terms: string[];
   created_at: string;
@@ -152,11 +160,28 @@ export type AdminProductDetailsRow = {
   supplier_price: number | null;
   supplier_currency: string;
   local_sourcing_cost_ngn: number | null;
+  preorder_supplier_cost_ngn: number | null;
+  preorder_supplier_shipping_cost_ngn: number | null;
+  preorder_total_supplier_cost_ngn: number;
   source_data: Record<string, unknown>;
   source_image_urls: Json[];
   status: PublicationStatus;
   updated_by: string | null;
   updated_at: string;
+};
+
+export type ProductAuditRow = {
+  id: number;
+  product_id: string;
+  changed_by: string | null;
+  price_before: number | null;
+  price_after: number | null;
+  compare_before: number | null;
+  compare_after: number | null;
+  status_before: string | null;
+  status_after: string | null;
+  source: string;
+  changed_at: string;
 };
 
 export type ImportHistoryRow = {

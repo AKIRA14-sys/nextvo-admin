@@ -18,7 +18,7 @@ create table if not exists public.products (
   id uuid primary key default gen_random_uuid(),
   category_id uuid,
   subcategory_id uuid,
-  slug text not null default '',
+  slug text not null unique default '',
   name text not null default '',
   description text not null default '',
   brand text,
