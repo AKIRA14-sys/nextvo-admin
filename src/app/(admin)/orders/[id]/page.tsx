@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import QRCode from "qrcode";
 import { useToast } from "@/components/Toast";
+import PreorderLocalFeePanel from "@/components/PreorderLocalFeePanel";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { STOREFRONT_URL, SUPABASE_CONFIGURED } from "@/lib/supabase/config";
 import { formatMoney, safeError, titleCase } from "@/lib/format";
@@ -341,6 +342,8 @@ export default function OrderDetailPage() {
             </div>
           </div>
         )}
+
+        <PreorderLocalFeePanel orderId={order.id} onOrderChanged={load} hideOnUnavailable />
 
         {order.request_test_video && customerWhatsApp && (
           <section className="card" style={{ marginBottom: 16 }}>

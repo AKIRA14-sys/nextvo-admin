@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, ArrowLeft, Check, RefreshCw, Save, Truck } from "lucide-react";
+import PreorderLocalFeePanel from "@/components/PreorderLocalFeePanel";
 
 /**
  * One pre-order order, in full.
@@ -309,6 +310,8 @@ export default function PreorderOrderDetailPage() {
           <AlertTriangle size={17} /> {error}
         </div>
       )}
+
+      <PreorderLocalFeePanel orderId={orderId} onOrderChanged={load} />
 
       <div
         style={{
