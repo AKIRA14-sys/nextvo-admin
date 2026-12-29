@@ -3,10 +3,10 @@
 ## Delivery status
 
 This is the Admin-side implementation only. The proposed Storefront migrations 017–019
-are not present in this repository, and no Storefront repository was accessed. No SQL
-harness, migration, deployment, live Paystack transaction, or live Storefront
-verification was run. The five database objects below are integration targets, not
-objects created by this change.
+are not present in this repository, and no Storefront repository was accessed. No local
+SQL harness, migration, production deployment, live Paystack transaction, or live
+Storefront verification was performed in this workspace. The five database objects below
+are integration targets, not objects created by this change.
 
 ## Admin interface and server integration
 
@@ -83,8 +83,12 @@ contract is unavailable; raw rows are never returned to the browser.
 
 - `node --import tsx --test tests/preorder-local-fee.test.ts` — **19/19 passed**.
 - `node --import tsx --test tests/*.test.ts` — **1,063 tests passed, 0 failed, 38 suites**.
-  This is the non-SQL suite; `npm test` was deliberately **not run** because it includes
-  the prohibited SQL harness.
+  This is the non-SQL suite; `npm test` was deliberately **not run locally** because it
+  includes the SQL harness.
+- GitHub CI note: the existing `.github/workflows/ci.yml` invokes `npm test` (including
+  `tests/sql`) on GitHub-hosted PR runners. Both CI jobs and the Vercel checks passed.
+  Those CI results are reported separately; they are not a local SQL run or live
+  Storefront verification.
 - `npm run typecheck` — passed.
 - `npm run lint` — **0 errors**, one pre-existing warning at
   `tests/ai-gateway.test.ts:13:52` for unused `ProviderResult`.
