@@ -1,5 +1,6 @@
 import ipaddr from "ipaddr.js";
 import { dedupeImages } from "./image-hygiene";
+import type { FulfilmentType } from "../types/database";
 
 export const PRODUCT_HANDOFF_SCHEMA = "com.nextvo.product-draft.v1";
 export const PRODUCT_HANDOFF_TTL_MS = 10 * 60 * 1000;
@@ -36,12 +37,15 @@ export type HandoffSource = {
  * the editor, and this only pre-fills the panel.
  */
 export type HandoffPreorder = {
-  is_preorder: boolean;
-  min_days: number | null;
-  max_days: number | null;
-  message: string | null;
-  supplier_cost: number | null;
-  shipping_cost: number | null;
+  fulfilmentType: FulfilmentType;
+  accepting: boolean;
+  // Invalid primitive values are retained for editor validation instead of being
+  // silently changed to null (blank/unknown) or rounded into a different estimate.
+  deliveryMinDays: number | string | null;
+  deliveryMaxDays: number | string | null;
+  preorderMessage: string | null;
+  supplierCostNgn: number | string | null;
+  supplierShippingCostNgn: number | string | null;
 };
 export type HandoffProduct = {
   title: string | null;
@@ -68,6 +72,10 @@ export type ProductHandoff = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function isNonFiniteNumericLiteral(value: string): boolean {
+  return /^[+-]?(?:infinity|nan)$/i.test(value.trim());
 }
 
 function cleanString(value: unknown, max = 2000): string | null {
@@ -240,32 +248,122 @@ function source(value: unknown): HandoffSource | null {
   };
 }
 
-/** Reads an optional pre-order block, tolerating anything malformed by ignoring it. */
+/**
+ * Reads an optional pre-order block and returns the canonical camelCase shape.
+ * Legacy snake_case drafts remain readable during the short handoff transition.
+ * Invalid primitive active values stay visible for editor validation; malformed
+ * structured/non-finite values reject the handoff instead of becoming blank data.
+ */
 function preorder(value: unknown): HandoffPreorder | null {
   if (!isRecord(value)) return null;
-  const readCount = (raw: unknown): number | null => {
-    const numeric = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : raw;
-    if (typeof numeric !== "number" || !Number.isFinite(numeric)) return null;
-    const rounded = Math.round(numeric);
-    return rounded >= 0 && rounded <= 365 ? rounded : null;
+  let malformedActiveValue = false;
+  const first = (canonical: string, legacy: string): unknown =>
+    value[canonical] !== undefined ? value[canonical] : value[legacy];
+  const fulfilmentType: FulfilmentType =
+    value.fulfilmentType !== undefined
+      ? value.fulfilmentType === "pre_order"
+        ? "pre_order"
+        : "in_stock"
+      : value.is_preorder === true
+        ? "pre_order"
+        : "in_stock";
+  const preserveInvalid = fulfilmentType === "pre_order";
+  const readCount = (raw: unknown): number | string | null => {
+    if (raw === null || raw === undefined || raw === "") return null;
+    if (typeof raw !== "string" && typeof raw !== "number") {
+      if (preserveInvalid) malformedActiveValue = true;
+      return null;
+    }
+    if (typeof raw === "number" && !Number.isFinite(raw)) {
+      if (preserveInvalid) malformedActiveValue = true;
+      return null;
+    }
+    if (typeof raw === "string" && isNonFiniteNumericLiteral(raw)) {
+      if (preserveInvalid) malformedActiveValue = true;
+      return null;
+    }
+    if (preserveInvalid) {
+      // Keep the original primitive, including its decimal text, for exact save
+      // validation. Never round it or turn it into a blank/default here.
+      return raw;
+    }
+    const numeric = typeof raw === "string" ? Number(raw) : raw;
+    if (typeof numeric === "number" && Number.isSafeInteger(numeric) && numeric >= 1) return numeric;
+    return null;
   };
-  const readMoney = (raw: unknown): number | null => {
-    const numeric = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : raw;
-    if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0) return null;
-    return Math.round(numeric * 100) / 100;
+  const readMoney = (raw: unknown): number | string | null => {
+    if (raw === null || raw === undefined || raw === "") return null;
+    if (typeof raw !== "string" && typeof raw !== "number") {
+      if (preserveInvalid) malformedActiveValue = true;
+      return null;
+    }
+    if (typeof raw === "number" && !Number.isFinite(raw)) {
+      if (preserveInvalid) malformedActiveValue = true;
+      return null;
+    }
+    if (typeof raw === "string" && isNonFiniteNumericLiteral(raw)) {
+      if (preserveInvalid) malformedActiveValue = true;
+      return null;
+    }
+    if (preserveInvalid) {
+      // In particular, do not round 125.555 or a long decimal string while parsing.
+      return raw;
+    }
+    const numeric = typeof raw === "string" ? Number(raw) : raw;
+    if (typeof numeric === "number" && numeric >= 0) {
+      // Dormant valid values retain the legacy numeric representation; active
+      // values took the exact-text path above.
+      return numeric;
+    }
+    return null;
   };
-  return {
-    is_preorder: value.is_preorder === true,
-    min_days: readCount(value.min_days),
-    max_days: readCount(value.max_days),
-    message: optionalString(value, "message", 1000),
-    supplier_cost: readMoney(value.supplier_cost),
-    shipping_cost: readMoney(value.shipping_cost),
+  const readMessage = (raw: unknown): string | null => {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw !== "string") {
+      if (preserveInvalid) malformedActiveValue = true;
+      return null;
+    }
+    return cleanString(raw, PRODUCT_HANDOFF_MAX_BYTES);
   };
+  const acceptingValue =
+    value.accepting !== undefined
+      ? value.accepting
+      : value.preorderEnabled !== undefined
+        ? value.preorderEnabled
+        : value.preorder_enabled;
+  const accepting =
+    typeof acceptingValue === "boolean"
+      ? acceptingValue
+      : acceptingValue === undefined
+        ? fulfilmentType === "pre_order"
+        : false;
+  const parsed: HandoffPreorder = {
+    fulfilmentType,
+    accepting: fulfilmentType === "pre_order" && accepting,
+    deliveryMinDays: readCount(first("deliveryMinDays", "min_days")),
+    deliveryMaxDays: readCount(first("deliveryMaxDays", "max_days")),
+    preorderMessage: readMessage(value.preorderMessage !== undefined ? value.preorderMessage : value.message),
+    supplierCostNgn: readMoney(first("supplierCostNgn", "supplier_cost")),
+    supplierShippingCostNgn: readMoney(first("supplierShippingCostNgn", "shipping_cost")),
+  };
+  // Structured/non-finite active values cannot be represented faithfully in the
+  // editor's string form. Reject the handoff rather than silently clearing them.
+  return malformedActiveValue ? null : parsed;
 }
 
 function product(value: unknown, sources: HandoffSource[]): HandoffProduct | null {
   if (!isRecord(value)) return null;
+  if (value.preorder !== undefined && value.preorder !== null && !isRecord(value.preorder)) return null;
+  if (
+    isRecord(value.preorder) &&
+    value.preorder.fulfilmentType !== undefined &&
+    value.preorder.fulfilmentType !== "in_stock" &&
+    value.preorder.fulfilmentType !== "pre_order"
+  ) {
+    return null;
+  }
+  const parsedPreorder = preorder(value.preorder);
+  if (value.preorder !== undefined && value.preorder !== null && parsedPreorder === null) return null;
   const unionImages = Array.from(new Set(sources.flatMap((entry) => entry.images)));
   return {
     title: optionalString(value, "title", 300),
@@ -279,7 +377,7 @@ function product(value: unknown, sources: HandoffSource[]): HandoffProduct | nul
     features: stringList(value.features, 40, 300),
     specifications: stringMap(value.specifications),
     variations: variations(value.variations),
-    preorder: preorder(value.preorder),
+    preorder: parsedPreorder,
   };
 }
 

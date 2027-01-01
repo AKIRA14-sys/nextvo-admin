@@ -344,9 +344,83 @@ test("the configuration writer refuses a bad window, a negative cost and an over
         product,
         JSON.stringify({ fulfilment_type: "pre_order", preorder_delivery_min_days: -1 }),
       ]),
-    /zero or more/,
+    /at least 1/,
     "a negative delivery window is refused",
   );
+
+  await assert.rejects(
+    () =>
+      asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
+        product,
+        JSON.stringify({ fulfilment_type: "pre_order", preorder_delivery_min_days: 0 }),
+      ]),
+    /at least 1/,
+    "a zero minimum is refused for an active pre-order",
+  );
+
+  await assert.rejects(
+    () =>
+      asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
+        product,
+        JSON.stringify({ fulfilment_type: "pre_order", preorder_delivery_min_days: 1.5 }),
+      ]),
+    /invalid input syntax|integer/,
+    "a fractional minimum is refused rather than rounded",
+  );
+
+  for (const minDays of [null, ""]) {
+    await assert.rejects(
+      () =>
+        asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
+          product,
+          JSON.stringify({ fulfilment_type: "pre_order", preorder_delivery_min_days: minDays }),
+        ]),
+      /at least 1/,
+      "an explicit null or blank active minimum is not treated as an omitted key",
+    );
+  }
+
+  await assert.rejects(
+    () =>
+      asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
+        product,
+        JSON.stringify({ fulfilment_type: "pre_order", preorder_enabled: "yes" }),
+      ]),
+    /accepting switch must be true or false/,
+    "a malformed accepting value is rejected instead of coerced",
+  );
+
+  await assert.rejects(
+    () =>
+      asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
+        product,
+        JSON.stringify({ fulfilment_type: "pre_order", preorder_supplier_cost_ngn: 1.234 }),
+      ]),
+    /at most two decimal places/,
+    "numeric(12,2) cannot silently round a supplied cost",
+  );
+
+  await assert.rejects(
+    () =>
+      asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
+        product,
+        JSON.stringify({ fulfilment_type: "pre_order", preorder_supplier_cost_ngn: "1.2300000000000001" }),
+      ]),
+    /at most two decimal places/,
+    "a long decimal is rejected before numeric(12,2) can round it",
+  );
+
+  for (const cost of ["NaN", "Infinity", "-Infinity"]) {
+    await assert.rejects(
+      () =>
+        asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
+          product,
+          JSON.stringify({ fulfilment_type: "pre_order", preorder_supplier_cost_ngn: cost }),
+        ]),
+      /finite NGN amount/,
+      "a non-finite cost is refused",
+    );
+  }
 
   await assert.rejects(
     () =>
@@ -447,7 +521,7 @@ test("a caller that flips one switch cannot reset the fields it did not mention"
   // Now flip ONLY the accepting switch, exactly as the management list does.
   await asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
     product,
-    JSON.stringify({ fulfilment_type: "pre_order", preorder_enabled: false }),
+    JSON.stringify({ preorder_enabled: false }),
   ]);
 
   const [row] = await h.raw<{
@@ -472,6 +546,42 @@ test("a caller that flips one switch cannot reset the fields it did not mention"
     [product],
   );
   assert.equal(Number(costs.total), 11738, "and so were the supplier costs");
+});
+
+test("switching an in-stock row into pre-order starts paused instead of inheriting stale activation", async () => {
+  const product = await seedProduct("in_stock", { withCosts: false });
+  await h.raw(
+    `update public.products set preorder_enabled = true, preorder_delivery_min_days = 7,
+       preorder_delivery_max_days = 21, preorder_message = 'Saved overseas copy' where id = $1`,
+    [product],
+  );
+  // The accepting guard forces the stale in-stock flag off on this write.
+  const [before] = await h.raw<{ preorder_enabled: boolean }>(
+    `select preorder_enabled from public.products where id = $1`,
+    [product],
+  );
+  assert.equal(before.preorder_enabled, false);
+
+  await asAdmin(`select public.nextvo_admin_save_product_preorder($1, $2)`, [
+    product,
+    JSON.stringify({ fulfilment_type: "pre_order" }),
+  ]);
+  const [after] = await h.raw<{
+    fulfilment_type: string;
+    preorder_enabled: boolean;
+    preorder_delivery_min_days: number;
+    preorder_delivery_max_days: number;
+    preorder_message: string;
+  }>(
+    `select fulfilment_type, preorder_enabled, preorder_delivery_min_days, preorder_delivery_max_days, preorder_message
+     from public.products where id = $1`,
+    [product],
+  );
+  assert.equal(after.fulfilment_type, "pre_order");
+  assert.equal(after.preorder_enabled, false, "mode alone does not activate a stale switch");
+  assert.equal(after.preorder_delivery_min_days, 7, "the saved window is preserved");
+  assert.equal(after.preorder_delivery_max_days, 21);
+  assert.equal(after.preorder_message, "Saved overseas copy");
 });
 
 // -------------------------------------------------------------------------------------

@@ -11,6 +11,8 @@ import { dedupeImages, describeImageCleanup, preferProductShots } from "@/lib/im
 import { safeError, slugify } from "@/lib/format";
 import { mergeImportHistory, type ImportHistoryItem } from "@/lib/import-history";
 import { createProductHandoff, PRODUCT_HANDOFF_SESSION_KEY, safeHandoffPayloadBytes } from "@/lib/product-handoff";
+import { buildPreorderRpcConfig } from "@/lib/product-save";
+import { DEFAULT_PREORDER_MESSAGE, PREORDER_MAX_DAYS_DEFAULT, PREORDER_MIN_DAYS_DEFAULT } from "@/lib/preorder";
 
 type Imported = {
   title: string;
@@ -65,9 +67,10 @@ export default function ImportPage() {
   // written, and no supplier-sourced number is ever used for a cost here.
   const [preorder, setPreorder] = useState({
     isPreorder: false,
-    minDays: "14",
-    maxDays: "25",
-    message: "This product ships from overseas. Please allow 14-25 days for delivery.",
+    accepting: true,
+    minDays: String(PREORDER_MIN_DAYS_DEFAULT),
+    maxDays: String(PREORDER_MAX_DAYS_DEFAULT),
+    message: DEFAULT_PREORDER_MESSAGE,
     supplierCost: "",
     shippingCost: "",
   });
@@ -306,6 +309,14 @@ export default function ImportPage() {
       );
       return;
     }
+    if (preorder.isPreorder) {
+      try {
+        buildPreorderRpcConfig(preorder);
+      } catch (caught) {
+        setError(`Review the pre-order configuration before continuing: ${safeError(caught)}`);
+        return;
+      }
+    }
     const storageImages = selectedImages.map((sourceUrl) => storedImageUrls[sourceUrl]);
     const source = {
       url: item.source_url,
@@ -340,12 +351,13 @@ export default function ImportPage() {
       specifications: item.attributes || {},
       variations: source.variations,
       preorder: {
-        is_preorder: preorder.isPreorder,
-        min_days: preorder.minDays.trim() === "" ? null : Number(preorder.minDays),
-        max_days: preorder.maxDays.trim() === "" ? null : Number(preorder.maxDays),
-        message: preorder.message.trim() || null,
-        supplier_cost: preorder.supplierCost.trim() === "" ? null : Number(preorder.supplierCost),
-        shipping_cost: preorder.shippingCost.trim() === "" ? null : Number(preorder.shippingCost),
+        fulfilmentType: preorder.isPreorder ? "pre_order" : "in_stock",
+        accepting: preorder.isPreorder && preorder.accepting,
+        deliveryMinDays: preorder.minDays.trim() === "" ? null : Number(preorder.minDays),
+        deliveryMaxDays: preorder.maxDays.trim() === "" ? null : Number(preorder.maxDays),
+        preorderMessage: preorder.message.trim() || null,
+        supplierCostNgn: preorder.supplierCost.trim() === "" ? null : Number(preorder.supplierCost),
+        supplierShippingCostNgn: preorder.shippingCost.trim() === "" ? null : Number(preorder.shippingCost),
       },
     });
     if (!draft) {
@@ -679,6 +691,16 @@ export default function ImportPage() {
                 </label>
                 {preorder.isPreorder && (
                   <div className="stack" style={{ paddingLeft: 4 }}>
+                    <label className="checkbox">
+                      <input
+                        type="checkbox"
+                        checked={preorder.accepting}
+                        onChange={(event) =>
+                          setPreorder((current) => ({ ...current, accepting: event.target.checked }))
+                        }
+                      />{" "}
+                      Currently accepting pre-orders
+                    </label>
                     <p className="field-note">
                       Pre-Order configuration. These values are carried to the product editor, which validates them
                       again before saving. Supplier costs are entered by you — never taken from the supplier page.
@@ -689,7 +711,7 @@ export default function ImportPage() {
                         <input
                           className="input"
                           type="number"
-                          min="0"
+                          min="1"
                           step="1"
                           value={preorder.minDays}
                           onChange={(event) => setPreorder((current) => ({ ...current, minDays: event.target.value }))}
@@ -701,7 +723,7 @@ export default function ImportPage() {
                         <input
                           className="input"
                           type="number"
-                          min="0"
+                          min="1"
                           step="1"
                           value={preorder.maxDays}
                           onChange={(event) => setPreorder((current) => ({ ...current, maxDays: event.target.value }))}
@@ -722,7 +744,7 @@ export default function ImportPage() {
                     </div>
                     <div className="form-grid">
                       <div className="field">
-                        <label>Supplier Product Cost (NGN)</label>
+                        <label>Private · Supplier Product Cost (NGN)</label>
                         <input
                           className="input"
                           type="number"
@@ -736,7 +758,7 @@ export default function ImportPage() {
                         />
                       </div>
                       <div className="field">
-                        <label>Supplier Shipping Cost (NGN)</label>
+                        <label>Private · Supplier Shipping Cost (NGN)</label>
                         <input
                           className="input"
                           type="number"
@@ -774,9 +796,10 @@ export default function ImportPage() {
                       </div>
                     </div>
                     <span className="field-note">
-                      Estimated gross profit = selling price − total supplier cost, and it is shown in the product
-                      editor once the NEXTVO selling price is entered there. It excludes other business expenses and is
-                      never treated as confirmed net profit.
+                      Private Admin only: supplier product and overseas supplier shipping costs are never included in
+                      public product JSON or Storefront responses. Overseas supplier shipping is separate from any local
+                      delivery fee already included in the displayed selling price. Estimated gross profit is calculated
+                      in the product editor and excludes other business expenses; it is never confirmed net profit.
                     </span>
                   </div>
                 )}

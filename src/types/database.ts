@@ -39,12 +39,24 @@ export type SubcategoryRow = {
   display_order: number;
 };
 
+export type ProblemSolvingSubcategoryRow = {
+  id: string;
+  slug: string;
+  name: string;
+  active: boolean;
+  display_order: number;
+  created_at: string;
+  updated_at: string;
+};
+
 export type FulfilmentType = "in_stock" | "pre_order";
 
 export type ProductRow = {
   id: string;
   category_id: string;
   subcategory_id: string | null;
+  is_problem_solving: boolean;
+  problem_solving_subcategory_id: string | null;
   slug: string;
   name: string;
   description: string | null;
@@ -75,6 +87,42 @@ export type ProductImageRow = {
   image_url: string;
   alt_text: string | null;
   sort_order: number;
+};
+
+export type ProductVideoRow = {
+  id: string;
+  product_id: string;
+  source_type: "url" | "upload";
+  video_url: string | null;
+  /** Admin-only private Storage path; never select this through the public view. */
+  storage_path: string | null;
+  poster_url: string | null;
+  thumbnail_url: string | null;
+  mime_type: "video/mp4" | "video/webm" | null;
+  size_bytes: number | null;
+  rights_confirmed: boolean;
+  status: "draft" | "pending" | "approved" | "rejected";
+  active: boolean;
+  is_primary: boolean;
+  sort_order: number;
+  created_by: string | null;
+  updated_by: string | null;
+  approved_by: string | null;
+  created_at: string;
+  updated_at: string;
+  approved_at: string | null;
+};
+
+export type PublicProductVideoRow = {
+  id: string;
+  product_id: string;
+  product_slug: string;
+  video_url: string | null;
+  poster_url: string | null;
+  thumbnail_url: string | null;
+  mime_type: "video/mp4" | "video/webm" | null;
+  is_primary: boolean;
+  playback_url: string;
 };
 
 export type ProductVariantRow = {

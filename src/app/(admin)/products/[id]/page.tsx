@@ -43,7 +43,12 @@ import {
   PRODUCT_CARD_IMAGE_SUFFIX,
 } from "@/lib/product-image-processing";
 import { uploadedImageMatches } from "@/lib/image-upload";
-import { estimatedGrossProfit, totalSupplierCost } from "@/lib/preorder";
+import {
+  estimatedGrossProfit,
+  PREORDER_MAX_DAYS_DEFAULT,
+  PREORDER_MIN_DAYS_DEFAULT,
+  totalSupplierCost,
+} from "@/lib/preorder";
 import { formatMoney, safeError } from "@/lib/format";
 import { buildProductQr, downloadQrDataUrl, printQrDataUrl, type ProductQr } from "@/lib/qr";
 import { normalizeFeatures, templateForSubcategory } from "@/lib/product-specifications";
@@ -78,7 +83,10 @@ import {
 } from "@/lib/product-handoff";
 import { draftResultMessage, type DraftFieldSummary, type DraftMode } from "@/lib/ai-product-draft";
 import {
-  buildPreorderConfig,
+  buildPreorderRpcConfig,
+  isValidPreorderWindow,
+  preorderNoticePreview,
+  type FulfilmentType,
   getProductSlugError,
   getProductSaveError,
   isProductSaveRollbackError,
@@ -87,10 +95,21 @@ import {
   slugifyProduct,
 } from "@/lib/product-save";
 import { ProductBackgroundEditor } from "@/components/ProductBackgroundEditor";
+import { ProductClassificationPanel } from "@/components/ProductClassificationPanel";
+import { ProductVideoPanel } from "@/components/ProductVideoPanel";
+import {
+  getProblemSolvingClassificationError,
+  initialProductClassification,
+  problemSolvingRpcFields,
+  type ProblemSolvingSubcategory,
+} from "@/lib/product-classification";
+import { removeAdminProductVideo } from "@/lib/product-video-client";
+import { buildProductVideoRpcConfig, type ProductVideoDraft } from "@/lib/product-video";
 
 const NEW = "new";
 const PRIVATE_METADATA_MIGRATION = "supabase/migrations/20261114125700_nextvo_private_product_source_metadata.sql";
 const PRODUCT_SAVE_MIGRATION = "supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql";
+const CLASSIFICATION_VIDEO_MIGRATION = "supabase/migrations/20261229120000_nextvo_problem_solving_product_video.sql";
 type Category = {
   id: string;
   slug: string;
@@ -147,6 +166,8 @@ type ProductForm = {
   status: string;
   featured: boolean;
   new_arrival: boolean;
+  is_problem_solving: boolean;
+  problem_solving_subcategory_id: string;
 };
 
 /**
@@ -163,14 +184,14 @@ type PreorderDraft = {
   message: string;
   supplierCost: string;
   shippingCost: string;
-  loadedMode: string;
+  loadedMode: FulfilmentType;
 };
 
 const initialPreorder: PreorderDraft = {
   isPreorder: false,
   accepting: false,
-  minDays: "14",
-  maxDays: "25",
+  minDays: String(PREORDER_MIN_DAYS_DEFAULT),
+  maxDays: String(PREORDER_MAX_DAYS_DEFAULT),
   message: "",
   supplierCost: "",
   shippingCost: "",
@@ -197,6 +218,7 @@ const initialForm: ProductForm = {
   status: "draft",
   featured: false,
   new_arrival: false,
+  ...initialProductClassification(),
 };
 
 function parseOptions(value: string) {
@@ -329,7 +351,12 @@ export default function ProductEditorPage() {
   const [privateFieldsReady, setPrivateFieldsReady] = useState(false);
   const [privateSchemaError, setPrivateSchemaError] = useState("");
   const [categories, setCategories] = useState<Category[]>([]);
+  const [problemSubcategories, setProblemSubcategories] = useState<ProblemSolvingSubcategory[]>([]);
+  const [classificationReady, setClassificationReady] = useState(false);
   const [photos, setPhotos] = useState<Photo[]>([]);
+  const [video, setVideo] = useState<ProductVideoDraft | null>(null);
+  const [savedVideo, setSavedVideo] = useState<ProductVideoDraft | null>(null);
+  const [videoDirty, setVideoDirty] = useState(false);
   /**
    * The two permanent QR codes (identity + payment). Built from the canonical URLs
    * only — deterministic, never per-buyer, never carrying an amount — and only once the
@@ -424,6 +451,11 @@ export default function ProductEditorPage() {
   const preorderTotalCost = totalSupplierCost(preorder.supplierCost, preorder.shippingCost);
   const preorderSellingPrice = form.price.trim() === "" ? null : Number(form.price);
   const preorderProfit = estimatedGrossProfit(preorderSellingPrice, preorderTotalCost);
+  const preorderNotice = preorderNoticePreview(preorder);
+  const preorderWindowError =
+    preorder.isPreorder && !isValidPreorderWindow(preorder.minDays, preorder.maxDays)
+      ? "Enter whole-number delivery estimates: minimum at least 1 and maximum greater than or equal to minimum."
+      : "";
 
   /**
    * Switching fulfilment mode changes what FUTURE orders capture. Existing orders are
@@ -442,8 +474,9 @@ export default function ProductEditorPage() {
     }
     setPreorder((current) => ({
       ...current,
+      // Keep the accepting choice independent. The in-stock RPC forces it off in
+      // the database, while toggling modes in this form does not erase that choice.
       isPreorder: next,
-      accepting: next ? current.accepting : false,
     }));
   }
   const [processingImages, setProcessingImages] = useState(false);
@@ -675,6 +708,10 @@ export default function ProductEditorPage() {
         setLoading(false);
         return;
       }
+      setClassificationReady(false);
+      setVideo(null);
+      setSavedVideo(null);
+      setVideoDirty(false);
       if (!isNew) {
         setLoading(true);
         setOriginalProductIdentity(null);
@@ -686,8 +723,32 @@ export default function ProductEditorPage() {
         .order("display_order");
       if (!live) return;
       if (categoryError) setError(`Could not read categories: ${safeError(categoryError)}`);
+      if (!isNew && (categoryError || !Array.isArray(categoryData))) {
+        if (!categoryError)
+          setError("Could not read categories; saving is disabled until the catalogue loads completely.");
+        setLoading(false);
+        return;
+      }
       const categoryRows = (categoryData || []) as Category[];
       if (!categoryError) setCategories(categoryRows);
+
+      // Problem-Solving Finds has its own relation and is never appended to the
+      // normal categories/subcategories query above.
+      const { data: problemData, error: problemError } = await db
+        .from("problem_solving_subcategories")
+        .select("id,slug,name,active,display_order")
+        .order("display_order");
+      if (!live) return;
+      if (problemError) {
+        setClassificationReady(false);
+        setError(
+          `Could not read Problem-Solving classifications; saving is disabled. Apply ${CLASSIFICATION_VIDEO_MIGRATION}. ${safeError(problemError)}`,
+        );
+        setLoading(false);
+        return;
+      }
+      setProblemSubcategories((problemData || []) as ProblemSolvingSubcategory[]);
+      setClassificationReady(true);
 
       const { error: privateSchemaCheckError } = await db
         .from("nextvo_admin_product_details")
@@ -702,6 +763,10 @@ export default function ProductEditorPage() {
       } else {
         setPrivateFieldsReady(true);
         setPrivateSchemaError("");
+      }
+      if (!isNew && privateSchemaCheckError) {
+        setLoading(false);
+        return;
       }
 
       if (isNew) {
@@ -754,14 +819,19 @@ export default function ProductEditorPage() {
             if (handoffPreorder) {
               setPreorder((current) => ({
                 ...current,
-                isPreorder: handoffPreorder.is_preorder,
-                accepting: handoffPreorder.is_preorder,
-                minDays: handoffPreorder.min_days == null ? current.minDays : String(handoffPreorder.min_days),
-                maxDays: handoffPreorder.max_days == null ? current.maxDays : String(handoffPreorder.max_days),
-                message: handoffPreorder.message ?? current.message,
-                supplierCost: handoffPreorder.supplier_cost == null ? "" : String(handoffPreorder.supplier_cost),
-                shippingCost: handoffPreorder.shipping_cost == null ? "" : String(handoffPreorder.shipping_cost),
-                loadedMode: "in_stock",
+                isPreorder: handoffPreorder.fulfilmentType === "pre_order",
+                accepting: handoffPreorder.accepting,
+                // Blank invalid/missing estimates must be reviewed, not replaced with
+                // defaults that could silently become the saved customer promise.
+                minDays: handoffPreorder.deliveryMinDays == null ? "" : String(handoffPreorder.deliveryMinDays),
+                maxDays: handoffPreorder.deliveryMaxDays == null ? "" : String(handoffPreorder.deliveryMaxDays),
+                message: handoffPreorder.preorderMessage ?? "",
+                supplierCost: handoffPreorder.supplierCostNgn == null ? "" : String(handoffPreorder.supplierCostNgn),
+                shippingCost:
+                  handoffPreorder.supplierShippingCostNgn == null
+                    ? ""
+                    : String(handoffPreorder.supplierShippingCostNgn),
+                loadedMode: handoffPreorder.fulfilmentType,
               }));
             }
             setPhotos(
@@ -806,8 +876,7 @@ export default function ProductEditorPage() {
         setLoading(false);
         return;
       }
-      setOriginalProductIdentity({ id, slug: product.slug || "", active: product.active === true });
-      const [detailsResult, imagesResult, variantsResult] = await Promise.all([
+      const [detailsResult, imagesResult, variantsResult, videoResult] = await Promise.all([
         db.from("nextvo_admin_product_details").select("*").eq("product_id", id).maybeSingle(),
         db.from("product_images").select("id,image_url,alt_text,sort_order").eq("product_id", id).order("sort_order"),
         db
@@ -816,9 +885,34 @@ export default function ProductEditorPage() {
           .eq("product_id", id)
           .eq("active", true)
           .order("created_at"),
+        db
+          .from("product_videos")
+          .select(
+            "id,product_id,source_type,video_url,storage_path,poster_url,thumbnail_url,mime_type,size_bytes,rights_confirmed,status,active,is_primary",
+          )
+          .eq("product_id", id)
+          .eq("is_primary", true)
+          .maybeSingle(),
       ]);
       if (!live) return;
-      if (detailsResult.error) setError(`Admin SQL setup is required: ${safeError(detailsResult.error)}`);
+      if (
+        detailsResult.error ||
+        imagesResult.error ||
+        variantsResult.error ||
+        videoResult.error ||
+        !Array.isArray(imagesResult.data) ||
+        !Array.isArray(variantsResult.data)
+      ) {
+        const loadFailure = detailsResult.error || imagesResult.error || variantsResult.error || videoResult.error;
+        setError(
+          `Could not load all product data; saving is disabled so images, variants, video, descriptions or private details cannot be overwritten with an empty form. Apply ${CLASSIFICATION_VIDEO_MIGRATION} if the video relation is missing: ${safeError(loadFailure)}`,
+        );
+        setLoading(false);
+        return;
+      }
+      // The save guard uses this identity as proof that the complete related data
+      // loaded. Set it only after every read succeeded, never before a partial load.
+      setOriginalProductIdentity({ id, slug: product.slug || "", active: product.active === true });
       const details = detailsResult.data || {};
       const attrs = (product.attributes && typeof product.attributes === "object" ? product.attributes : {}) as Record<
         string,
@@ -921,13 +1015,16 @@ export default function ProductEditorPage() {
         status: details.status || (product.active ? "published" : "unpublished"),
         featured: product.featured === true,
         new_arrival: product.is_new_arrival === true,
+        is_problem_solving: product.is_problem_solving === true,
+        problem_solving_subcategory_id: product.problem_solving_subcategory_id || "",
       });
-      const loadedMode = product.fulfilment_type === "pre_order" ? "pre_order" : "in_stock";
+      const loadedMode: FulfilmentType = product.fulfilment_type === "pre_order" ? "pre_order" : "in_stock";
       setPreorder({
         isPreorder: loadedMode === "pre_order",
-        accepting: product.preorder_enabled === true,
-        minDays: String(product.preorder_delivery_min_days ?? 14),
-        maxDays: String(product.preorder_delivery_max_days ?? 25),
+        // An in-stock row can never be allowed to inherit a stale accepting flag.
+        accepting: loadedMode === "pre_order" && product.preorder_enabled === true,
+        minDays: String(product.preorder_delivery_min_days ?? PREORDER_MIN_DAYS_DEFAULT),
+        maxDays: String(product.preorder_delivery_max_days ?? PREORDER_MAX_DAYS_DEFAULT),
         message: typeof product.preorder_message === "string" ? product.preorder_message : "",
         supplierCost: details.preorder_supplier_cost_ngn == null ? "" : String(details.preorder_supplier_cost_ngn),
         shippingCost:
@@ -966,6 +1063,38 @@ export default function ProductEditorPage() {
             .join(", "),
         })),
       );
+      const videoRow = videoResult.data as {
+        id: string;
+        source_type: "url" | "upload";
+        video_url: string | null;
+        storage_path: string | null;
+        poster_url: string | null;
+        thumbnail_url: string | null;
+        mime_type: string | null;
+        size_bytes: number | null;
+        rights_confirmed: boolean;
+        status: ProductVideoDraft["status"];
+        active: boolean;
+      } | null;
+      const loadedVideo: ProductVideoDraft | null = videoRow
+        ? {
+            id: videoRow.id,
+            sourceType: videoRow.source_type,
+            url: videoRow.source_type === "url" ? videoRow.video_url || "" : "",
+            storagePath: videoRow.storage_path || undefined,
+            mimeType: videoRow.mime_type || "",
+            sizeBytes: Number(videoRow.size_bytes || 0),
+            posterUrl: videoRow.poster_url || "",
+            thumbnailUrl: videoRow.thumbnail_url || "",
+            rightsConfirmed: videoRow.rights_confirmed === true,
+            status: videoRow.status || "draft",
+            active: videoRow.active === true,
+            uploadId: crypto.randomUUID(),
+          }
+        : null;
+      setVideo(loadedVideo);
+      setSavedVideo(loadedVideo);
+      setVideoDirty(false);
       setLoading(false);
     }
     void load();
@@ -976,6 +1105,23 @@ export default function ProductEditorPage() {
 
   function change<K extends keyof ProductForm>(key: K, value: ProductForm[K]) {
     setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  function changeVideo(next: ProductVideoDraft | null) {
+    setVideo(next);
+    setVideoDirty(true);
+  }
+
+  function previewVideo(next: ProductVideoDraft) {
+    setVideo(next);
+    // Loading a signed Admin preview must not mark the saved metadata as dirty.
+    setSavedVideo((current) => (videoDirty ? current : next));
+  }
+
+  function approvalVideo(next: ProductVideoDraft) {
+    setVideo(next);
+    setSavedVideo(next);
+    setVideoDirty(false);
   }
 
   function preserveSpecificationsBeforeCategoryChange() {
@@ -1580,6 +1726,12 @@ export default function ProductEditorPage() {
       );
       return;
     }
+    if (!classificationReady) {
+      setError(
+        `Apply ${CLASSIFICATION_VIDEO_MIGRATION} and reload before saving product classification or video changes.`,
+      );
+      return;
+    }
     if (processingImages) {
       setError(
         "Wait for selected images to finish reading and analysis. Your product details and successfully checked images remain in the form.",
@@ -1644,6 +1796,15 @@ export default function ProductEditorPage() {
       }
     }
     const chosenStatus = resolveProductStatus(action, form.status, isNew);
+    const classificationError = getProblemSolvingClassificationError(
+      form,
+      problemSubcategories.filter((row) => row.active).map((row) => row.id),
+      chosenStatus === "published",
+    );
+    if (classificationError) {
+      setError(classificationError);
+      return;
+    }
     const publishedSlugLocked = !isNew && originalProductIdentity?.id === id && originalProductIdentity.active === true;
     const requestedSlug = publishedSlugLocked ? form.slug.trim() : slugifyProduct(form.slug || form.name);
     if (publishedSlugLocked && requestedSlug !== originalProductIdentity.slug) {
@@ -1658,9 +1819,16 @@ export default function ProductEditorPage() {
       setError(slugError);
       return;
     }
-    let preorderConfig: ReturnType<typeof buildPreorderConfig>;
+    let preorderConfig: ReturnType<typeof buildPreorderRpcConfig>;
     try {
-      preorderConfig = buildPreorderConfig(preorder);
+      preorderConfig = buildPreorderRpcConfig(preorder);
+    } catch (caught) {
+      setError(safeError(caught));
+      return;
+    }
+    let videoRpcConfig: ReturnType<typeof buildProductVideoRpcConfig>;
+    try {
+      videoRpcConfig = buildProductVideoRpcConfig(video, savedVideo, videoDirty);
     } catch (caught) {
       setError(safeError(caught));
       return;
@@ -1780,6 +1948,7 @@ export default function ProductEditorPage() {
         stock_quantity: stock,
         featured: form.featured,
         is_new_arrival: form.new_arrival,
+        ...problemSolvingRpcFields(form),
         active: chosenStatus === "published",
         attributes: publicAttributes,
         search_terms: Array.from(
@@ -1820,6 +1989,7 @@ export default function ProductEditorPage() {
             : [];
         }),
         status: chosenStatus,
+        ...(videoRpcConfig ? { video: videoRpcConfig } : {}),
         ...(isNew ? { create_if_missing: true } : {}),
       };
       const imageRows = uploadedPhotos.flatMap((photo, index) => {
@@ -1932,6 +2102,30 @@ export default function ProductEditorPage() {
       setForm((current) => ({ ...current, status: chosenStatus }));
       setOriginalProductIdentity({ id: savedId, slug, active: chosenStatus === "published" });
       setOriginalSearchTerms(product.search_terms);
+      if (videoDirty) {
+        const previousPath = savedVideo?.storagePath;
+        const nextPath = video?.storagePath;
+        if (previousPath && previousPath !== nextPath) {
+          // The product transaction has committed. Cleanup failure must not make a
+          // committed save look rolled back; the private object is simply orphaned.
+          void removeAdminProductVideo(previousPath).catch(() =>
+            setSuccess((current) => `${current} An unused private video file could not be removed from Storage.`),
+          );
+        }
+        const nextSavedVideo: ProductVideoDraft | null = video
+          ? {
+              ...video,
+              file: undefined,
+              uploadStatus: undefined,
+              uploadError: undefined,
+              url: video.sourceType === "upload" || video.url.startsWith("blob:") ? "" : video.url,
+            }
+          : null;
+        if (video?.url.startsWith("blob:")) URL.revokeObjectURL(video.url);
+        setVideo(nextSavedVideo);
+        setSavedVideo(nextSavedVideo);
+        setVideoDirty(false);
+      }
       if (isNew) {
         router.replace(`/products/${savedId}`);
       } else {
@@ -2244,6 +2438,30 @@ export default function ProductEditorPage() {
                 </label>
               </div>
             </section>
+
+            <ProductClassificationPanel
+              rows={problemSubcategories}
+              value={{
+                is_problem_solving: form.is_problem_solving,
+                problem_solving_subcategory_id: form.problem_solving_subcategory_id,
+              }}
+              onChange={(next) => setForm((current) => ({ ...current, ...next }))}
+              disabled={saving || processingImages}
+            />
+
+            <ProductVideoPanel
+              productId={isNew ? null : id}
+              video={video}
+              savedVideo={savedVideo}
+              dirty={videoDirty}
+              disabled={saving || processingImages || saveOutcomeUncertain}
+              uncertain={saveOutcomeUncertain}
+              onChange={changeVideo}
+              onPreviewChange={previewVideo}
+              onApprovalChange={approvalVideo}
+              onError={setError}
+              onNotice={setSuccess}
+            />
 
             <section className="card">
               <div className="section-title">
@@ -3513,9 +3731,10 @@ export default function ProductEditorPage() {
                 </span>
               </div>
               <p className="helper">
-                A pre-order product ships from overseas. The delivery window, message and supplier costs below are
-                captured on each order at purchase, so editing this product later never changes an order that has
-                already been placed. Supplier cost and estimated profit are Admin-only.
+                Fulfilment mode controls how future orders are treated: <b>In stock</b> or <b>Pre-order (overseas)</b>.
+                The separate accepting switch controls whether new pre-orders are open. Switching to In stock turns
+                accepting off but preserves the saved delivery window, message and private costs for a later deliberate
+                re-enable. Existing orders keep their purchase-time snapshot.
               </p>
               <div className="stack">
                 <label className="field" style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
@@ -3525,8 +3744,12 @@ export default function ProductEditorPage() {
                     onChange={(event) => togglePreorder(event.target.checked)}
                     style={{ width: 18, height: 18 }}
                   />
-                  <span style={{ fontWeight: 600 }}>This is a Pre-Order Product</span>
+                  <span style={{ fontWeight: 600 }}>Use pre-order fulfilment (overseas)</span>
                 </label>
+                <span className="field-note">
+                  Current mode: {preorder.isPreorder ? "Pre-order" : "In stock"}. The accepting-preorders switch below
+                  is independent; it never changes the mode by itself.
+                </span>
 
                 {preorder.isPreorder && (
                   <div className="stack">
@@ -3556,7 +3779,7 @@ export default function ProductEditorPage() {
                         <input
                           className="input"
                           type="number"
-                          min="0"
+                          min="1"
                           step="1"
                           value={preorder.minDays}
                           onChange={(event) => setPreorder((current) => ({ ...current, minDays: event.target.value }))}
@@ -3568,7 +3791,7 @@ export default function ProductEditorPage() {
                         <input
                           className="input"
                           type="number"
-                          min="0"
+                          min="1"
                           step="1"
                           value={preorder.maxDays}
                           onChange={(event) => setPreorder((current) => ({ ...current, maxDays: event.target.value }))}
@@ -3576,9 +3799,9 @@ export default function ProductEditorPage() {
                         />
                       </div>
                     </div>
-                    {Number(preorder.maxDays) < Number(preorder.minDays) && (
-                      <span className="field-note" style={{ color: "var(--danger, #b42318)" }}>
-                        The maximum must be greater than or equal to the minimum.
+                    {preorderWindowError && (
+                      <span className="field-note" style={{ color: "var(--danger, #b42318)" }} role="alert">
+                        {preorderWindowError}
                       </span>
                     )}
 
@@ -3598,9 +3821,18 @@ export default function ProductEditorPage() {
                       </span>
                     </div>
 
+                    <div className="notice" aria-live="polite" style={{ display: "grid", gap: 5 }}>
+                      <b>Customer-facing notice preview</b>
+                      <span>{preorderNotice}</span>
+                      <small className="field-note">
+                        Preview only. The Storefront must render the saved public message and window; it must not
+                        receive supplier costs or estimated profit.
+                      </small>
+                    </div>
+
                     <div className="form-grid">
                       <div className="field">
-                        <label>Supplier Product Cost (NGN)</label>
+                        <label>Private · Supplier Product Cost (NGN)</label>
                         <input
                           className="input"
                           type="number"
@@ -3614,7 +3846,7 @@ export default function ProductEditorPage() {
                         />
                       </div>
                       <div className="field">
-                        <label>Supplier Shipping Cost (NGN)</label>
+                        <label>Private · Supplier Shipping Cost (NGN)</label>
                         <input
                           className="input"
                           type="number"
@@ -3628,6 +3860,11 @@ export default function ProductEditorPage() {
                         />
                       </div>
                     </div>
+                    <span className="field-note">
+                      Private Admin only: these costs are stored only in the protected private-details structure and are
+                      never sent in public product JSON or Storefront responses. Overseas supplier shipping is separate
+                      from any local delivery fee included in the displayed selling price.
+                    </span>
 
                     <div className="field">
                       <label>Total Supplier Cost (NGN)</label>

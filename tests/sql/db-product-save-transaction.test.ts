@@ -68,14 +68,10 @@ function preorderConfig(overrides: Record<string, unknown> = {}): Record<string,
 }
 
 function inStockConfig(): Record<string, unknown> {
+  // The editor deliberately omits dormant values so the RPC preserves them.
   return {
     fulfilment_type: "in_stock",
     preorder_enabled: false,
-    preorder_delivery_min_days: 14,
-    preorder_delivery_max_days: 25,
-    preorder_message: "",
-    preorder_supplier_cost_ngn: null,
-    preorder_supplier_shipping_cost_ngn: null,
   };
 }
 
@@ -265,26 +261,33 @@ test("edits preserve the product ID and existing image references", async () => 
   assert.equal(details?.supplier_name, "Updated supplier");
 });
 
-test("switching to in-stock clears stale pre-order configuration without changing the ID", async () => {
+test("switching to in-stock preserves dormant configuration and private costs without changing the ID", async () => {
   const id = "a2000000-0000-4000-8000-000000000004";
   await save({
     product: { id, slug: "save-convert", price: 21999 },
     createIfMissing: true,
     preorder: preorderConfig(),
   });
-  // Omitting the other keys proves the writer itself resets stale in-stock values;
-  // it does not rely on the browser sending a second cleanup request.
   const saved = await save({
     product: { id, slug: "save-convert", price: 22000 },
-    preorder: { fulfilment_type: "in_stock" },
+    // A legacy full payload must not clear or replace the saved dormant values.
+    preorder: {
+      fulfilment_type: "in_stock",
+      preorder_enabled: true,
+      preorder_delivery_min_days: 0,
+      preorder_delivery_max_days: 0,
+      preorder_message: "stale replacement",
+      preorder_supplier_cost_ngn: null,
+      preorder_supplier_shipping_cost_ngn: null,
+    },
   });
   assert.equal(saved, id);
   const [row] = await h.raw<Record<string, unknown>>(`select * from public.products where id = $1`, [id]);
   assert.equal(row?.fulfilment_type, "in_stock");
   assert.equal(row?.preorder_enabled, false);
-  assert.equal(row?.preorder_delivery_min_days, 14);
-  assert.equal(row?.preorder_delivery_max_days, 25);
-  assert.equal(row?.preorder_message, "");
+  assert.equal(row?.preorder_delivery_min_days, 10);
+  assert.equal(row?.preorder_delivery_max_days, 20);
+  assert.equal(row?.preorder_message, "Ships from overseas.");
   const [details] = await h.raw<{
     preorder_supplier_cost_ngn: number | null;
     preorder_supplier_shipping_cost_ngn: number | null;
@@ -292,8 +295,40 @@ test("switching to in-stock clears stale pre-order configuration without changin
     `select preorder_supplier_cost_ngn, preorder_supplier_shipping_cost_ngn from public.nextvo_admin_product_details where product_id = $1`,
     [id],
   );
-  assert.equal(details?.preorder_supplier_cost_ngn, null);
-  assert.equal(details?.preorder_supplier_shipping_cost_ngn, null);
+  assert.equal(Number(details?.preorder_supplier_cost_ngn), 8500);
+  assert.equal(Number(details?.preorder_supplier_shipping_cost_ngn), 3238);
+});
+
+test("in-stock preservation ignores malformed dormant input instead of casting it", async () => {
+  const id = "a2000000-0000-4000-8000-000000000024";
+  await save({
+    product: { id, slug: "save-dormant-malformed", price: 21999 },
+    createIfMissing: true,
+    preorder: preorderConfig(),
+  });
+  await save({
+    product: { id, slug: "save-dormant-malformed", price: 22000 },
+    preorder: {
+      fulfilment_type: "in_stock",
+      preorder_enabled: "not-a-boolean",
+      preorder_delivery_min_days: "not-a-number",
+      preorder_delivery_max_days: { stale: true },
+      preorder_message: { stale: true },
+      preorder_supplier_cost_ngn: "not-a-number",
+      preorder_supplier_shipping_cost_ngn: ["stale"],
+    },
+  });
+  const [row] = await h.raw<Record<string, unknown>>(`select * from public.products where id = $1`, [id]);
+  assert.equal(row?.fulfilment_type, "in_stock");
+  assert.equal(row?.preorder_enabled, false);
+  assert.equal(row?.preorder_delivery_min_days, 10);
+  assert.equal(row?.preorder_delivery_max_days, 20);
+  assert.equal(row?.preorder_message, "Ships from overseas.");
+  const [details] = await h.raw<{ preorder_total_supplier_cost_ngn: number }>(
+    `select preorder_total_supplier_cost_ngn from public.nextvo_admin_product_details where product_id = $1`,
+    [id],
+  );
+  assert.equal(Number(details?.preorder_total_supplier_cost_ngn), 11738);
 });
 
 test("a failed secondary write rolls back creation and the same ID can be retried", async () => {

@@ -109,10 +109,19 @@ test("the fulfilment vocabulary and the delivery window are enforced by the data
     "an unknown fulfilment type is refused",
   );
 
+  // Active pre-orders use the stricter minimum-one-day contract. Dormant in-stock
+  // values are preserved rather than being used as a customer-facing estimate.
+  await h.raw(`update public.products set fulfilment_type = 'pre_order' where id = $1`, [id]);
+
   await assert.rejects(
     () => h.raw(`update public.products set preorder_delivery_min_days = -1 where id = $1`, [id]),
     /products_preorder_window_check|check constraint/,
     "a negative minimum is refused",
+  );
+  await assert.rejects(
+    () => h.raw(`update public.products set preorder_delivery_min_days = 0 where id = $1`, [id]),
+    /products_preorder_window_check|check constraint/,
+    "a zero minimum is refused for an active pre-order",
   );
 
   await assert.rejects(
@@ -129,7 +138,7 @@ test("the fulfilment vocabulary and the delivery window are enforced by the data
     `select fulfilment_type, preorder_delivery_min_days from public.products where id = $1`,
     [id],
   );
-  assert.equal(row.fulfilment_type, "in_stock", "a rejected statement changed nothing");
+  assert.equal(row.fulfilment_type, "pre_order", "a rejected statement changed nothing");
   assert.equal(row.preorder_delivery_min_days, 14);
 });
 

@@ -9,6 +9,7 @@ import { formatMoney, safeError } from "@/lib/format";
 import { createRefreshQueue } from "@/lib/refresh-queue";
 import { PRODUCT_IMAGE_BUCKET, collectProductStoragePaths } from "@/lib/product-storage-paths";
 import { applyPercentChange, validateBulkPrice, validateBulkStock } from "@/lib/margin";
+import { removeAdminProductVideo } from "@/lib/product-video-client";
 
 // The private source metadata is deleted by the RPC cascade, so it is read
 // before the delete (and tolerated as absent if the Admin SQL is not applied).
@@ -36,6 +37,8 @@ type Product = {
   created_at: string;
   currency_code: string;
   brand: string | null;
+  is_problem_solving: boolean;
+  problem_solving_subcategory_id: string | null;
 };
 type Details = { product_id: string; status: string };
 const filters = ["All", "Published", "Draft", "Unpublished", "Unavailable", "Out of stock"];
@@ -71,7 +74,7 @@ export default function ProductsPage() {
       const { data, error: queryError } = await db
         .from("products")
         .select(
-          "id,slug,name,price_ngn,compare_at_price_ngn,image_url,stock_quantity,active,created_at,currency_code,brand",
+          "id,slug,name,price_ngn,compare_at_price_ngn,image_url,stock_quantity,active,created_at,currency_code,brand,is_problem_solving,problem_solving_subcategory_id",
         )
         .order("created_at", { ascending: false })
         .order("id", { ascending: false })
@@ -181,6 +184,14 @@ export default function ProductsPage() {
       // Private metadata is read BEFORE the delete: the RPC cascade removes the
       // row, and its background renditions are only discoverable from it.
       const privateSource = await readPrivateImageSource(db, p.id);
+      const { data: videoPathData, error: videoPathError } = await db.rpc("nextvo_admin_product_video_storage_paths", {
+        p_product_id: p.id,
+      });
+      if (videoPathError)
+        throw new Error(`Could not read private video files before deletion: ${safeError(videoPathError)}`);
+      const videoPaths = ((videoPathData || []) as unknown[]).filter(
+        (path): path is string => typeof path === "string",
+      );
 
       // Row deletion and cascade go through an Admin RPC: DELETE is deliberately
       // not granted on catalogue tables to any authenticated user, and the RPC
@@ -203,6 +214,10 @@ export default function ProductsPage() {
               `They are no longer referenced and can be cleaned up in Supabase Storage. ${safeError(storageError)}`,
           );
         }
+      }
+      const videoCleanup = await Promise.allSettled(videoPaths.map((path) => removeAdminProductVideo(path)));
+      if (videoCleanup.some((result) => result.status === "rejected")) {
+        setError("The product was deleted, but one or more private video files could not be removed from Storage.");
       }
       await load();
     } catch (e) {
@@ -457,6 +472,7 @@ export default function ProductsPage() {
                               <b>{p.name}</b>
                             </Link>
                             <div className="tag">{p.slug}</div>
+                            {p.is_problem_solving && <div className="tag">Problem-Solving Finds</div>}
                           </div>
                         </div>
                       </td>
