@@ -372,17 +372,18 @@ npx supabase gen types typescript --project-id <project-ref> --schema public > s
 
 Create a **separate Vercel project** for `AKIRA14-sys/nextvo-admin`, with the repository root as the project root. Set these variables on that Admin Vercel project:
 
-| Variable                               | Required            | Value or purpose                                                                                                           |
-| -------------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `NEXT_PUBLIC_SUPABASE_URL`             | Yes                 | Existing project URL: `https://eagalzikryikfibqcpsr.supabase.co`                                                           |
-| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Yes, preferred      | Existing project's publishable key. If only the legacy anon key is available, use the alternative below instead.           |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY`        | Alternative         | Legacy anon key only when the project does not provide a publishable key; do not set both unless intentionally configured. |
-| `NEXT_PUBLIC_STOREFRONT_URL`           | Yes for share links | Real customer-facing storefront origin, with no trailing slash.                                                            |
-| `NEXT_PUBLIC_STORE_NAME`               | Optional            | Defaults to `NEXTVO`.                                                                                                      |
-| `NEXT_PUBLIC_STORE_CURRENCY`           | Optional            | Defaults to `NGN`; the product editor itself stores prices in NGN.                                                         |
-| `NEXT_PUBLIC_SITE_URL`                 | Optional            | Admin origin; current auth redirects use the active Admin origin.                                                          |
+| Variable                               | Required            | Value or purpose                                                                                                              |
+| -------------------------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `NEXT_PUBLIC_SUPABASE_URL`             | Yes                 | Existing project URL: `https://eagalzikryikfibqcpsr.supabase.co`                                                              |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Yes, preferred      | Existing project's publishable key. If only the legacy anon key is available, use the alternative below instead.              |
+| `SUPABASE_SERVICE_ROLE_KEY`            | Yes for video files | Server-only key for private video upload, Admin preview/cleanup and guarded public playback. Never use a `NEXT_PUBLIC_` name. |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY`        | Alternative         | Legacy anon key only when the project does not provide a publishable key; do not set both unless intentionally configured.    |
+| `NEXT_PUBLIC_STOREFRONT_URL`           | Yes for share links | Real customer-facing storefront origin, with no trailing slash.                                                               |
+| `NEXT_PUBLIC_STORE_NAME`               | Optional            | Defaults to `NEXTVO`.                                                                                                         |
+| `NEXT_PUBLIC_STORE_CURRENCY`           | Optional            | Defaults to `NGN`; the product editor itself stores prices in NGN.                                                            |
+| `NEXT_PUBLIC_SITE_URL`                 | Optional            | Admin origin; current auth redirects use the active Admin origin.                                                             |
 
-There are no private environment variables required by this Admin code. Do **not** add `SUPABASE_SERVICE_ROLE_KEY` here, in browser variables, GitHub or local storage. A future storefront on-demand revalidation route would need its own server-only secret in the storefront deployment; that change is not part of this Admin repository.
+`SUPABASE_SERVICE_ROLE_KEY` is a server-only secret required for private demonstration-video upload, Admin preview/cleanup and guarded public playback. Keep it out of browser variables, GitHub and local storage; without it those video routes return a configuration error rather than exposing a private file. The publishable/anon key remains the only Supabase key used by the browser.
 
 Use **Node.js 22.19.0 or later**. `package.json` declares `>=22.19.0` as a floor, not a ceiling, so Node 24 LTS works too; `.nvmrc` pins 22.23.4 for local development. CI verifies both 22.19.0 (the minimum) and 24.x. The locked `undici` dependency requires the minimum, and `npm run build` re-checks it from `engines` in `package.json` rather than from a hardcoded major version. In Vercel, open the existing Admin project → **Settings → Build and Deployment → Node.js Version** and choose a supported 22.x or newer line, then run a new production deployment and verify the build/runtime version. Vercel settings and production deployment have not been changed or verified from this environment.
 

@@ -95,10 +95,21 @@ import {
   slugifyProduct,
 } from "@/lib/product-save";
 import { ProductBackgroundEditor } from "@/components/ProductBackgroundEditor";
+import { ProductClassificationPanel } from "@/components/ProductClassificationPanel";
+import { ProductVideoPanel } from "@/components/ProductVideoPanel";
+import {
+  getProblemSolvingClassificationError,
+  initialProductClassification,
+  problemSolvingRpcFields,
+  type ProblemSolvingSubcategory,
+} from "@/lib/product-classification";
+import { removeAdminProductVideo } from "@/lib/product-video-client";
+import { buildProductVideoRpcConfig, type ProductVideoDraft } from "@/lib/product-video";
 
 const NEW = "new";
 const PRIVATE_METADATA_MIGRATION = "supabase/migrations/20261114125700_nextvo_private_product_source_metadata.sql";
 const PRODUCT_SAVE_MIGRATION = "supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql";
+const CLASSIFICATION_VIDEO_MIGRATION = "supabase/migrations/20261229120000_nextvo_problem_solving_product_video.sql";
 type Category = {
   id: string;
   slug: string;
@@ -155,6 +166,8 @@ type ProductForm = {
   status: string;
   featured: boolean;
   new_arrival: boolean;
+  is_problem_solving: boolean;
+  problem_solving_subcategory_id: string;
 };
 
 /**
@@ -205,6 +218,7 @@ const initialForm: ProductForm = {
   status: "draft",
   featured: false,
   new_arrival: false,
+  ...initialProductClassification(),
 };
 
 function parseOptions(value: string) {
@@ -337,7 +351,12 @@ export default function ProductEditorPage() {
   const [privateFieldsReady, setPrivateFieldsReady] = useState(false);
   const [privateSchemaError, setPrivateSchemaError] = useState("");
   const [categories, setCategories] = useState<Category[]>([]);
+  const [problemSubcategories, setProblemSubcategories] = useState<ProblemSolvingSubcategory[]>([]);
+  const [classificationReady, setClassificationReady] = useState(false);
   const [photos, setPhotos] = useState<Photo[]>([]);
+  const [video, setVideo] = useState<ProductVideoDraft | null>(null);
+  const [savedVideo, setSavedVideo] = useState<ProductVideoDraft | null>(null);
+  const [videoDirty, setVideoDirty] = useState(false);
   /**
    * The two permanent QR codes (identity + payment). Built from the canonical URLs
    * only — deterministic, never per-buyer, never carrying an amount — and only once the
@@ -689,6 +708,10 @@ export default function ProductEditorPage() {
         setLoading(false);
         return;
       }
+      setClassificationReady(false);
+      setVideo(null);
+      setSavedVideo(null);
+      setVideoDirty(false);
       if (!isNew) {
         setLoading(true);
         setOriginalProductIdentity(null);
@@ -708,6 +731,24 @@ export default function ProductEditorPage() {
       }
       const categoryRows = (categoryData || []) as Category[];
       if (!categoryError) setCategories(categoryRows);
+
+      // Problem-Solving Finds has its own relation and is never appended to the
+      // normal categories/subcategories query above.
+      const { data: problemData, error: problemError } = await db
+        .from("problem_solving_subcategories")
+        .select("id,slug,name,active,display_order")
+        .order("display_order");
+      if (!live) return;
+      if (problemError) {
+        setClassificationReady(false);
+        setError(
+          `Could not read Problem-Solving classifications; saving is disabled. Apply ${CLASSIFICATION_VIDEO_MIGRATION}. ${safeError(problemError)}`,
+        );
+        setLoading(false);
+        return;
+      }
+      setProblemSubcategories((problemData || []) as ProblemSolvingSubcategory[]);
+      setClassificationReady(true);
 
       const { error: privateSchemaCheckError } = await db
         .from("nextvo_admin_product_details")
@@ -835,7 +876,7 @@ export default function ProductEditorPage() {
         setLoading(false);
         return;
       }
-      const [detailsResult, imagesResult, variantsResult] = await Promise.all([
+      const [detailsResult, imagesResult, variantsResult, videoResult] = await Promise.all([
         db.from("nextvo_admin_product_details").select("*").eq("product_id", id).maybeSingle(),
         db.from("product_images").select("id,image_url,alt_text,sort_order").eq("product_id", id).order("sort_order"),
         db
@@ -844,18 +885,27 @@ export default function ProductEditorPage() {
           .eq("product_id", id)
           .eq("active", true)
           .order("created_at"),
+        db
+          .from("product_videos")
+          .select(
+            "id,product_id,source_type,video_url,storage_path,poster_url,thumbnail_url,mime_type,size_bytes,rights_confirmed,status,active,is_primary",
+          )
+          .eq("product_id", id)
+          .eq("is_primary", true)
+          .maybeSingle(),
       ]);
       if (!live) return;
       if (
         detailsResult.error ||
         imagesResult.error ||
         variantsResult.error ||
+        videoResult.error ||
         !Array.isArray(imagesResult.data) ||
         !Array.isArray(variantsResult.data)
       ) {
-        const loadFailure = detailsResult.error || imagesResult.error || variantsResult.error;
+        const loadFailure = detailsResult.error || imagesResult.error || variantsResult.error || videoResult.error;
         setError(
-          `Could not load all product data; saving is disabled so images, variants, descriptions or private details cannot be overwritten with an empty form. ${safeError(loadFailure)}`,
+          `Could not load all product data; saving is disabled so images, variants, video, descriptions or private details cannot be overwritten with an empty form. Apply ${CLASSIFICATION_VIDEO_MIGRATION} if the video relation is missing: ${safeError(loadFailure)}`,
         );
         setLoading(false);
         return;
@@ -965,6 +1015,8 @@ export default function ProductEditorPage() {
         status: details.status || (product.active ? "published" : "unpublished"),
         featured: product.featured === true,
         new_arrival: product.is_new_arrival === true,
+        is_problem_solving: product.is_problem_solving === true,
+        problem_solving_subcategory_id: product.problem_solving_subcategory_id || "",
       });
       const loadedMode: FulfilmentType = product.fulfilment_type === "pre_order" ? "pre_order" : "in_stock";
       setPreorder({
@@ -1011,6 +1063,38 @@ export default function ProductEditorPage() {
             .join(", "),
         })),
       );
+      const videoRow = videoResult.data as {
+        id: string;
+        source_type: "url" | "upload";
+        video_url: string | null;
+        storage_path: string | null;
+        poster_url: string | null;
+        thumbnail_url: string | null;
+        mime_type: string | null;
+        size_bytes: number | null;
+        rights_confirmed: boolean;
+        status: ProductVideoDraft["status"];
+        active: boolean;
+      } | null;
+      const loadedVideo: ProductVideoDraft | null = videoRow
+        ? {
+            id: videoRow.id,
+            sourceType: videoRow.source_type,
+            url: videoRow.source_type === "url" ? videoRow.video_url || "" : "",
+            storagePath: videoRow.storage_path || undefined,
+            mimeType: videoRow.mime_type || "",
+            sizeBytes: Number(videoRow.size_bytes || 0),
+            posterUrl: videoRow.poster_url || "",
+            thumbnailUrl: videoRow.thumbnail_url || "",
+            rightsConfirmed: videoRow.rights_confirmed === true,
+            status: videoRow.status || "draft",
+            active: videoRow.active === true,
+            uploadId: crypto.randomUUID(),
+          }
+        : null;
+      setVideo(loadedVideo);
+      setSavedVideo(loadedVideo);
+      setVideoDirty(false);
       setLoading(false);
     }
     void load();
@@ -1021,6 +1105,23 @@ export default function ProductEditorPage() {
 
   function change<K extends keyof ProductForm>(key: K, value: ProductForm[K]) {
     setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  function changeVideo(next: ProductVideoDraft | null) {
+    setVideo(next);
+    setVideoDirty(true);
+  }
+
+  function previewVideo(next: ProductVideoDraft) {
+    setVideo(next);
+    // Loading a signed Admin preview must not mark the saved metadata as dirty.
+    setSavedVideo((current) => (videoDirty ? current : next));
+  }
+
+  function approvalVideo(next: ProductVideoDraft) {
+    setVideo(next);
+    setSavedVideo(next);
+    setVideoDirty(false);
   }
 
   function preserveSpecificationsBeforeCategoryChange() {
@@ -1625,6 +1726,12 @@ export default function ProductEditorPage() {
       );
       return;
     }
+    if (!classificationReady) {
+      setError(
+        `Apply ${CLASSIFICATION_VIDEO_MIGRATION} and reload before saving product classification or video changes.`,
+      );
+      return;
+    }
     if (processingImages) {
       setError(
         "Wait for selected images to finish reading and analysis. Your product details and successfully checked images remain in the form.",
@@ -1689,6 +1796,15 @@ export default function ProductEditorPage() {
       }
     }
     const chosenStatus = resolveProductStatus(action, form.status, isNew);
+    const classificationError = getProblemSolvingClassificationError(
+      form,
+      problemSubcategories.filter((row) => row.active).map((row) => row.id),
+      chosenStatus === "published",
+    );
+    if (classificationError) {
+      setError(classificationError);
+      return;
+    }
     const publishedSlugLocked = !isNew && originalProductIdentity?.id === id && originalProductIdentity.active === true;
     const requestedSlug = publishedSlugLocked ? form.slug.trim() : slugifyProduct(form.slug || form.name);
     if (publishedSlugLocked && requestedSlug !== originalProductIdentity.slug) {
@@ -1706,6 +1822,13 @@ export default function ProductEditorPage() {
     let preorderConfig: ReturnType<typeof buildPreorderRpcConfig>;
     try {
       preorderConfig = buildPreorderRpcConfig(preorder);
+    } catch (caught) {
+      setError(safeError(caught));
+      return;
+    }
+    let videoRpcConfig: ReturnType<typeof buildProductVideoRpcConfig>;
+    try {
+      videoRpcConfig = buildProductVideoRpcConfig(video, savedVideo, videoDirty);
     } catch (caught) {
       setError(safeError(caught));
       return;
@@ -1825,6 +1948,7 @@ export default function ProductEditorPage() {
         stock_quantity: stock,
         featured: form.featured,
         is_new_arrival: form.new_arrival,
+        ...problemSolvingRpcFields(form),
         active: chosenStatus === "published",
         attributes: publicAttributes,
         search_terms: Array.from(
@@ -1865,6 +1989,7 @@ export default function ProductEditorPage() {
             : [];
         }),
         status: chosenStatus,
+        ...(videoRpcConfig ? { video: videoRpcConfig } : {}),
         ...(isNew ? { create_if_missing: true } : {}),
       };
       const imageRows = uploadedPhotos.flatMap((photo, index) => {
@@ -1977,6 +2102,30 @@ export default function ProductEditorPage() {
       setForm((current) => ({ ...current, status: chosenStatus }));
       setOriginalProductIdentity({ id: savedId, slug, active: chosenStatus === "published" });
       setOriginalSearchTerms(product.search_terms);
+      if (videoDirty) {
+        const previousPath = savedVideo?.storagePath;
+        const nextPath = video?.storagePath;
+        if (previousPath && previousPath !== nextPath) {
+          // The product transaction has committed. Cleanup failure must not make a
+          // committed save look rolled back; the private object is simply orphaned.
+          void removeAdminProductVideo(previousPath).catch(() =>
+            setSuccess((current) => `${current} An unused private video file could not be removed from Storage.`),
+          );
+        }
+        const nextSavedVideo: ProductVideoDraft | null = video
+          ? {
+              ...video,
+              file: undefined,
+              uploadStatus: undefined,
+              uploadError: undefined,
+              url: video.sourceType === "upload" || video.url.startsWith("blob:") ? "" : video.url,
+            }
+          : null;
+        if (video?.url.startsWith("blob:")) URL.revokeObjectURL(video.url);
+        setVideo(nextSavedVideo);
+        setSavedVideo(nextSavedVideo);
+        setVideoDirty(false);
+      }
       if (isNew) {
         router.replace(`/products/${savedId}`);
       } else {
@@ -2289,6 +2438,30 @@ export default function ProductEditorPage() {
                 </label>
               </div>
             </section>
+
+            <ProductClassificationPanel
+              rows={problemSubcategories}
+              value={{
+                is_problem_solving: form.is_problem_solving,
+                problem_solving_subcategory_id: form.problem_solving_subcategory_id,
+              }}
+              onChange={(next) => setForm((current) => ({ ...current, ...next }))}
+              disabled={saving || processingImages}
+            />
+
+            <ProductVideoPanel
+              productId={isNew ? null : id}
+              video={video}
+              savedVideo={savedVideo}
+              dirty={videoDirty}
+              disabled={saving || processingImages || saveOutcomeUncertain}
+              uncertain={saveOutcomeUncertain}
+              onChange={changeVideo}
+              onPreviewChange={previewVideo}
+              onApprovalChange={approvalVideo}
+              onError={setError}
+              onNotice={setSuccess}
+            />
 
             <section className="card">
               <div className="section-title">
