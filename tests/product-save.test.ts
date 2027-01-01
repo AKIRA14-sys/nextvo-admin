@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildPreorderConfig,
+  buildPreorderRpcConfig,
+  buildPrivatePreorderCosts,
+  preorderNoticePreview,
+  PUBLIC_PREORDER_COLUMNS,
+  toStorefrontPreorderResponse,
   getProductSlugError,
   getProductSaveError,
   isProductSaveRollbackError,
@@ -31,12 +36,12 @@ test("product slugs are generated within the contract and manually invalid value
   assert.match(getProductSlugError("a".repeat(121)) ?? "", /120 characters/);
 });
 
-test("in-stock saves clear stale pre-order values without validating discarded inputs", () => {
+test("in-stock saves send only mode and a forced-off switch, preserving dormant saved values", () => {
   assert.deepEqual(
-    buildPreorderConfig({
+    buildPreorderRpcConfig({
       ...preorderInput,
       isPreorder: false,
-      accepting: false,
+      accepting: true,
       minDays: "not-a-number",
       maxDays: "-4",
       message: "stale customer copy",
@@ -46,17 +51,20 @@ test("in-stock saves clear stale pre-order values without validating discarded i
     {
       fulfilment_type: "in_stock",
       preorder_enabled: false,
-      preorder_delivery_min_days: 14,
-      preorder_delivery_max_days: 25,
-      preorder_message: "",
-      preorder_supplier_cost_ngn: null,
-      preorder_supplier_shipping_cost_ngn: null,
     },
   );
 });
 
-test("pre-order config uses the repository field names and preserves explicit zero costs", () => {
-  assert.deepEqual(buildPreorderConfig({ ...preorderInput, supplierCost: "0", shippingCost: "" }), {
+test("pre-order config is camelCase internally and maps exactly at the RPC boundary", () => {
+  const config = buildPreorderConfig(preorderInput);
+  assert.deepEqual(config, {
+    fulfilmentType: "pre_order",
+    preorderEnabled: true,
+    deliveryMinDays: 10,
+    deliveryMaxDays: 20,
+    preorderMessage: "Ships from overseas.",
+  });
+  assert.deepEqual(buildPreorderRpcConfig({ ...preorderInput, supplierCost: "0", shippingCost: "" }), {
     fulfilment_type: "pre_order",
     preorder_enabled: true,
     preorder_delivery_min_days: 10,
@@ -65,15 +73,66 @@ test("pre-order config uses the repository field names and preserves explicit ze
     preorder_supplier_cost_ngn: 0,
     preorder_supplier_shipping_cost_ngn: null,
   });
-  assert.equal(buildPreorderConfig({ ...preorderInput, accepting: false }).preorder_enabled, false);
+  assert.equal(buildPreorderRpcConfig({ ...preorderInput, accepting: false }).preorder_enabled, false);
+});
+
+test("private costs stay separate from the exact public Storefront response", () => {
+  const config = buildPreorderConfig(preorderInput);
+  assert.deepEqual(buildPrivatePreorderCosts(preorderInput), {
+    supplierCostNgn: 8500,
+    supplierShippingCostNgn: 3238,
+  });
+  const publicResponse = toStorefrontPreorderResponse(config);
+  assert.deepEqual(publicResponse, {
+    fulfilment_type: "pre_order",
+    preorder_enabled: true,
+    preorder_delivery_min_days: 10,
+    preorder_delivery_max_days: 20,
+    preorder_message: "Ships from overseas.",
+  });
+  assert.deepEqual(PUBLIC_PREORDER_COLUMNS, [
+    "fulfilment_type",
+    "preorder_enabled",
+    "preorder_delivery_min_days",
+    "preorder_delivery_max_days",
+    "preorder_message",
+  ]);
+  assert.doesNotMatch(JSON.stringify(publicResponse), /supplier|shipping_cost|profit/i);
 });
 
 test("pre-order validation rejects invalid windows, costs and messages", () => {
-  assert.throws(() => buildPreorderConfig({ ...preorderInput, minDays: "-1" }), /whole number/);
+  for (const minDays of ["-1", "0", "1.5", ""]) {
+    assert.throws(() => buildPreorderConfig({ ...preorderInput, minDays }), /required|at least 1|whole number/);
+  }
+  assert.throws(() => buildPreorderConfig({ ...preorderInput, maxDays: "0" }), /at least 1/);
   assert.throws(() => buildPreorderConfig({ ...preorderInput, minDays: "21", maxDays: "20" }), /greater than or equal/);
-  assert.throws(() => buildPreorderConfig({ ...preorderInput, supplierCost: "-1" }), /non-negative/);
-  assert.throws(() => buildPreorderConfig({ ...preorderInput, shippingCost: "Infinity" }), /non-negative/);
+  assert.throws(() => buildPreorderConfig({ ...preorderInput, minDays: "2147483648" }), /no greater than/);
+  assert.throws(() => buildPreorderConfig({ ...preorderInput, minDays: "10.0000000000000001" }), /whole number/);
+  assert.throws(() => buildPreorderConfig({ ...preorderInput, minDays: "0x10" }), /whole number/);
+  assert.throws(() => buildPreorderRpcConfig({ ...preorderInput, supplierCost: "-1" }), /non-negative/);
+  assert.throws(() => buildPreorderRpcConfig({ ...preorderInput, shippingCost: "Infinity" }), /non-negative/);
+  assert.throws(() => buildPreorderRpcConfig({ ...preorderInput, supplierCost: "1.234" }), /two decimal places/);
+  assert.throws(
+    () => buildPreorderRpcConfig({ ...preorderInput, supplierCost: "1.2300000000000001" }),
+    /two decimal places/,
+  );
+  assert.throws(() => buildPreorderRpcConfig({ ...preorderInput, supplierCost: "0x10" }), /non-negative/);
+  assert.throws(() => buildPreorderRpcConfig({ ...preorderInput, supplierCost: "10000000000" }), /database NGN limit/);
+  assert.equal(
+    buildPreorderRpcConfig({ ...preorderInput, supplierCost: "1.2300", minDays: "1e1", maxDays: "2e1" })
+      .preorder_supplier_cost_ngn,
+    1.23,
+  );
   assert.throws(() => buildPreorderConfig({ ...preorderInput, message: "x".repeat(1001) }), /1000 characters/);
+});
+
+test("the customer notice preview follows mode, accepting state, message and estimates", () => {
+  assert.match(preorderNoticePreview(preorderInput), /Ships from overseas.*10–20 days/);
+  assert.match(preorderNoticePreview({ ...preorderInput, message: "" }), /Estimated delivery: 10–20 days/);
+  assert.match(preorderNoticePreview({ ...preorderInput, accepting: false }), /paused/);
+  assert.match(preorderNoticePreview({ ...preorderInput, isPreorder: false }), /In-stock/);
+  assert.match(preorderNoticePreview({ ...preorderInput, minDays: "1.5" }), /enter a valid delivery window/);
+  assert.doesNotMatch(preorderNoticePreview(preorderInput), /8500|3238|profit/i);
 });
 
 test("save errors distinguish audit, missing function, slug, ID and permission failures", () => {

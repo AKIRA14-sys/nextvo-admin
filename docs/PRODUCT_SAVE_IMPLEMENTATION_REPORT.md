@@ -4,6 +4,8 @@
 
 **Scope:** Admin product creation/editing, including pre-order fulfilment, images, variants, audit, retries and slug/publishing safeguards.
 
+**Current remediation boundary:** the sections below include historical owner-provided and PR evidence. The current preorder remediation has its own verification results in §11; no SQL harness, migration application, deployment, or live Storefront verification was performed for that remediation.
+
 **Status vocabulary used below:** **done** = implemented and locally tested on this branch; **not performed** = deliberately not run, with the reason; **blocked** = an external dependency prevents completion; **owner action** = the owner must apply or verify something; **files only** = written to the repository but not executed against Supabase; **out of scope** = intentionally not changed.
 
 ## 1. Inspection and evidence boundary — done
@@ -50,9 +52,9 @@ The payload uses the repository names, not derived or duplicate columns:
 - `nextvo_admin_product_details.preorder_supplier_cost_ngn`
 - `nextvo_admin_product_details.preorder_supplier_shipping_cost_ngn`
 
-Switching to in-stock resets the stale preorder state to disabled, `in_stock`, the verified 14/25-day defaults, an empty notice and null private costs. A paused preorder retains its configured window, notice and costs. Delivery days must be non-negative integers with maximum greater than or equal to minimum; notices are limited to 1000 characters; costs must be non-negative finite amounts or blank.
+Switching to in-stock forces the accepting switch off but preserves the saved delivery window, customer notice and private costs as dormant configuration; it does not reset them to 14/25, blank them, or clear costs. A paused preorder retains its configured window, notice and costs. Active preorder delivery days must be whole numbers in the existing integer range with minimum at least 1 and maximum greater than or equal to minimum; notices are limited to 1000 characters; costs must be non-negative finite amounts with at most two decimal places and within `numeric(12,2)`, or blank.
 
-Omitted preorder fields preserve their current values, an explicit JSON `null` clears a cost, and numeric zero remains a known cost. The editor reuses the shared `totalSupplierCost` and `estimatedGrossProfit` rules so invalid or unknown values do not become a misleading `NaN` or profit claim. Existing order snapshots are not rewritten by a product mode switch.
+Omitted preorder fields preserve their current values; an explicitly supplied null/blank active delivery window is rejected rather than treated as omitted. The file-only `20261228120000_nextvo_preorder_storefront_contract.sql` migration also makes an in-stock writer ignore dormant replacement values before casting, including malformed values in an older full payload. An explicit JSON `null` can clear a cost only on an active preorder update; numeric zero remains a known cost, and supplied costs are not silently rounded. The editor reuses the shared `totalSupplierCost` and `estimatedGrossProfit` rules so invalid or unknown values do not become a misleading `NaN` or profit claim. Existing order snapshots are not rewritten by a product mode switch. The new migration has not been applied or executed by this session.
 
 ## 6. Images, gallery, variants and form state — done locally
 
@@ -92,7 +94,8 @@ Unknown database errors retain their safe message/details/hint for the signed-in
 Added or expanded coverage in:
 
 - `tests/sql/db-product-save-transaction.test.ts`: in-stock and preorder creation, same-ID editing, mode switching, committed and rolled-back retries, duplicate slugs, invalid slugs, legacy published slugs, variants, gallery preservation, publication events, audit, missing-audit rollback and audit-shape recovery, owner privileges, null/zero/omitted cost semantics, and isolated three-headset preservation.
-- `tests/product-save.test.ts`: slug generation/validation, preorder validation and defaults, explicit zero versus blank costs, error mapping, rollback classification, and image normalization.
+- `tests/product-save.test.ts`: slug generation/validation, camelCase preorder mapping, active-preorder validation, in-stock preservation, explicit zero versus blank costs, public-response privacy, notice preview, error mapping, rollback classification, and image normalization.
+- `tests/product-handoff.test.ts` and `tests/preorder-contract.test.ts`: canonical/legacy handoff mapping, unrounded values, malformed-input handling, fail-closed editor loads, private labels, and unchanged RPC/static SQL contract checks.
 - `tests/image-upload.test.ts`: byte-identical upload retry reuse versus mismatched stored content.
 - `tests/product-variant-permissions.test.ts`: combined RPC use, no second preorder browser save, and definer-only variant writes.
 - `tests/sql/storefront-stub.sql`: the verified unique `products.slug` constraint.
@@ -101,22 +104,24 @@ The isolated headset fixture retains prices `10000/12000/15000`, stock `1/2/3`, 
 
 ## 11. Verification results — done locally, with SQL execution excluded
 
-For this migration-alignment correction:
+For the current preorder remediation:
 
 - TypeScript `npm run typecheck`: **passed**.
 - ESLint `npm run lint`: **0 errors**, one pre-existing warning in `tests/ai-gateway.test.ts` for unused `ProviderResult`.
-- Non-SQL unit tests (`node --import tsx --test tests/*.test.ts`): **1035 passed, 0 failed** across 38 suites.
-- Production `npm run build`: **passed** with Next.js `15.5.29`.
-- Migration hash check: **passed**. The renamed file's SHA-256 is `D600F437099DC0D9625393EA1C10694C20170C0445E0ABB603C6F47CC43AEF01`, matching the owner-provided applied-body hash after removal of only the terminal LF.
-- `npm test`: **not performed** for this correction because the script includes `tests/sql/*.test.ts`, whose harness executes migration SQL. This task explicitly prohibited executing the SQL again. No SQL was executed against Supabase, and no catalogue products were modified.
+- Formatting `npm run format:check` and service-worker syntax `npm run check:sw`: **passed**.
+- Non-SQL unit tests (`node --import tsx --test tests/*.test.ts`): **1044 passed, 0 failed** across 38 suites.
+- Production `npm run build`: **passed** with Next.js `15.5.29`; all 38 static pages generated.
+- `git diff --check`: **passed**.
+- The historical `20261227215457` migration hash remains `D600F437099DC0D9625393EA1C10694C20170C0445E0ABB603C6F47CC43AEF01` after removal of only its terminal LF; this is historical evidence, not a hash or execution result for the new `20261228120000` file.
+- `npm test`: **not performed** for this remediation because the script includes `tests/sql/*.test.ts`, whose harness executes migration SQL. The new migration and SQL specifications were inspected statically only. No SQL was executed against Supabase, no migration was applied, and no catalogue products were modified.
 
 These are local repository results, not a claim of real-browser or live-Supabase save verification. Real browser-based product create/edit/retry testing remains outstanding.
 
 ## 12. Handoff and external actions — owner action / blocked / out of scope
 
-**Repository delivery — done:** PR #39 was merged into `main` at merge commit `5f2a9fd72f158db559047c56b652fd1710b6d453`. The migration alignment is a repository-only follow-up on `arena/4b541220-nextvo-admin`; it does not alter the live Supabase migration history.
+**Repository delivery — prerequisite:** PR #39 and PR #40 were merged into `main` historically. The current pre-order remediation is delivered as a repository-only prerequisite commit on `arena/4b541220-nextvo-admin`; no SQL harness, migration application, deployment, or live Storefront verification was performed for that remediation.
 
-**Repository alignment — done:** the corrected migration is `supabase/migrations/20261227215457_nextvo_product_save_transaction_repair.sql`. Its complete SQL body is preserved except for the terminal LF required to match the owner-provided applied-body hash. The live migration was already applied as version `20261227215457`; **no further migration application is needed or permitted for this alignment**.
+**Repository alignment:** the historical migration `20261227215457_nextvo_product_save_transaction_repair.sql` is unchanged and must remain compatible with its already applied live version. The new storefront-contract migration is `supabase/migrations/20261228120000_nextvo_preorder_storefront_contract.sql`; it is file-only, unapplied, and requires the owner’s separate reviewed deployment decision.
 
 **Owner action:** real browser-based product create/edit/retry testing remains outstanding, including simultaneous same-ID attempts and storefront retrieval of a published product. No live catalogue records were modified for this correction.
 

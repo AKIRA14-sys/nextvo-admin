@@ -284,13 +284,12 @@ export async function POST(request: NextRequest) {
       );
     }
     // The switch lives on `products`, written through the same guarded function the
-    // editor uses, so there is exactly one write path for these fields. Only the two
-    // keys being changed are sent: the function treats an omitted field as "leave it
-    // alone", so toggling this can never reset the delivery window or the costs.
+    // editor uses, so there is exactly one write path for these fields. Only the one
+    // key being changed is sent: the function treats an omitted field as "leave it
+    // alone", so toggling this can never reset the mode, delivery window or the costs.
     const { error: saveError } = await supabase.rpc("nextvo_admin_save_product_preorder", {
       p_product_id: input.product_id,
       p_config: {
-        fulfilment_type: "pre_order",
         preorder_enabled: input.preorder_enabled,
       },
     });

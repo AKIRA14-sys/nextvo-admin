@@ -1,11 +1,11 @@
 # Pre-Order System — architecture report (before Part 2)
 
 **Status: findings, not claims of deployment.** Nothing in this document has been
-applied to any Supabase project. Every migration named here was executed only by the
-local test harness (`tests/sql/harness.ts`: PGlite, real Postgres compiled to WASM, which
-applies `supabase/admin-setup.sql` then every file in `supabase/migrations/` in filename
-order). That is what "verified" means throughout: the SQL runs and behaves against real
-Postgres with real RLS — not that production has it.
+applied to any Supabase project. The historical harness results below refer to earlier
+migrations run only by the local test harness (`tests/sql/harness.ts`: PGlite, real
+Postgres compiled to WASM). The new `20261228120000_nextvo_preorder_storefront_contract.sql`
+file is file-only and was not executed by this session; no SQL harness, migration
+application, or live verification is claimed for the current remediation.
 
 This is the report the brief required before Part 2 was written: what the repository
 actually is, what Part 1 changed, which existing parts Part 2 reuses, and the checks that
@@ -86,7 +86,7 @@ Migration `20261217100000_nextvo_preorder_foundation.sql` (+ `down/`):
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `products.fulfilment_type`  | `in_stock` (default) \| `pre_order`, CHECK. **Existing rows stay `in_stock`** — nothing auto-becomes a pre-order.                                                                                                                                                                              |
 | `products.preorder_enabled` | default false; owner's pause switch.                                                                                                                                                                                                                                                           |
-| Delivery window             | `preorder_delivery_min_days` (default 14), `preorder_delivery_max_days` (default 25), CHECK `0 ≤ min ≤ max`.                                                                                                                                                                                   |
+| Delivery window             | `preorder_delivery_min_days` (default 14), `preorder_delivery_max_days` (default 25); active pre-orders require whole-number `1 ≤ min ≤ max`. Dormant in-stock values are preserved. See `20261228120000_nextvo_preorder_storefront_contract.sql`.                                             |
 | `products.preorder_message` | owner-editable text, default `''`.                                                                                                                                                                                                                                                             |
 | `products.is_preorder`      | generated column = `fulfilment_type = 'pre_order'` (no redundant flag to drift).                                                                                                                                                                                                               |
 | Costs                       | `nextvo_admin_product_details` gains `preorder_supplier_cost_ngn`, `preorder_supplier_shipping_cost_ngn` (CHECK ≥ 0) and generated `preorder_total_supplier_cost_ngn = coalesce(cost,0) + coalesce(shipping,0)`. **`supplier_cost` alone is not duplicated anywhere.**                         |
@@ -116,8 +116,11 @@ Migration `20261217110000_nextvo_preorder_capture.sql` (+ `down/`):
   (awaiting payment).
 - `nextvo_admin_save_product_preorder(uuid, jsonb)` — omitted key ⇒ preserve current
   value (the bug that was caught before shipping: a toggle must not wipe the config);
-  validates mode, window, costs ≥ 0, message ≤ 1000; writes a `preorder_config` audit
-  breadcrumb.
+  validates mode, active-preorder window (`min ≥ 1`, `max ≥ min`), costs ≥ 0, message
+  ≤ 1000; writes a `preorder_config` audit breadcrumb. The file-only
+  `20261228120000_nextvo_preorder_storefront_contract.sql` migration preserves dormant
+  in-stock values and forces the accepting switch off for in-stock writes; it has not
+  been applied by this session.
 - `nextvo_admin_convert_preorder_to_stock(uuid, integer)` — admin gate, quantity
   1–1,000,000, requires `pre_order` mode, writes inventory history + audit, **never
   touches placed orders**.
@@ -145,7 +148,7 @@ either side unknown, `thresholdState`, `validateStockConversion`), `GET/POST
 | Zenitsu `ToolName` / `TOOL_DEFINITIONS` / dispatch / `CHAT_TOOLS` / `BRIEFING_TOOLS`   | The four read-only pre-order tools and their briefing slot.                                           |
 | `admin-nav.ts` + `PROTECTED_PATHS`                                                     | `/preorders` and `/preorders/orders`.                                                                 |
 
-## 5. Checks run before Part 2 (and what they showed)
+## 5. Historical checks run before Part 2 (not current-remediation verification)
 
 - **Harness applies all migrations** — `db-preorder.test.ts` (16 cases) proved the
   foundation against real Postgres: defaults keep existing products in-stock, window and

@@ -88,24 +88,27 @@ Both apps share one Supabase project: `products`, `product_variants`, `orders`,
 
 Implemented by `supabase/migrations/20261217100000_nextvo_preorder_foundation.sql`,
 `20261217110000_nextvo_preorder_capture.sql`,
-`20261217120000_nextvo_preorder_fulfilment_admin.sql` and
-`20261217130000_nextvo_preorder_notifications.sql`. **No storefront file was changed;
-nothing here is live on the storefront side.** This section is the contract that side
-must implement when it picks pre-orders up.
+`20261217120000_nextvo_preorder_fulfilment_admin.sql`,
+`20261217130000_nextvo_preorder_notifications.sql`, and the file-only
+`20261228120000_nextvo_preorder_storefront_contract.sql` alignment migration. **No
+storefront file was changed; nothing here is live on the storefront side.** This section
+is the contract that side must implement when it picks pre-orders up. See
+`docs/preorder-admin-integration.md` for the exact response allowlist and manual
+migration steps.
 
 ### 8.1 Identifying a pre-order product
 
 Read these columns on `products` (all exist; none may be assumed before the migration
 above is applied to the shared project):
 
-| Column                       | Meaning                                                                           |
-| ---------------------------- | --------------------------------------------------------------------------------- |
-| `fulfilment_type`            | `in_stock` (default) or `pre_order`. The single local-vs-overseas flag.           |
-| `is_preorder`                | Generated: `fulfilment_type = 'pre_order'`. Use this to branch.                   |
-| `preorder_enabled`           | Owner has paused accepting new pre-orders. False → do not sell it as a pre-order. |
-| `preorder_delivery_min_days` | Lower bound of the delivery window (default 14).                                  |
-| `preorder_delivery_max_days` | Upper bound of the delivery window (default 25).                                  |
-| `preorder_message`           | Owner-edited customer-facing message (may be empty).                              |
+| Column                       | Meaning                                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------------ |
+| `fulfilment_type`            | `in_stock` (default) or `pre_order`. The single local-vs-overseas flag.              |
+| `is_preorder`                | Generated: `fulfilment_type = 'pre_order'`. Use this to branch.                      |
+| `preorder_enabled`           | Owner has paused accepting new pre-orders. False → do not sell it as a pre-order.    |
+| `preorder_delivery_min_days` | Whole-number lower bound; active pre-orders require at least 1 (default 14).         |
+| `preorder_delivery_max_days` | Whole-number upper bound; must be greater than or equal to the minimum (default 25). |
+| `preorder_message`           | Owner-edited customer-facing message (may be empty).                                 |
 
 - **Existing products are `in_stock`.** Nothing becomes a pre-order unless the owner
   changes it in the admin; the storefront must not infer pre-order status from stock
@@ -113,13 +116,15 @@ above is applied to the shared project):
 - When `is_preorder` is true the product is **overseas**; `in_stock` is **local**.
   These two must never be merged into one "ships in N days" concept — the acknowledgement
   in 8.4 applies only to the overseas case.
-- `preorder_enabled = false` means the storefront must not accept new pre-orders for it
-  (hide the buy action or show the owner's pause state); it does not affect orders
-  already placed.
+- A new pre-order purchase requires `fulfilment_type = 'pre_order'`,
+  `preorder_enabled = true`, and `active = true`. `preorder_enabled = false` means the
+  storefront must not accept new pre-orders for it (hide the buy action or show the
+  owner's pause state); it does not affect orders already placed. An in-stock row must
+  never be treated as accepting pre-orders merely because a legacy switch is true.
 
 ### 8.2 Delivery estimates
 
-- The **window** (`min_days`–`max_days`) is the promise made at purchase time.
+- The **window** (`preorder_delivery_min_days`–`preorder_delivery_max_days`) is the promise made at purchase time. Both values are whole numbers; the minimum is at least 1 and the maximum is at least the minimum.
 - After purchase, per-order estimates live on the order's fulfilment snapshot
   (`nextvo_order_item_fulfilment.estimated_delivery_date`, `actual_delivery_date`) and
   are maintained by administrators. They are **never** derived by the storefront.
@@ -172,11 +177,15 @@ channel of record.
 
 ### 8.7 Never visible to a customer
 
+`preorder_supplier_cost_ngn`, `preorder_supplier_shipping_cost_ngn`,
 `supplier_cost`, `supplier_shipping_cost`, `total_supplier_cost`, `estimated_profit`,
 and everything on `nextvo_admin_product_details` / `nextvo_admin_product_economics` are
 admin-only (RLS + column grants). They must never appear in any storefront payload,
 page, image alt text or structured data — including "estimated profit" as a marketing
-line. The threshold-to-stock conversion (section 8.8) is likewise admin-only.
+line. Use only the five public preorder columns in §8.1; never join the private details
+or economics views for a customer response. Overseas supplier shipping is separate from
+any local delivery fee included in the displayed selling price. The threshold-to-stock
+conversion (section 8.8) is likewise admin-only.
 
 ### 8.8 Threshold → stock conversion is an admin act
 
@@ -230,7 +239,7 @@ and the other side's writes start failing with no error at apply time.
 | Estimate minimum     | `pre_order_estimate_min_days`                                                                                                                                                                                                                  | `preorder_delivery_min_days`                                                                                                                                                                                                                                            | **Name conflict**                                                                                                                                                                                                                                                                                                                                              |
 | Estimate maximum     | `pre_order_estimate_max_days`                                                                                                                                                                                                                  | `preorder_delivery_max_days`                                                                                                                                                                                                                                            | **Name conflict**                                                                                                                                                                                                                                                                                                                                              |
 | Customer message     | `pre_order_message`                                                                                                                                                                                                                            | `preorder_message`                                                                                                                                                                                                                                                      | **Name conflict**                                                                                                                                                                                                                                                                                                                                              |
-| Range constraint     | min 1–120, max ≤180, requires enabled                                                                                                                                                                                                          | min ≥0, max ≥min, no caps, no enabled requirement                                                                                                                                                                                                                       | Divergent policy — must be chosen once, consciously                                                                                                                                                                                                                                                                                                            |
+| Range constraint     | min 1–120, max ≤180, requires enabled                                                                                                                                                                                                          | active pre-orders: whole-number min ≥1, max ≥min; dormant in-stock values preserved; no arbitrary caps                                                                                                                                                                  | Storefront must follow the Admin rule; do not add a conflicting second policy                                                                                                                                                                                                                                                                                  |
 | Generated flag       | (client derives)                                                                                                                                                                                                                               | `is_preorder` generated stored                                                                                                                                                                                                                                          | Compatible — client may keep deriving                                                                                                                                                                                                                                                                                                                          |
 | Global kill switch   | `store_settings.pre_order_enabled`                                                                                                                                                                                                             | none (per-product pause + admin API)                                                                                                                                                                                                                                    | Storefront-local extra; harmless if renamed into its own space, but it is not a shared control                                                                                                                                                                                                                                                                 |
 | Snapshot location    | columns added to `order_items`                                                                                                                                                                                                                 | separate table `nextvo_order_item_fulfilment` (PK `order_item_id`)                                                                                                                                                                                                      | **Structural conflict** — two stores of purchase-time truth for the same item                                                                                                                                                                                                                                                                                  |
@@ -257,11 +266,12 @@ and the other side's writes start failing with no error at apply time.
    `NULL` before payment (no `local`/`pending` codes).
 5. Remove storefront-written tracking columns; tracking is admin-entered (§8.2/§8.5).
 6. Do not derive `estimated_delivery_*` dates at checkout; render the purchase-time
-   window (`min_days`–`max_days` + message) per §8.2/§8.3.
+   window (`preorder_delivery_min_days`–`preorder_delivery_max_days` + `preorder_message`) per §8.2/§8.3.
 7. Keep the acknowledgement gate and the 6-arg `create_checkout_order` — they implement
    §8.4 as written.
-8. Resolve the range-constraint policy once (Admin's looser check vs `014`'s 120/180 caps)
-   in the Admin migration, not by adding a second constraint.
+8. Follow the Admin's active-preorder rule: whole-number minimum ≥1 and maximum ≥minimum.
+   Do not add a second conflicting constraint or arbitrary 120/180-day policy. Dormant
+   in-stock values are preserved but are not a customer-facing preorder promise.
 
 Until that rebase exists, the storefront's pre-order SELECTs (`pre_order_enabled` etc.)
 cannot run against the shared schema, and applying `014` would break the Admin capture

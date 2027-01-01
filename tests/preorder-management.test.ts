@@ -213,24 +213,25 @@ test("a pre-order handoff survives validation and malformed blocks are dropped",
       specifications: {},
       variations: [],
       preorder: {
-        is_preorder: true,
-        min_days: 10,
-        max_days: 20,
-        message: "Ships from overseas.",
-        supplier_cost: 8500,
-        shipping_cost: 3238,
+        fulfilmentType: "pre_order",
+        accepting: true,
+        deliveryMinDays: 10,
+        deliveryMaxDays: 20,
+        preorderMessage: "Ships from overseas.",
+        supplierCostNgn: 8500,
+        supplierShippingCostNgn: 3238,
       },
     },
     Date.now(),
   );
   assert.ok(draft, "the draft validates");
-  assert.equal(draft?.product.preorder?.is_preorder, true);
-  assert.equal(draft?.product.preorder?.min_days, 10);
-  assert.equal(draft?.product.preorder?.supplier_cost, 8500);
+  assert.equal(draft?.product.preorder?.fulfilmentType, "pre_order");
+  assert.equal(draft?.product.preorder?.deliveryMinDays, 10);
+  assert.equal(draft?.product.preorder?.supplierCostNgn, 8500);
 
   // Round-trip through the same validator the editor uses.
   const roundTrip = validateProductHandoffPayload(JSON.parse(JSON.stringify(draft)), Date.now());
-  assert.equal(roundTrip?.product.preorder?.max_days, 20);
+  assert.equal(roundTrip?.product.preorder?.deliveryMaxDays, 20);
 
   // A draft that says nothing about pre-order is still valid (older shares, manual entry).
   const withoutPreorder = createProductHandoff(sources, { title: "Plain", images: [] }, Date.now());
@@ -244,12 +245,13 @@ test("a pre-order handoff survives validation and malformed blocks are dropped",
     Date.now(),
   );
   assert.deepEqual(withGarbage?.product.preorder, {
-    is_preorder: false,
-    min_days: null,
-    max_days: null,
-    message: null,
-    supplier_cost: null,
-    shipping_cost: null,
+    fulfilmentType: "in_stock",
+    accepting: false,
+    deliveryMinDays: null,
+    deliveryMaxDays: null,
+    preorderMessage: null,
+    supplierCostNgn: null,
+    supplierShippingCostNgn: null,
   });
 });
 

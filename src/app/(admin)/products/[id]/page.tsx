@@ -43,7 +43,12 @@ import {
   PRODUCT_CARD_IMAGE_SUFFIX,
 } from "@/lib/product-image-processing";
 import { uploadedImageMatches } from "@/lib/image-upload";
-import { estimatedGrossProfit, totalSupplierCost } from "@/lib/preorder";
+import {
+  estimatedGrossProfit,
+  PREORDER_MAX_DAYS_DEFAULT,
+  PREORDER_MIN_DAYS_DEFAULT,
+  totalSupplierCost,
+} from "@/lib/preorder";
 import { formatMoney, safeError } from "@/lib/format";
 import { buildProductQr, downloadQrDataUrl, printQrDataUrl, type ProductQr } from "@/lib/qr";
 import { normalizeFeatures, templateForSubcategory } from "@/lib/product-specifications";
@@ -78,7 +83,10 @@ import {
 } from "@/lib/product-handoff";
 import { draftResultMessage, type DraftFieldSummary, type DraftMode } from "@/lib/ai-product-draft";
 import {
-  buildPreorderConfig,
+  buildPreorderRpcConfig,
+  isValidPreorderWindow,
+  preorderNoticePreview,
+  type FulfilmentType,
   getProductSlugError,
   getProductSaveError,
   isProductSaveRollbackError,
@@ -163,14 +171,14 @@ type PreorderDraft = {
   message: string;
   supplierCost: string;
   shippingCost: string;
-  loadedMode: string;
+  loadedMode: FulfilmentType;
 };
 
 const initialPreorder: PreorderDraft = {
   isPreorder: false,
   accepting: false,
-  minDays: "14",
-  maxDays: "25",
+  minDays: String(PREORDER_MIN_DAYS_DEFAULT),
+  maxDays: String(PREORDER_MAX_DAYS_DEFAULT),
   message: "",
   supplierCost: "",
   shippingCost: "",
@@ -424,6 +432,11 @@ export default function ProductEditorPage() {
   const preorderTotalCost = totalSupplierCost(preorder.supplierCost, preorder.shippingCost);
   const preorderSellingPrice = form.price.trim() === "" ? null : Number(form.price);
   const preorderProfit = estimatedGrossProfit(preorderSellingPrice, preorderTotalCost);
+  const preorderNotice = preorderNoticePreview(preorder);
+  const preorderWindowError =
+    preorder.isPreorder && !isValidPreorderWindow(preorder.minDays, preorder.maxDays)
+      ? "Enter whole-number delivery estimates: minimum at least 1 and maximum greater than or equal to minimum."
+      : "";
 
   /**
    * Switching fulfilment mode changes what FUTURE orders capture. Existing orders are
@@ -442,8 +455,9 @@ export default function ProductEditorPage() {
     }
     setPreorder((current) => ({
       ...current,
+      // Keep the accepting choice independent. The in-stock RPC forces it off in
+      // the database, while toggling modes in this form does not erase that choice.
       isPreorder: next,
-      accepting: next ? current.accepting : false,
     }));
   }
   const [processingImages, setProcessingImages] = useState(false);
@@ -686,6 +700,12 @@ export default function ProductEditorPage() {
         .order("display_order");
       if (!live) return;
       if (categoryError) setError(`Could not read categories: ${safeError(categoryError)}`);
+      if (!isNew && (categoryError || !Array.isArray(categoryData))) {
+        if (!categoryError)
+          setError("Could not read categories; saving is disabled until the catalogue loads completely.");
+        setLoading(false);
+        return;
+      }
       const categoryRows = (categoryData || []) as Category[];
       if (!categoryError) setCategories(categoryRows);
 
@@ -702,6 +722,10 @@ export default function ProductEditorPage() {
       } else {
         setPrivateFieldsReady(true);
         setPrivateSchemaError("");
+      }
+      if (!isNew && privateSchemaCheckError) {
+        setLoading(false);
+        return;
       }
 
       if (isNew) {
@@ -754,14 +778,19 @@ export default function ProductEditorPage() {
             if (handoffPreorder) {
               setPreorder((current) => ({
                 ...current,
-                isPreorder: handoffPreorder.is_preorder,
-                accepting: handoffPreorder.is_preorder,
-                minDays: handoffPreorder.min_days == null ? current.minDays : String(handoffPreorder.min_days),
-                maxDays: handoffPreorder.max_days == null ? current.maxDays : String(handoffPreorder.max_days),
-                message: handoffPreorder.message ?? current.message,
-                supplierCost: handoffPreorder.supplier_cost == null ? "" : String(handoffPreorder.supplier_cost),
-                shippingCost: handoffPreorder.shipping_cost == null ? "" : String(handoffPreorder.shipping_cost),
-                loadedMode: "in_stock",
+                isPreorder: handoffPreorder.fulfilmentType === "pre_order",
+                accepting: handoffPreorder.accepting,
+                // Blank invalid/missing estimates must be reviewed, not replaced with
+                // defaults that could silently become the saved customer promise.
+                minDays: handoffPreorder.deliveryMinDays == null ? "" : String(handoffPreorder.deliveryMinDays),
+                maxDays: handoffPreorder.deliveryMaxDays == null ? "" : String(handoffPreorder.deliveryMaxDays),
+                message: handoffPreorder.preorderMessage ?? "",
+                supplierCost: handoffPreorder.supplierCostNgn == null ? "" : String(handoffPreorder.supplierCostNgn),
+                shippingCost:
+                  handoffPreorder.supplierShippingCostNgn == null
+                    ? ""
+                    : String(handoffPreorder.supplierShippingCostNgn),
+                loadedMode: handoffPreorder.fulfilmentType,
               }));
             }
             setPhotos(
@@ -806,7 +835,6 @@ export default function ProductEditorPage() {
         setLoading(false);
         return;
       }
-      setOriginalProductIdentity({ id, slug: product.slug || "", active: product.active === true });
       const [detailsResult, imagesResult, variantsResult] = await Promise.all([
         db.from("nextvo_admin_product_details").select("*").eq("product_id", id).maybeSingle(),
         db.from("product_images").select("id,image_url,alt_text,sort_order").eq("product_id", id).order("sort_order"),
@@ -818,7 +846,23 @@ export default function ProductEditorPage() {
           .order("created_at"),
       ]);
       if (!live) return;
-      if (detailsResult.error) setError(`Admin SQL setup is required: ${safeError(detailsResult.error)}`);
+      if (
+        detailsResult.error ||
+        imagesResult.error ||
+        variantsResult.error ||
+        !Array.isArray(imagesResult.data) ||
+        !Array.isArray(variantsResult.data)
+      ) {
+        const loadFailure = detailsResult.error || imagesResult.error || variantsResult.error;
+        setError(
+          `Could not load all product data; saving is disabled so images, variants, descriptions or private details cannot be overwritten with an empty form. ${safeError(loadFailure)}`,
+        );
+        setLoading(false);
+        return;
+      }
+      // The save guard uses this identity as proof that the complete related data
+      // loaded. Set it only after every read succeeded, never before a partial load.
+      setOriginalProductIdentity({ id, slug: product.slug || "", active: product.active === true });
       const details = detailsResult.data || {};
       const attrs = (product.attributes && typeof product.attributes === "object" ? product.attributes : {}) as Record<
         string,
@@ -922,12 +966,13 @@ export default function ProductEditorPage() {
         featured: product.featured === true,
         new_arrival: product.is_new_arrival === true,
       });
-      const loadedMode = product.fulfilment_type === "pre_order" ? "pre_order" : "in_stock";
+      const loadedMode: FulfilmentType = product.fulfilment_type === "pre_order" ? "pre_order" : "in_stock";
       setPreorder({
         isPreorder: loadedMode === "pre_order",
-        accepting: product.preorder_enabled === true,
-        minDays: String(product.preorder_delivery_min_days ?? 14),
-        maxDays: String(product.preorder_delivery_max_days ?? 25),
+        // An in-stock row can never be allowed to inherit a stale accepting flag.
+        accepting: loadedMode === "pre_order" && product.preorder_enabled === true,
+        minDays: String(product.preorder_delivery_min_days ?? PREORDER_MIN_DAYS_DEFAULT),
+        maxDays: String(product.preorder_delivery_max_days ?? PREORDER_MAX_DAYS_DEFAULT),
         message: typeof product.preorder_message === "string" ? product.preorder_message : "",
         supplierCost: details.preorder_supplier_cost_ngn == null ? "" : String(details.preorder_supplier_cost_ngn),
         shippingCost:
@@ -1658,9 +1703,9 @@ export default function ProductEditorPage() {
       setError(slugError);
       return;
     }
-    let preorderConfig: ReturnType<typeof buildPreorderConfig>;
+    let preorderConfig: ReturnType<typeof buildPreorderRpcConfig>;
     try {
-      preorderConfig = buildPreorderConfig(preorder);
+      preorderConfig = buildPreorderRpcConfig(preorder);
     } catch (caught) {
       setError(safeError(caught));
       return;
@@ -3513,9 +3558,10 @@ export default function ProductEditorPage() {
                 </span>
               </div>
               <p className="helper">
-                A pre-order product ships from overseas. The delivery window, message and supplier costs below are
-                captured on each order at purchase, so editing this product later never changes an order that has
-                already been placed. Supplier cost and estimated profit are Admin-only.
+                Fulfilment mode controls how future orders are treated: <b>In stock</b> or <b>Pre-order (overseas)</b>.
+                The separate accepting switch controls whether new pre-orders are open. Switching to In stock turns
+                accepting off but preserves the saved delivery window, message and private costs for a later deliberate
+                re-enable. Existing orders keep their purchase-time snapshot.
               </p>
               <div className="stack">
                 <label className="field" style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
@@ -3525,8 +3571,12 @@ export default function ProductEditorPage() {
                     onChange={(event) => togglePreorder(event.target.checked)}
                     style={{ width: 18, height: 18 }}
                   />
-                  <span style={{ fontWeight: 600 }}>This is a Pre-Order Product</span>
+                  <span style={{ fontWeight: 600 }}>Use pre-order fulfilment (overseas)</span>
                 </label>
+                <span className="field-note">
+                  Current mode: {preorder.isPreorder ? "Pre-order" : "In stock"}. The accepting-preorders switch below
+                  is independent; it never changes the mode by itself.
+                </span>
 
                 {preorder.isPreorder && (
                   <div className="stack">
@@ -3556,7 +3606,7 @@ export default function ProductEditorPage() {
                         <input
                           className="input"
                           type="number"
-                          min="0"
+                          min="1"
                           step="1"
                           value={preorder.minDays}
                           onChange={(event) => setPreorder((current) => ({ ...current, minDays: event.target.value }))}
@@ -3568,7 +3618,7 @@ export default function ProductEditorPage() {
                         <input
                           className="input"
                           type="number"
-                          min="0"
+                          min="1"
                           step="1"
                           value={preorder.maxDays}
                           onChange={(event) => setPreorder((current) => ({ ...current, maxDays: event.target.value }))}
@@ -3576,9 +3626,9 @@ export default function ProductEditorPage() {
                         />
                       </div>
                     </div>
-                    {Number(preorder.maxDays) < Number(preorder.minDays) && (
-                      <span className="field-note" style={{ color: "var(--danger, #b42318)" }}>
-                        The maximum must be greater than or equal to the minimum.
+                    {preorderWindowError && (
+                      <span className="field-note" style={{ color: "var(--danger, #b42318)" }} role="alert">
+                        {preorderWindowError}
                       </span>
                     )}
 
@@ -3598,9 +3648,18 @@ export default function ProductEditorPage() {
                       </span>
                     </div>
 
+                    <div className="notice" aria-live="polite" style={{ display: "grid", gap: 5 }}>
+                      <b>Customer-facing notice preview</b>
+                      <span>{preorderNotice}</span>
+                      <small className="field-note">
+                        Preview only. The Storefront must render the saved public message and window; it must not
+                        receive supplier costs or estimated profit.
+                      </small>
+                    </div>
+
                     <div className="form-grid">
                       <div className="field">
-                        <label>Supplier Product Cost (NGN)</label>
+                        <label>Private · Supplier Product Cost (NGN)</label>
                         <input
                           className="input"
                           type="number"
@@ -3614,7 +3673,7 @@ export default function ProductEditorPage() {
                         />
                       </div>
                       <div className="field">
-                        <label>Supplier Shipping Cost (NGN)</label>
+                        <label>Private · Supplier Shipping Cost (NGN)</label>
                         <input
                           className="input"
                           type="number"
@@ -3628,6 +3687,11 @@ export default function ProductEditorPage() {
                         />
                       </div>
                     </div>
+                    <span className="field-note">
+                      Private Admin only: these costs are stored only in the protected private-details structure and are
+                      never sent in public product JSON or Storefront responses. Overseas supplier shipping is separate
+                      from any local delivery fee included in the displayed selling price.
+                    </span>
 
                     <div className="field">
                       <label>Total Supplier Cost (NGN)</label>
